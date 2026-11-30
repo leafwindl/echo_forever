@@ -357,7 +357,7 @@ def render_proactive_context(
 def render_profile_onboarding(
     state: ProfileOnboardingView | None,
     *,
-    maximum_tokens: int = 100,
+    maximum_tokens: int = 200,
 ) -> str:
     """冷启动期只给「已知/还缺」；不写死话术，不每轮都催。"""
     if state is None or state.phase != "collecting" or not state.ask_allowed:
