@@ -51,6 +51,17 @@ class ContentPart:
 
 
 @dataclass(frozen=True)
+class ContextNote:
+    """一条要写进对话历史的事实，供以后追问时回答。
+
+    由产出它的工具自己写清楚，不套统一模板：网页写网址，游戏写时长，
+    命令写退出码。它只给模型看，不返回客户端。
+    """
+
+    text: str
+
+
+@dataclass(frozen=True)
 class AgentToolCall:
     call_id: str
     tool_name: str
@@ -71,6 +82,8 @@ class AgentToolResult:
     # 工具自己声明交付形态，运行时不认具体工具名。
     published_segments: tuple[str, ...] = field(default_factory=tuple)
     sticker_placement: str | None = None
+    # 工具看到的事实，随消息落库，下一轮作为历史上下文的一部分。
+    context_notes: tuple[ContextNote, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -93,6 +106,7 @@ class AgentTurnResult:
     error_code: str | None = None
     reply_segments: tuple[str, ...] = field(default_factory=tuple)
     sticker_placement: str = "after_text"
+    context_notes: tuple[ContextNote, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)

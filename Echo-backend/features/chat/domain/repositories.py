@@ -1,6 +1,6 @@
 from typing import Protocol
 
-from features.agent.domain.entities import ContentPart
+from features.agent.domain.entities import ContentPart, ContextNote
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
     CHAT_VISIBILITY_MAIN,
@@ -33,6 +33,7 @@ class ChatConversationRepository(Protocol):
         assistant_content_parts: tuple[ContentPart, ...] = (),
         channel: str = CHAT_CHANNEL_APP,
         visibility: str = CHAT_VISIBILITY_MAIN,
+        context_notes: tuple[ContextNote, ...] = (),
     ) -> tuple[int, int]: ...
 
     def count_user_messages(self, user_id: str, conversation_id: str) -> int: ...

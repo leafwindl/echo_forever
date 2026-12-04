@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
-from features.agent.domain.entities import ContentPart, SourceReference
+from features.agent.domain.entities import ContentPart, ContextNote, SourceReference
 
 CONVERSATION_MODES = ("chat", "call")
 CHAT_CHANNEL_APP = "app_chat"
@@ -96,6 +96,7 @@ class PreparedChatReply:
     sticker_placement: str = "after_text"
     run_id: str = ""
     error_code: str | None = None
+    context_notes: tuple[ContextNote, ...] = ()
 
 
 @dataclass(frozen=True)

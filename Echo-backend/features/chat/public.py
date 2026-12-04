@@ -3,7 +3,12 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 from features.agent.domain.delivery import DeliveryItem, build_delivery_items
-from features.agent.domain.entities import ContentPart, ProactiveAction, ProactiveDecision
+from features.agent.domain.entities import (
+    ContentPart,
+    ContextNote,
+    ProactiveAction,
+    ProactiveDecision,
+)
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
     CHAT_CHANNEL_WECHAT,
@@ -315,6 +320,7 @@ async def deliver_external_assistant_message(
     source: str,
     content_parts: tuple[ContentPart, ...] = (),
     channel: str = CHAT_CHANNEL_WECHAT,
+    context_notes: tuple[ContextNote, ...] = (),
 ) -> ExternalAssistantDelivery:
     delivery = add_external_assistant_message(
         user_id=user_id,
@@ -323,6 +329,7 @@ async def deliver_external_assistant_message(
         source=source,
         content_parts=content_parts,
         channel=channel,
+        context_notes=context_notes,
     )
     if delivery.replayed:
         return delivery

@@ -100,4 +100,5 @@ class AgentTurnRuntime:
             error_code=outcome.error_code,
             reply_segments=outcome.segments,
             sticker_placement=outcome.sticker_placement,
+            context_notes=outcome.context_notes,
         )

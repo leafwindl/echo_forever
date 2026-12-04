@@ -372,6 +372,14 @@ class PostgresAsyncChatRepository:
                     message_sources,
                     position_offset=1 if content else 0,
                 )
+                message_notes = reply.context_notes if sequence == last_text_index else ()
+                postgres_repositories._add_context_notes(
+                    conn,
+                    turn.user_id,
+                    stable_message_id,
+                    message_notes,
+                    position_offset=100,
+                )
                 with conn.cursor() as cursor:
                     cursor.execute(
                         "SELECT created_at FROM chat_messages WHERE id = %s",

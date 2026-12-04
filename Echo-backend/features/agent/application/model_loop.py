@@ -38,6 +38,7 @@ from features.agent.domain.entities import (
     AgentToolResult,
     AgentToolStatus,
     ContentPart,
+    ContextNote,
     SourceReference,
 )
 from features.agent.domain.repositories import AgentRunRepository
@@ -72,6 +73,7 @@ class LoopOutcome:
     model_steps: int = 0
     tool_calls: int = 0
     error_code: str | None = None
+    context_notes: tuple[ContextNote, ...] = ()
 
 
 class ModelToolLoop:
@@ -115,6 +117,7 @@ class ModelToolLoop:
         tool_results: list[AgentToolResult] = []
         content_parts: list[ContentPart] = []
         sources: list[SourceReference] = []
+        context_notes: list[ContextNote] = []
         sticker_placement = "after_text"
         emitted_beats: tuple[str, ...] = ()
         chat_length_retries_remaining = profile.retries.chat_length
@@ -272,6 +275,7 @@ class ModelToolLoop:
                             sources,
                             sticker_placement,
                         )
+                        self._collect_notes(tool_result, context_notes)
                         if tool_result.published_segments:
                             emitted_beats = tool_result.published_segments
                         next_scope = self.policy.next_tool_scope(
@@ -299,6 +303,7 @@ class ModelToolLoop:
                             sticker_placement=sticker_placement,
                             model_steps=model_steps,
                             tool_calls=tool_call_count,
+                            context_notes=tuple(context_notes),
                         )
                     continue
 
@@ -426,6 +431,7 @@ class ModelToolLoop:
                         sticker_placement=sticker_placement,
                         model_steps=model_steps,
                         tool_calls=tool_call_count,
+                        context_notes=tuple(context_notes),
                     )
                 if (
                     conversation_mode in {"chat", "proactive"}
@@ -481,6 +487,7 @@ class ModelToolLoop:
                         sticker_placement=sticker_placement,
                         model_steps=model_steps,
                         tool_calls=tool_call_count,
+                        context_notes=tuple(context_notes),
                     )
 
                 agent_messages.append(
@@ -556,6 +563,7 @@ class ModelToolLoop:
                         model_steps=model_steps,
                         tool_calls=tool_call_count,
                         error_code=final_error,
+                        context_notes=tuple(context_notes),
                     )
                 deterministic_reply = (
                     self.fallbacks.call_tool_failure(tool_results)
@@ -579,6 +587,7 @@ class ModelToolLoop:
                         model_steps=model_steps,
                         tool_calls=tool_call_count,
                         error_code=final_error,
+                        context_notes=tuple(context_notes),
                     )
         except Exception as exc:
             if isinstance(exc, AgentDeliveryPlanError):
@@ -622,6 +631,7 @@ class ModelToolLoop:
             model_steps=model_steps,
             tool_calls=tool_call_count,
             error_code=final_error,
+            context_notes=tuple(context_notes),
         )
 
     async def _try_final_response(
@@ -792,6 +802,16 @@ class ModelToolLoop:
         if result.sticker_placement in {"before_text", "after_text"}:
             return result.sticker_placement
         return sticker_placement
+
+    @staticmethod
+    def _collect_notes(
+        result: AgentToolResult,
+        context_notes: list[ContextNote],
+    ) -> None:
+        """只收成功工具的事实；失败和不产生结果的不写，避免把没做到记成做过。"""
+        if result.status != AgentToolStatus.COMPLETED:
+            return
+        context_notes.extend(result.context_notes)
 
     @staticmethod
     def _remaining_timeout(deadline: float) -> float:

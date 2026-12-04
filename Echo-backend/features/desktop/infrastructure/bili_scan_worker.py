@@ -168,13 +168,22 @@ async def _judge(items: list[dict]) -> list[dict]:
     return scored
 
 
+def _candidate_line(item: dict) -> str:
+    """候选行必须带 url：模型要靠它把链接传给 bili_share，再进上下文。"""
+    url = str(item.get("url") or "").strip()
+    suffix = f"，url: {url}" if url else ""
+    return (
+        f"- {item['title']}（frame: {item['frame']}，score: {item['score']}{suffix}）"
+    )
+
+
 def _instruction(
     items: list[dict],
     round_no: int = 1,
     max_rounds: int = MAX_CHAIN_ROUNDS,
 ) -> str:
     lines = "\n".join(
-        f"- {item['title']}（frame: {item['frame']}，score: {item['score']}）"
+        _candidate_line(item)
         for item in items[:MAX_NOTIFY_ITEMS]
     )
     shareable = [
@@ -268,7 +277,7 @@ async def _notify_completed(job: dict, result: dict) -> None:
         from features.chat.public import record_internal_assistant_note
 
         candidates = "\n".join(
-            f"- {item['title']}（frame: {item['frame']}，score: {item['score']}）"
+            _candidate_line(item)
             for item in items[:MAX_NOTIFY_ITEMS]
         )
         record_internal_assistant_note(

@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from db.postgres_connection import get_connection, transaction
 from shared.config import settings
 
-from features.agent.domain.entities import ContentPart, SourceReference
+from features.agent.domain.entities import ContentPart, ContextNote, SourceReference
 from features.auth.public import ensure_user_identity
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
@@ -244,6 +244,7 @@ def add_external_assistant_message(
     source: str,
     content_parts: tuple[ContentPart, ...] = (),
     channel: str = CHAT_CHANNEL_APP,
+    context_notes: tuple[ContextNote, ...] = (),
 ) -> ExternalAssistantDelivery:
     with transaction() as conn:
         with conn.cursor() as cursor:
@@ -301,6 +302,7 @@ def add_external_assistant_message(
             channel=channel,
         )
         _add_message_attachments(conn, user_id, stable_id, content_parts, 0)
+        _add_context_notes(conn, user_id, stable_id, context_notes, position_offset=100)
         with conn.cursor() as cursor:
             cursor.execute(
                 "SELECT created_at FROM chat_messages WHERE id = %s",
@@ -420,6 +422,36 @@ def _add_message_attachments(
             )
 
 
+def _add_context_notes(
+    conn,
+    user_id: str,
+    message_id: str,
+    context_notes: tuple[ContextNote, ...],
+    position_offset: int = 0,
+) -> None:
+    """把工具看到的事实挂在消息上。只给模型看，不返回客户端。"""
+    notes = [note for note in context_notes if note.text.strip()]
+    if not notes:
+        return
+    with conn.cursor() as cursor:
+        for index, note in enumerate(notes[:3], start=position_offset):
+            cursor.execute(
+                """
+                INSERT INTO chat_message_attachments (
+                    attachment_id, message_id, user_id, attachment_type,
+                    resource_id, position, metadata
+                ) VALUES (%s, %s, %s, 'context_note', '', %s, %s::jsonb)
+                """,
+                (
+                    f"att_{uuid.uuid4().hex}",
+                    message_id,
+                    user_id,
+                    index,
+                    json.dumps({"text": note.text.strip()[:400]}, ensure_ascii=False),
+                ),
+            )
+
+
 def add_chat_turn(
     user_id: str,
     conversation_id: str,
@@ -431,6 +463,7 @@ def add_chat_turn(
     assistant_content_parts: tuple[ContentPart, ...] = (),
     channel: str = CHAT_CHANNEL_APP,
     visibility: str = CHAT_VISIBILITY_MAIN,
+    context_notes: tuple[ContextNote, ...] = (),
 ) -> tuple[int, int]:
     with transaction() as conn:
         user_message_id, user_stable_message_id = _add_message_record(
@@ -466,6 +499,13 @@ def add_chat_turn(
             assistant_stable_message_id,
             assistant_content_parts,
             position_offset=1 if assistant_reply else 0,
+        )
+        _add_context_notes(
+            conn,
+            user_id,
+            assistant_stable_message_id,
+            context_notes,
+            position_offset=100,
         )
         return user_message_id, assistant_message_id
 
@@ -623,14 +663,23 @@ def get_history(
                     params,
                 )
             rows = cursor.fetchall()
+        attachments = _load_message_attachments(
+            conn,
+            [str(row["message_id"] or "") for row in rows],
+        )
 
     rows.reverse()
-    return _render_timestamped_history(rows, timezone_name)
+    return _render_timestamped_history(
+        rows,
+        timezone_name,
+        attachments=attachments,
+    )
 
 
 def _render_timestamped_history(
     rows,
     timezone_name: str,
+    attachments: dict[str, tuple[dict[str, object], ...]] | None = None,
 ) -> list[dict[str, str]]:
     try:
         zone = ZoneInfo(timezone_name)
@@ -643,7 +692,10 @@ def _render_timestamped_history(
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=UTC)
         local_created_at = created_at.astimezone(zone)
-        rendered = str(row["content"])
+        rendered = _append_history_facts(
+            str(row["content"]),
+            (attachments or {}).get(str(row["message_id"] or ""), ()),
+        )
         messages.append(
             {
                 "role": str(row["role"]),
@@ -652,6 +704,34 @@ def _render_timestamped_history(
             }
         )
     return messages
+
+
+def _append_history_facts(
+    content: str,
+    attachments: tuple[dict[str, object], ...],
+) -> str:
+    """把来源链接和工具事实附在消息后，供后续追问。
+
+    模型此前完全看不到历史消息的来源，`search_web` 给出的链接下一轮就断。
+    """
+    if not attachments:
+        return content
+    lines: list[str] = []
+    for attachment in attachments:
+        attachment_type = str(attachment.get("type") or "")
+        metadata = attachment.get("metadata") or {}
+        if attachment_type == "source":
+            title = str(metadata.get("title") or "").strip()
+            url = str(metadata.get("url") or "").strip()
+            if url:
+                lines.append(f"[来源] {title} {url}".strip())
+        elif attachment_type == "context_note":
+            text = str(metadata.get("text") or "").strip()
+            if text:
+                lines.append(f"[事实] {text}")
+    if not lines:
+        return content
+    return "\n".join([content, *lines]).strip()
 
 
 def get_conversation_messages(
@@ -1013,9 +1093,7 @@ def _render_message_content(
     *,
     include_sticker_descriptions: bool = True,
 ) -> str:
-    if not attachments:
-        return content
-    lines = [content, "", "[本条消息的可信结构化附件]"]
+    sticker_lines: list[str] = []
     for attachment in attachments:
         if attachment.get("type") != "sticker":
             continue
@@ -1024,12 +1102,16 @@ def _render_message_content(
         tags = metadata.get("semantic_tags") or []
         tag_text = "、".join(str(tag) for tag in tags) or "未提供"
         if include_sticker_descriptions and description:
-            lines.append(
+            sticker_lines.append(
                 f"- 表情包 {attachment.get('resource_id')}：描述={description}；语义标签={tag_text}"
             )
         else:
-            lines.append(f"- 表情包语义标签={tag_text}")
-    return "\n".join(lines).strip()
+            sticker_lines.append(f"- 表情包语义标签={tag_text}")
+    if not sticker_lines:
+        return content
+    return "\n".join(
+        [content, "", "[本条消息的可信结构化附件]", *sticker_lines]
+    ).strip()
 
 
 def claim_chat_request(

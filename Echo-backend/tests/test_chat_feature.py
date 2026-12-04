@@ -53,6 +53,7 @@ class FakeConversationRepository:
         assistant_content_parts=(),
         channel="app_chat",
         visibility="main_chat",
+        context_notes=(),
     ):
         self.persisted_turns.append(
             {
@@ -66,6 +67,7 @@ class FakeConversationRepository:
                 "assistant_content_parts": assistant_content_parts,
                 "channel": channel,
                 "visibility": visibility,
+                "context_notes": context_notes,
             }
         )
         return 10, 11

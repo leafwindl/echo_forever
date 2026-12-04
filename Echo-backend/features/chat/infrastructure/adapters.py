@@ -127,6 +127,7 @@ class ChatConversationRepositoryAdapter(ChatConversationRepository):
         assistant_content_parts=(),
         channel: str = CHAT_CHANNEL_APP,
         visibility: str = CHAT_VISIBILITY_MAIN,
+        context_notes=(),
     ) -> tuple[int, int]:
         return postgres_repositories.add_chat_turn(
             user_id=user_id,
@@ -139,6 +140,7 @@ class ChatConversationRepositoryAdapter(ChatConversationRepository):
             assistant_content_parts=assistant_content_parts,
             channel=channel,
             visibility=visibility,
+            context_notes=context_notes,
         )
 
     def count_user_messages(self, user_id: str, conversation_id: str) -> int:

@@ -119,4 +119,5 @@ class ToolExecutor:
             error_code=result.error_code,
             published_segments=result.published_segments,
             sticker_placement=result.sticker_placement,
+            context_notes=result.context_notes,
         )

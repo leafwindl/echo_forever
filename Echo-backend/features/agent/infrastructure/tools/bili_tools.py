@@ -14,7 +14,12 @@ import time
 
 from pydantic import BaseModel, Field
 
-from features.agent.domain.entities import AgentToolResult, AgentToolStatus, ToolSpecification
+from features.agent.domain.entities import (
+    AgentToolResult,
+    AgentToolStatus,
+    ContextNote,
+    ToolSpecification,
+)
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
 from features.desktop.public import run_desktop_command
 
@@ -45,6 +50,7 @@ def _completed(
     *,
     safe_for_model: str,
     data: dict | None = None,
+    context_notes: tuple[ContextNote, ...] = (),
 ) -> AgentToolResult:
     return AgentToolResult(
         call_id="",
@@ -52,6 +58,7 @@ def _completed(
         status=AgentToolStatus.COMPLETED,
         data=data or {},
         safe_for_model=safe_for_model,
+        context_notes=context_notes,
     )
 
 
@@ -66,6 +73,11 @@ class BiliShareArguments(BaseModel):
         description="帧文件名",
     )
     title: str = Field(default="", max_length=120, description="标题")
+    url: str = Field(
+        default="",
+        max_length=300,
+        description="视频链接；把候选里给出的 url 原样传进来，没给就留空。",
+    )
     note: str = Field(min_length=1, max_length=200, description="发给叶子的话术")
 
 
@@ -173,10 +185,15 @@ async def _share(context: ToolExecutionContext, parsed: BiliShareArguments) -> A
     except Exception:
         logger.warning("bili share history failed", exc_info=True)
 
+    clean_url = parsed.url.strip()
+    note_text = f"分享过 B 站视频《{title}》"
+    if clean_url:
+        note_text += f"，链接 {clean_url}"
     return _completed(
         "bili_share",
         safe_for_model=f"已经把《{title}》发给叶子了。",
-        data={"title": title, "frame": frame},
+        data={"title": title, "frame": frame, "url": clean_url},
+        context_notes=(ContextNote(text=note_text),),
     )
 
 
@@ -213,6 +230,7 @@ def register_bili_tools(registry: ToolRegistry) -> None:
                 name="bili_share",
                 description=(
                     "把 bili_browse 选中的视频连图带话术发给叶子。"
+                    "url 填候选里给出的视频链接，原样传，没给就留空。"
                     "note 用你平时说话的语气，不要写成模板。"
                 ),
                 timeout_seconds=90,

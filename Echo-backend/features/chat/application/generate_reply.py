@@ -9,7 +9,12 @@ from features.agent.domain.delivery import (
     build_natural_delivery_plan,
     validate_agent_delivery_segments,
 )
-from features.agent.domain.entities import ContentPart, ProactiveAction, ProactiveDecision
+from features.agent.domain.entities import (
+    ContentPart,
+    ContextNote,
+    ProactiveAction,
+    ProactiveDecision,
+)
 from features.agent.domain.services import ProactiveDecisionPlanner, ProactivePlannerError
 from features.chat.application.call_reply_limiter import CallReplyStreamLimiter
 from features.chat.domain.dialogue_style import (
@@ -198,6 +203,7 @@ class GenerateChatReply:
         sticker_placement: str = "after_text",
         memory_enabled: bool = True,
         source_created_at: datetime | None = None,
+        context_notes: tuple[ContextNote, ...] = (),
     ) -> ChatTurnResult:
         user_message_id, assistant_message_id = self.conversation_repository.add_chat_turn(
             user_id=clean_user_id,
@@ -210,6 +216,7 @@ class GenerateChatReply:
             assistant_content_parts=assistant_content_parts,
             channel=channel,
             visibility=visibility,
+            context_notes=context_notes,
         )
         self._record_message_events(
             user_id=clean_user_id,
@@ -581,6 +588,7 @@ class GenerateChatReply:
             sticker_placement=agent_result.sticker_placement,
             run_id=agent_result.run_id,
             error_code=agent_result.error_code,
+            context_notes=agent_result.context_notes,
         )
 
     @staticmethod
@@ -715,6 +723,7 @@ class GenerateChatReply:
             sticker_placement=prepared.sticker_placement,
             memory_enabled=memory_enabled,
             source_created_at=source_created_at,
+            context_notes=prepared.context_notes,
         )
         result.sources = prepared.sources
         result.content_parts = prepared.content_parts
