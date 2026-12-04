@@ -17,7 +17,9 @@ from pydantic import BaseModel, Field
 from features.agent.domain.entities import (
     AgentToolResult,
     AgentToolStatus,
+    ContentPart,
     ContextNote,
+    SourceReference,
     ToolSpecification,
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
@@ -51,6 +53,8 @@ def _completed(
     safe_for_model: str,
     data: dict | None = None,
     context_notes: tuple[ContextNote, ...] = (),
+    content_parts: tuple[ContentPart, ...] = (),
+    sources: tuple[SourceReference, ...] = (),
 ) -> AgentToolResult:
     return AgentToolResult(
         call_id="",
@@ -59,6 +63,8 @@ def _completed(
         data=data or {},
         safe_for_model=safe_for_model,
         context_notes=context_notes,
+        content_parts=content_parts,
+        sources=sources,
     )
 
 
@@ -170,27 +176,17 @@ async def _share(context: ToolExecutionContext, parsed: BiliShareArguments) -> A
         logger.warning("bili share frame store failed", exc_info=True)
 
     title = parsed.title.strip() or frame
-    try:
-        from features.agent.domain.entities import ContentPart
-        from features.chat.public import deliver_external_assistant_message
-
-        content_parts = ((ContentPart(type="image", url=image_url),) if image_url else ())
-        await deliver_external_assistant_message(
-            user_id=context.user_id,
-            content=f"{parsed.note}\n（分享的视频：《{title}》）",
-            idempotency_key=f"bili_share:{frame}:{parsed.note[:24]}",
-            source="bili",
-            content_parts=content_parts,
-        )
-    except Exception:
-        logger.warning("bili share history failed", exc_info=True)
-
     clean_url = parsed.url.strip()
+
     note_text = f"分享过 B 站视频《{title}》"
     if clean_url:
         note_text += f"，链接 {clean_url}"
-    # 只如实回报做了什么、链接是什么；要不要讲给用户由模型按语境判断。
-    safe_summary = f"已经把《{title}》的图片发给叶子了。"
+
+    # 工具只做渠道动作（图已经发到微信）并声明交付内容；
+    # 写聊天历史、把链接呈现给用户，都由交付层负责，不在这里写死模板。
+    image_parts = (ContentPart(type="image", url=image_url),) if image_url else ()
+    source_refs = (SourceReference(title=title, url=clean_url),) if clean_url else ()
+    safe_summary = f"已经把《{title}》的图片发到微信了。"
     if clean_url:
         safe_summary += f"\n视频链接：{clean_url}"
     return _completed(
@@ -198,6 +194,8 @@ async def _share(context: ToolExecutionContext, parsed: BiliShareArguments) -> A
         safe_for_model=safe_summary,
         data={"title": title, "frame": frame, "url": clean_url},
         context_notes=(ContextNote(text=note_text),),
+        content_parts=image_parts,
+        sources=source_refs,
     )
 
 

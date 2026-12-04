@@ -5,7 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -88,7 +88,7 @@ class BiliBrowseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BiliShareTests(unittest.IsolatedAsyncioTestCase):
-    async def test_share_sends_image_then_records_history(self):
+    async def test_share_sends_image_and_returns_delivery_parts(self):
         calls: list[str] = []
 
         async def fake_run(command: str, **kwargs):
@@ -99,7 +99,6 @@ class BiliShareTests(unittest.IsolatedAsyncioTestCase):
                 return _result({"ok": True, "image_base64": "QUJD"})
             return _result({"ok": True})
 
-        history = AsyncMock()
         with (
             patch(
                 "features.agent.infrastructure.tools.bili_tools.run_desktop_command",
@@ -109,27 +108,26 @@ class BiliShareTests(unittest.IsolatedAsyncioTestCase):
                 "features.agent.infrastructure.tools.bili_tools._store_frame",
                 return_value="https://cos.example/f.png",
             ),
-            patch(
-                "features.chat.public.deliver_external_assistant_message",
-                new=history,
-            ),
         ):
             result = await _share(
                 _Context(),
                 BiliShareArguments(
                     frame="bili_scan_0.png",
                     title="视频A",
+                    url="https://www.bilibili.com/video/BV1xx",
                     note="这画面好刺激",
                 ),
             )
 
         self.assertEqual(result.status, AgentToolStatus.COMPLETED)
         self.assertIn("/send_image", calls[0])
-        history.assert_awaited_once()
-        kwargs = history.await_args.kwargs
-        self.assertEqual(kwargs["source"], "bili")
-        self.assertIn("视频A", kwargs["content"])
-        self.assertEqual(kwargs["content_parts"][0].url, "https://cos.example/f.png")
+        # 工具只声明交付内容，聊天历史与链接呈现交给交付层
+        self.assertEqual(result.content_parts[0].type, "image")
+        self.assertEqual(result.content_parts[0].url, "https://cos.example/f.png")
+        self.assertEqual(result.sources[0].url, "https://www.bilibili.com/video/BV1xx")
+        self.assertIn("视频链接", result.safe_for_model)
+        self.assertEqual(len(result.context_notes), 1)
+        self.assertIn("BV1xx", result.context_notes[0].text)
 
     async def test_share_fails_when_bridge_rejects(self):
         async def fake_run(command: str, **kwargs):

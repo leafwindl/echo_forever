@@ -229,6 +229,7 @@ async def _notify_completed(job: dict, result: dict) -> None:
     conversation_id = str(job.get("conversation_id") or "")
     items = list(result.get("items") or [])
     segments: tuple[str, ...] = ()
+    reply = None
     try:
         reply = await generate_proactive_action(
             user_id=user_id,
@@ -264,12 +265,24 @@ async def _notify_completed(job: dict, result: dict) -> None:
             )
         except Exception:
             logger.warning("bili scan notify delivery failed", exc_info=True)
+
+    # 图片和链接由交付层统一拼进聊天消息，工具不自写历史、不写死文案。
+    content = "\n".join(segments)
+    link = ""
+    if reply is not None:
+        reply_sources = getattr(reply, "sources", ()) or ()
+        if reply_sources:
+            link = str(getattr(reply_sources[0], "url", "") or "").strip()
+    if link and link not in content:
+        content = f"{content}\n视频链接：{link}"
     try:
         await deliver_external_assistant_message(
             user_id=user_id,
-            content="\n".join(segments),
+            content=content,
             idempotency_key=f"bili_scan_done:{job['job_id']}",
             source="bili",
+            content_parts=(getattr(reply, "content_parts", ()) or ()) if reply is not None else (),
+            context_notes=(getattr(reply, "context_notes", ()) or ()) if reply is not None else (),
         )
     except Exception:
         logger.warning("bili scan notify history failed", exc_info=True)
