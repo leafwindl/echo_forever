@@ -220,6 +220,7 @@ def _instruction(
 
 async def _notify_completed(job: dict, result: dict) -> None:
     from features.chat.public import (
+        compose_reply_text,
         deliver_external_assistant_message,
         generate_proactive_action,
     )
@@ -267,14 +268,11 @@ async def _notify_completed(job: dict, result: dict) -> None:
             logger.warning("bili scan notify delivery failed", exc_info=True)
 
     # 图片和链接由交付层统一拼进聊天消息，工具不自写历史、不写死文案。
-    content = "\n".join(segments)
-    link = ""
+    reply_sources = ()
     if reply is not None:
         reply_sources = getattr(reply, "sources", ()) or ()
-        if reply_sources:
-            link = str(getattr(reply_sources[0], "url", "") or "").strip()
-    if link and link not in content:
-        content = f"{content}\n视频链接：{link}"
+    segments = compose_reply_text(segments, reply_sources)
+    content = "\n".join(segments)
     try:
         await deliver_external_assistant_message(
             user_id=user_id,

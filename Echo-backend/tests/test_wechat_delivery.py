@@ -9,10 +9,39 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from features.agent.domain.entities import ContentPart
-from features.chat.public import build_chat_delivery_items
+from features.agent.domain.entities import ContentPart, SourceReference
+from features.chat.public import build_chat_delivery_items, compose_reply_text
 from features.desktop.application import wechat_events
 from features.desktop.application.remote_command import RemoteCommandResult
+
+
+class ComposeReplyTextTests(unittest.TestCase):
+    def test_source_link_is_appended_to_last_segment(self):
+        segments = compose_reply_text(
+            ("喏，这个挺好看",),
+            (SourceReference(title="视频A", url="https://www.bilibili.com/video/BV1xx"),),
+        )
+
+        self.assertEqual(segments[-1], "喏，这个挺好看\n链接：https://www.bilibili.com/video/BV1xx")
+
+    def test_no_sources_keeps_segments_unchanged(self):
+        segments = compose_reply_text(("就一句话",), ())
+
+        self.assertEqual(segments, ("就一句话",))
+
+    def test_duplicate_urls_are_deduped(self):
+        source = SourceReference(title="视频A", url="https://example.com/v")
+        segments = compose_reply_text(("看这个",), (source, source))
+
+        self.assertEqual(segments[-1].count("链接："), 1)
+
+    def test_empty_segments_become_link_only(self):
+        segments = compose_reply_text(
+            (),
+            (SourceReference(title="视频A", url="https://example.com/v"),),
+        )
+
+        self.assertEqual(segments, ("链接：https://example.com/v",))
 
 
 def _sticker_part(

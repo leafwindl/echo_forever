@@ -203,7 +203,7 @@ class BiliScanWorkerJudgeTests(unittest.IsolatedAsyncioTestCase):
 
         kwargs = history_sink.await_args.kwargs
         # 链接由交付层确定性地拼进消息，不依赖模型是否愿意转述
-        self.assertIn(f"视频链接：{url}", kwargs["content"])
+        self.assertIn(f"链接：{url}", kwargs["content"])
         self.assertEqual(kwargs["content_parts"][0].url, "https://cos.example/f.png")
         self.assertIn("BV1xx", kwargs["context_notes"][0].text)
 

@@ -13,6 +13,7 @@ from features.chat.public import (
     CHAT_CHANNEL_WECHAT,
     DeliveryItem,
     build_chat_delivery_items,
+    compose_reply_text,
     generate_chat_reply,
 )
 from features.desktop.application.desktop_service import DesktopService
@@ -276,6 +277,7 @@ async def _handle_wechat_message_locked(
         if not segments:
             fallback = (result.reply or "").strip()
             segments = (fallback,) if fallback else ()
+        segments = compose_reply_text(segments, result.sources)
         delivery_items = build_chat_delivery_items(
             segments,
             result.content_parts,

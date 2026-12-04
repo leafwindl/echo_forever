@@ -8,6 +8,7 @@ from features.agent.domain.entities import (
     ContextNote,
     ProactiveAction,
     ProactiveDecision,
+    SourceReference,
 )
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
@@ -109,6 +110,32 @@ def build_chat_delivery_items(
         tuple(part for part in content_parts if part.type == "sticker"),
         sticker_placement,
     )
+
+
+def compose_reply_text(
+    reply_segments: tuple[str, ...],
+    sources: tuple[SourceReference, ...],
+) -> tuple[str, ...]:
+    """把来源链接确定性地附在最后一条回复后面。
+
+    纯文本通道（微信）没有可点击的来源卡片，链接必须进正文；
+    不能指望模型主动转述。APP 有自己的条目也走这里，保持一处口径。
+    """
+    links: list[str] = []
+    seen: set[str] = set()
+    for source in sources:
+        url = source.url.strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        links.append(f"链接：{url}")
+    if not links:
+        return reply_segments
+    if not reply_segments:
+        return ("\n".join(links),)
+    segments = list(reply_segments)
+    segments[-1] = f"{segments[-1]}\n" + "\n".join(links)
+    return tuple(segments)
 
 
 async def generate_chat_reply(
@@ -399,6 +426,7 @@ __all__ = [
     "DeliveryItem",
     "ExternalAssistantDelivery",
     "build_chat_delivery_items",
+    "compose_reply_text",
     "clear_chat_context",
     "deliver_external_assistant_message",
     "accept_chat_message",
