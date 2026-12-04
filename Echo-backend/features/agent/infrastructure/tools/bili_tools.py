@@ -189,9 +189,13 @@ async def _share(context: ToolExecutionContext, parsed: BiliShareArguments) -> A
     note_text = f"分享过 B 站视频《{title}》"
     if clean_url:
         note_text += f"，链接 {clean_url}"
+    # 只如实回报做了什么、链接是什么；要不要讲给用户由模型按语境判断。
+    safe_summary = f"已经把《{title}》的图片发给叶子了。"
+    if clean_url:
+        safe_summary += f"\n视频链接：{clean_url}"
     return _completed(
         "bili_share",
-        safe_for_model=f"已经把《{title}》发给叶子了。",
+        safe_for_model=safe_summary,
         data={"title": title, "frame": frame, "url": clean_url},
         context_notes=(ContextNote(text=note_text),),
     )
