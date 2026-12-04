@@ -165,5 +165,48 @@ class BiliScanWorkerJudgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scored[0]["frame"], "c.png")
 
 
+    async def test_notify_appends_video_link_and_delivery_parts(self):
+        from features.agent.domain.entities import ContentPart, ContextNote, SourceReference
+
+        url = "https://www.bilibili.com/video/BV1xx"
+        reply = SimpleNamespace(
+            reply_segments=("喏，这个挺好看",),
+            reply_text="",
+            tool_results=(),
+            sources=(SourceReference(title="视频A", url=url),),
+            content_parts=(ContentPart(type="image", url="https://cos.example/f.png"),),
+            context_notes=(ContextNote(text=f"分享过 B 站视频《视频A》，链接 {url}"),),
+        )
+        with (
+            patch(
+                "features.chat.public.generate_proactive_action",
+                new=AsyncMock(return_value=reply),
+            ),
+            patch(
+                "features.desktop.public.send_wechat_message",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "features.chat.public.deliver_external_assistant_message",
+                new=AsyncMock(),
+            ) as history_sink,
+        ):
+            await _notify_completed(
+                {
+                    "job_id": "job_1",
+                    "user_id": "user_a",
+                    "conversation_id": "conv_a",
+                    "round": 1,
+                },
+                {"items": []},
+            )
+
+        kwargs = history_sink.await_args.kwargs
+        # 链接由交付层确定性地拼进消息，不依赖模型是否愿意转述
+        self.assertIn(f"视频链接：{url}", kwargs["content"])
+        self.assertEqual(kwargs["content_parts"][0].url, "https://cos.example/f.png")
+        self.assertIn("BV1xx", kwargs["context_notes"][0].text)
+
+
 if __name__ == "__main__":
     unittest.main()
