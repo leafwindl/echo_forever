@@ -1028,6 +1028,8 @@ class PostgresProactiveChatRepository:
                         "reply_group_id": group_id,
                         "sequence_in_group": sequence,
                         "in_reply_to_message_id": None,
+                        "conversation_channel": None,
+                        "producer": "proactive",
                         "created_at": now.isoformat(),
                     }
                 )

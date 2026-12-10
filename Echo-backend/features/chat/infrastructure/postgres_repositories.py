@@ -599,14 +599,23 @@ def get_history(
     after_message_id: int = 0,
     before_message_id: int | None = None,
     timezone_name: str = "UTC",
+    channel: str | None = None,
 ) -> list[dict[str, str]]:
+    """读取历史消息。
+
+    `channel` 为可选过滤：只匹配该对话渠道的消息；自主消息（渠道为 NULL）
+    不会出现在过滤结果里。上下文装配默认不传，保持既有行为。
+    """
     with get_connection() as conn:
         with conn.cursor() as cursor:
             before_clause = "AND id < %s" if before_message_id is not None else ""
+            channel_clause = "AND conversation_channel = %s" if channel is not None else ""
             if conversation_id:
                 params: list[object] = [user_id, conversation_id, after_message_id]
                 if before_message_id is not None:
                     params.append(before_message_id)
+                if channel is not None:
+                    params.append(channel)
                 params.append(limit)
                 cursor.execute(
                     f"""
@@ -617,6 +626,7 @@ def get_history(
                       AND conversation_id = %s
                       AND id > %s
                       {before_clause}
+                      {channel_clause}
                       AND status = 'active'
                       AND NOT EXISTS (
                           SELECT 1 FROM device_voice_turns dvt
@@ -633,6 +643,8 @@ def get_history(
                 params = [user_id, after_message_id]
                 if before_message_id is not None:
                     params.append(before_message_id)
+                if channel is not None:
+                    params.append(channel)
                 params.append(limit)
                 cursor.execute(
                     f"""
@@ -642,6 +654,7 @@ def get_history(
                     WHERE user_id = %s
                       AND id > %s
                       {before_clause}
+                      {channel_clause}
                       AND status = 'active'
                       AND NOT EXISTS (
                           SELECT 1 FROM device_voice_turns dvt

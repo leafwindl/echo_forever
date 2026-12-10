@@ -14,6 +14,7 @@ CHAT_VISIBILITY_WECHAT = "wechat_history"
 CHANNEL_LABELS = {
     CHAT_CHANNEL_APP: "主客户端",
     CHAT_CHANNEL_WECHAT: "微信端",
+    CHAT_CHANNEL_DEVICE: "设备",
 }
 
 

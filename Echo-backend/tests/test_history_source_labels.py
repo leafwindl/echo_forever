@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 from features.chat.domain.entities import ChatHistoryMessage
 from features.chat.infrastructure.postgres_repositories import (
@@ -51,10 +52,10 @@ class HistorySourceLabelTests(unittest.TestCase):
             "微信端",
         )
 
-    def test_device_voice_keeps_its_channel_name(self):
+    def test_device_voice_uses_chinese_label(self):
         self.assertEqual(
             _history_source_label(_row(channel="device_voice")),
-            "device_voice",
+            "设备",
         )
 
     def test_autonomous_bili_message_uses_producer_label(self):
@@ -137,6 +138,100 @@ class HistoryResponseTests(unittest.TestCase):
 
         self.assertEqual(response.conversation_channel, "wechat")
         self.assertEqual(response.producer, "agent")
+
+
+class LoadBatchQueryTests(unittest.TestCase):
+    """Worker 领取批次时，SQL 必须取到行映射器需要的列。"""
+
+    def test_batch_query_selects_new_columns(self):
+        captured: list[str] = []
+
+        class _Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, query, *_args):
+                captured.append(query)
+
+            def fetchall(self):
+                return []
+
+            def fetchone(self):
+                return None
+
+        class _Connection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def cursor(self):
+                return _Cursor()
+
+        from features.chat.domain.entities import ChatTurnJob, ChatTurnStatus
+        from features.chat.infrastructure import async_postgres_repository as async_repo
+
+        turn = ChatTurnJob(
+            turn_id="turn_1",
+            user_id="user-a",
+            conversation_id="conv-a",
+            status=ChatTurnStatus.RUNNING,
+            input_first_message_id=1,
+            input_last_message_id=1,
+            message_count=1,
+            character_count=2,
+            attempt_count=0,
+            max_attempts=3,
+        )
+
+        with patch.object(async_repo, "get_connection", new=lambda: _Connection()):
+            async_repo.PostgresAsyncChatRepository().load_batch(turn)
+
+        join_query = next(query for query in captured if "FROM chat_messages" in query)
+        self.assertIn("conversation_channel", join_query)
+        self.assertIn("producer", join_query)
+
+
+class RealtimePayloadTests(unittest.TestCase):
+    """实时推送与重连补历史的字段必须一致。"""
+
+    def test_reply_group_payload_includes_source_fields(self):
+        from features.chat.application.process_turns import ProcessPendingChatTurns
+        from features.chat.domain.entities import (
+            ChatDeliveryPresentation,
+            ChatReplyGroup,
+        )
+
+        message = ChatHistoryMessage(
+            message_id=1,
+            role="assistant",
+            message_type="text",
+            content="刚刷到",
+            content_parts=(),
+            created_at=datetime(2026, 12, 10, 2, 30, tzinfo=UTC),
+            conversation_channel=None,
+            producer="bili_worker",
+        )
+        group = ChatReplyGroup(
+            turn_id="turn_1",
+            reply_group_id="group_1",
+            conversation_id="conv-a",
+            messages=(message,),
+            presentation=ChatDeliveryPresentation(
+                agent_elapsed_ms=0,
+                initial_delay_ms=0,
+                message_delays_ms=(0,),
+            ),
+        )
+
+        payload = ProcessPendingChatTurns._reply_group_payload(group)
+
+        self.assertIsNone(payload["messages"][0]["conversation_channel"])
+        self.assertEqual(payload["messages"][0]["producer"], "bili_worker")
 
 
 if __name__ == "__main__":

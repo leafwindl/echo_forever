@@ -226,6 +226,8 @@ class ProcessPendingChatTurns:
                     "reply_group_id": message.reply_group_id,
                     "sequence_in_group": message.sequence_in_group,
                     "in_reply_to_message_id": message.in_reply_to_message_id,
+                    "conversation_channel": message.conversation_channel,
+                    "producer": message.producer,
                     "created_at": message.created_at.isoformat(),
                 }
                 for message in group.messages

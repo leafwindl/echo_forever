@@ -231,7 +231,8 @@ class PostgresAsyncChatRepository:
                     """
                     SELECT id, message_id, client_message_id, role, content,
                            message_type, agent_turn_id, reply_group_id,
-                           sequence_in_group, in_reply_to_message_id, created_at
+                           sequence_in_group, in_reply_to_message_id, created_at,
+                           conversation_channel, producer
                     FROM chat_messages
                     WHERE user_id = %s
                       AND conversation_id = %s
