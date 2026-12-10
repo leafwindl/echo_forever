@@ -681,6 +681,57 @@ def get_history(
     )
 
 
+def get_message_by_id(user_id: str, message_id: str) -> dict[str, object] | None:
+    """按稳定 message_id 取原始消息与附件，供摘要来源回查。
+
+    `user_id` 必须由调用方（Runtime）注入，不能来自模型，避免跨用户读取。
+    """
+    clean_message_id = message_id.strip()
+    if not clean_message_id:
+        return None
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT id, message_id, role, content, message_type, created_at,
+                   conversation_channel, producer, in_reply_to_message_id,
+                   agent_turn_id, reply_group_id, sequence_in_group
+            FROM chat_messages
+            WHERE user_id = %s AND message_id = %s
+            """,
+            (user_id, clean_message_id),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        attachments = _load_message_attachments(conn, [clean_message_id])
+
+    attachment_rows = attachments.get(clean_message_id, ())
+    return {
+        "message_id": str(row["message_id"]),
+        "internal_id": int(row["id"]),
+        "role": str(row["role"]),
+        "content": str(row["content"]),
+        "message_type": str(row["message_type"]),
+        "conversation_channel": (
+            str(row["conversation_channel"])
+            if row["conversation_channel"] is not None
+            else None
+        ),
+        "producer": str(row["producer"] or ""),
+        "in_reply_to_message_id": (
+            int(row["in_reply_to_message_id"])
+            if row["in_reply_to_message_id"] is not None
+            else None
+        ),
+        "agent_turn_id": str(row["agent_turn_id"] or ""),
+        "reply_group_id": str(row["reply_group_id"] or ""),
+        "sequence_in_group": int(row["sequence_in_group"] or 0),
+        "created_at": row["created_at"].isoformat(),
+        "content_parts": _history_content_parts(attachment_rows),
+        "sources": _history_sources(attachment_rows),
+    }
+
+
 def _render_timestamped_history(
     rows,
     timezone_name: str,

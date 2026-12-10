@@ -1,4 +1,5 @@
 import logging
+import re
 
 from providers.llm_provider import get_llm_provider
 from shared.config import settings
@@ -6,6 +7,53 @@ from shared.config import settings
 from features.chat.infrastructure import postgres_repositories
 
 logger = logging.getLogger(__name__)
+
+# 摘要条目格式：`- source_message_id=<id> | <事实>`
+_SOURCE_LINE = re.compile(r"^-\s*source_message_id=(\d+)\s*\|\s*(.+)$")
+_SOURCE_ID = re.compile(r"source_message_id=(\d+)")
+
+
+def _allowed_source_ids(
+    existing_summary: str,
+    messages_to_summarize: list[dict[str, object]],
+) -> set[int]:
+    """本次允许引用的来源 ID。
+
+    新引用必须来自本次候选；旧摘要里已经存在的 ID 也允许保留，
+    否则每次合并都会把历史事实整条删掉。
+    """
+    allowed = {int(message.get("id", 0)) for message in messages_to_summarize}
+    allowed.discard(0)
+    allowed.update(int(value) for value in _SOURCE_ID.findall(existing_summary))
+    return allowed
+
+
+def _sanitize_summary(summary: str, allowed_ids: set[int]) -> str:
+    """丢弃引用了集合外来源的条目，连带内容一起删。
+
+    只删 ID 不删内容会让摘要失去可回查的依据。
+    """
+    lines: list[str] = []
+    for raw_line in summary.splitlines():
+        match = _SOURCE_LINE.match(raw_line.strip())
+        if match and int(match.group(1)) not in allowed_ids:
+            continue
+        lines.append(raw_line)
+
+    cleaned = "\n".join(lines).strip()
+    # 条目全被删掉时，留下空区块会误导后续渲染，直接移除。
+    cleaned = re.sub(
+        r"\[USER_FACTS\]\s*\[/USER_FACTS\]",
+        "",
+        cleaned,
+    ).strip()
+    cleaned = re.sub(
+        r"\[DORMANT_TOPICS\]\s*\[/DORMANT_TOPICS\]",
+        "",
+        cleaned,
+    ).strip()
+    return cleaned
+
 
 
 def _format_messages_for_summary(messages: list[dict[str, object]]) -> str:
@@ -85,6 +133,20 @@ async def maybe_update_conversation_summary(user_id: str, conversation_id: str) 
             "Conversation summary returned empty content for conversation_id=%s", conversation_id
         )
         return False
+
+    allowed_ids = _allowed_source_ids(existing_summary, messages_to_summarize)
+    sanitized_summary = _sanitize_summary(updated_summary, allowed_ids)
+    if not sanitized_summary:
+        logger.warning(
+            "Conversation summary dropped every entry for conversation_id=%s", conversation_id
+        )
+        return False
+    if sanitized_summary != updated_summary:
+        logger.info(
+            "Conversation summary pruned unsupported source ids conversation_id=%s",
+            conversation_id,
+        )
+    updated_summary = sanitized_summary
 
     postgres_repositories.update_conversation_summary(
         user_id=user_id,
