@@ -142,29 +142,6 @@ def update_conversation_summary(
         )
 
 
-def add_message(
-    user_id: str,
-    role: str,
-    content: str,
-    conversation_id: str | None = None,
-    message_type: str = "text",
-    conn=None,
-) -> int:
-    if conn is None:
-        with transaction() as tx:
-            return add_message(user_id, role, content, conversation_id, message_type, conn=tx)
-
-    internal_id, _ = _add_message_record(
-        user_id=user_id,
-        role=role,
-        content=content,
-        conversation_id=conversation_id,
-        message_type=message_type,
-        conn=conn,
-    )
-    return internal_id
-
-
 def _add_message_record(
     user_id: str,
     role: str,
@@ -177,9 +154,10 @@ def _add_message_record(
     reply_group_id: str | None = None,
     sequence_in_group: int = 0,
     in_reply_to_message_id: int | None = None,
-    source: str | None = None,
-    channel: str = CHAT_CHANNEL_APP,
     visibility: str = CHAT_VISIBILITY_MAIN,
+    *,
+    producer: str,
+    conversation_channel: str | None = None,
 ) -> tuple[int, str]:
     ensure_user_identity(user_id=user_id, conn=conn)
     message_id = f"msg_{uuid.uuid4().hex}"
@@ -189,7 +167,8 @@ def _add_message_record(
             INSERT INTO chat_messages (
                 message_id, client_message_id, user_id, conversation_id, role,
                 content, message_type, agent_turn_id, reply_group_id,
-                sequence_in_group, in_reply_to_message_id, source, channel, visibility
+                sequence_in_group, in_reply_to_message_id, producer,
+                conversation_channel, visibility
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
@@ -206,8 +185,8 @@ def _add_message_record(
                 reply_group_id,
                 sequence_in_group,
                 in_reply_to_message_id,
-                source,
-                channel,
+                producer,
+                conversation_channel,
                 visibility,
             ),
         )
@@ -241,9 +220,8 @@ def add_external_assistant_message(
     user_id: str,
     content: str,
     idempotency_key: str,
-    source: str,
+    producer: str,
     content_parts: tuple[ContentPart, ...] = (),
-    channel: str = CHAT_CHANNEL_APP,
     context_notes: tuple[ContextNote, ...] = (),
 ) -> ExternalAssistantDelivery:
     with transaction() as conn:
@@ -298,8 +276,8 @@ def add_external_assistant_message(
             conn=conn,
             client_message_id=idempotency_key,
             reply_group_id=reply_group_id,
-            source=source,
-            channel=channel,
+            producer=producer,
+            conversation_channel=None,
         )
         _add_message_attachments(conn, user_id, stable_id, content_parts, 0)
         _add_context_notes(conn, user_id, stable_id, context_notes, position_offset=100)
@@ -333,7 +311,7 @@ def add_internal_assistant_note(
     user_id: str,
     conversation_id: str,
     content: str,
-    source: str = "agent_action",
+    producer: str,
 ) -> int:
     """写一条不展示给客户端、但会进上下文的内部记录（纯动作留痕）。"""
     with transaction() as conn:
@@ -344,8 +322,8 @@ def add_internal_assistant_note(
             conversation_id=conversation_id,
             message_type="text",
             conn=conn,
-            source=source,
-            channel=source,
+            producer=producer,
+            conversation_channel=None,
             visibility="internal",
         )
         return internal_id
@@ -461,7 +439,7 @@ def add_chat_turn(
     assistant_message_type: str = "text",
     user_content_parts: tuple[ContentPart, ...] = (),
     assistant_content_parts: tuple[ContentPart, ...] = (),
-    channel: str = CHAT_CHANNEL_APP,
+    conversation_channel: str = CHAT_CHANNEL_APP,
     visibility: str = CHAT_VISIBILITY_MAIN,
     context_notes: tuple[ContextNote, ...] = (),
 ) -> tuple[int, int]:
@@ -473,8 +451,9 @@ def add_chat_turn(
             conversation_id=conversation_id,
             message_type=user_message_type,
             conn=conn,
-            channel=channel,
+            conversation_channel=conversation_channel,
             visibility=visibility,
+            producer="inbound",
         )
         _add_message_attachments(
             conn,
@@ -490,8 +469,10 @@ def add_chat_turn(
             conversation_id=conversation_id,
             message_type=assistant_message_type,
             conn=conn,
-            channel=channel,
+            in_reply_to_message_id=user_message_id,
+            conversation_channel=conversation_channel,
             visibility=visibility,
+            producer="agent",
         )
         _add_message_attachments(
             conn,

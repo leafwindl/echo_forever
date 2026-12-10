@@ -217,8 +217,15 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
             reply_group_id TEXT,
             sequence_in_group INTEGER NOT NULL DEFAULT 0,
             in_reply_to_message_id BIGINT,
-            source TEXT,
-            channel TEXT NOT NULL DEFAULT 'app_chat',
+            producer TEXT NOT NULL
+                CHECK (producer IN (
+                    'inbound', 'agent', 'proactive', 'bili_worker', 'presence', 'system'
+                )),
+            conversation_channel TEXT
+                CHECK (conversation_channel IS NULL
+                       OR conversation_channel IN (
+                           'app_chat', 'wechat', 'douyin', 'device_voice'
+                       )),
             visibility TEXT NOT NULL DEFAULT 'main_chat',
             status TEXT NOT NULL DEFAULT 'active',
             summarized_at TIMESTAMPTZ,
@@ -236,18 +243,7 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
         "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS in_reply_to_message_id BIGINT",
         """
         ALTER TABLE chat_messages
-        ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'app_chat'
-        """,
-        """
-        ALTER TABLE chat_messages
         ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'main_chat'
-        """,
-        """
-        UPDATE chat_messages
-        SET channel = 'device_voice', visibility = 'device_history'
-        WHERE message_type IN ('voice_asr', 'voice_reply')
-          AND channel = 'app_chat'
-          AND visibility = 'main_chat'
         """,
         """
         CREATE TABLE IF NOT EXISTS conversation_events (

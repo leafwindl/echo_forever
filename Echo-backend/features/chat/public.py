@@ -281,9 +281,14 @@ def record_internal_assistant_note(
     user_id: str,
     conversation_id: str,
     content: str,
-    source: str = "agent_action",
+    producer: str,
+    event_source: str = "",
 ) -> int:
-    """记录一次纯动作的结果：不进客户端展示，但会进聊天上下文。"""
+    """记录一次纯动作的结果：不进客户端展示，但会进聊天上下文。
+
+    producer 是消息产生者（新模型），event_source 是事件流来源（既有合同），
+    两者独立；未显式给出事件来源时沿用 producer。
+    """
     from features.chat.infrastructure.postgres_repositories import (
         add_internal_assistant_note,
     )
@@ -292,12 +297,12 @@ def record_internal_assistant_note(
         user_id=user_id,
         conversation_id=conversation_id,
         content=content,
-        source=source,
+        producer=producer,
     )
     try:
         record_conversation_event(
             event_type=EVENT_MESSAGE,
-            source=source,
+            source=event_source or producer,
             actor=ACTOR_ECHO,
             user_id=user_id,
             conversation_id=conversation_id,
@@ -344,18 +349,17 @@ async def deliver_external_assistant_message(
     user_id: str,
     content: str,
     idempotency_key: str,
-    source: str,
+    producer: str,
+    event_source: str = "",
     content_parts: tuple[ContentPart, ...] = (),
-    channel: str = CHAT_CHANNEL_WECHAT,
     context_notes: tuple[ContextNote, ...] = (),
 ) -> ExternalAssistantDelivery:
     delivery = add_external_assistant_message(
         user_id=user_id,
         content=content,
         idempotency_key=idempotency_key,
-        source=source,
+        producer=producer,
         content_parts=content_parts,
-        channel=channel,
         context_notes=context_notes,
     )
     if delivery.replayed:
@@ -364,7 +368,7 @@ async def deliver_external_assistant_message(
     try:
         record_conversation_event(
             event_type=EVENT_MESSAGE,
-            source=source,
+            source=event_source or producer,
             actor=ACTOR_ECHO,
             user_id=user_id,
             conversation_id=delivery.conversation_id,
@@ -385,7 +389,7 @@ async def deliver_external_assistant_message(
                 "turn_id": "",
                 "reply_group_id": message.reply_group_id,
                 "conversation_id": delivery.conversation_id,
-                "origin": source,
+                "origin": producer,
                 "presentation": {
                     "agent_elapsed_ms": 0,
                     "initial_delay_ms": 0,

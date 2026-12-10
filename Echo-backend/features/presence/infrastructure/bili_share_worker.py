@@ -277,7 +277,8 @@ async def _send_share(item: dict) -> None:
             user_id=_owner_user_id(),
             content=f"刚刷到一个视频《{title}》，觉得挺有意思，分享给你了。",
             idempotency_key=f"bili_share:{item.get('url') or title}:{text[:24]}",
-            source="bili",
+            producer="bili_worker",
+            event_source="bili",
             content_parts=content_parts,
         )
     except Exception:

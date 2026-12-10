@@ -125,7 +125,7 @@ class ChatConversationRepositoryAdapter(ChatConversationRepository):
         assistant_message_type: str,
         user_content_parts=(),
         assistant_content_parts=(),
-        channel: str = CHAT_CHANNEL_APP,
+        conversation_channel: str = CHAT_CHANNEL_APP,
         visibility: str = CHAT_VISIBILITY_MAIN,
         context_notes=(),
     ) -> tuple[int, int]:
@@ -138,7 +138,7 @@ class ChatConversationRepositoryAdapter(ChatConversationRepository):
             assistant_message_type=assistant_message_type,
             user_content_parts=user_content_parts,
             assistant_content_parts=assistant_content_parts,
-            channel=channel,
+            conversation_channel=conversation_channel,
             visibility=visibility,
             context_notes=context_notes,
         )

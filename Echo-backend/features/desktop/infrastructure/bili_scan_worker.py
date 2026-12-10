@@ -278,7 +278,8 @@ async def _notify_completed(job: dict, result: dict) -> None:
             user_id=user_id,
             content=content,
             idempotency_key=f"bili_scan_done:{job['job_id']}",
-            source="bili",
+            producer="bili_worker",
+            event_source="bili",
             content_parts=(getattr(reply, "content_parts", ()) or ()) if reply is not None else (),
             context_notes=(getattr(reply, "context_notes", ()) or ()) if reply is not None else (),
         )
@@ -295,7 +296,8 @@ async def _notify_completed(job: dict, result: dict) -> None:
             user_id=user_id,
             conversation_id=conversation_id,
             content=f"刚刷到的B站候选：\n{candidates}",
-            source="bili",
+            producer="bili_worker",
+            event_source="bili",
         )
     except Exception:
         logger.warning("bili scan candidate history failed", exc_info=True)
@@ -316,7 +318,8 @@ async def _notify_failed(job: dict) -> None:
             user_id=user_id,
             content=text,
             idempotency_key=f"bili_scan_failed:{job['job_id']}",
-            source="bili",
+            producer="bili_worker",
+            event_source="bili",
         )
     except Exception:
         logger.warning("bili scan failure history failed", exc_info=True)

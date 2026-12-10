@@ -51,7 +51,7 @@ class FakeConversationRepository:
         assistant_message_type,
         user_content_parts=(),
         assistant_content_parts=(),
-        channel="app_chat",
+        conversation_channel="app_chat",
         visibility="main_chat",
         context_notes=(),
     ):
@@ -65,7 +65,7 @@ class FakeConversationRepository:
                 "assistant_message_type": assistant_message_type,
                 "user_content_parts": user_content_parts,
                 "assistant_content_parts": assistant_content_parts,
-                "channel": channel,
+                "conversation_channel": conversation_channel,
                 "visibility": visibility,
                 "context_notes": context_notes,
             }

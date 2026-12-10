@@ -1000,6 +1000,8 @@ class PostgresProactiveChatRepository:
                     agent_turn_id=agent_turn_id or job.job_id,
                     reply_group_id=group_id,
                     sequence_in_group=sequence,
+                    producer="proactive",
+                    conversation_channel=None,
                 )
                 postgres_repositories._add_message_attachments(
                     conn, job.user_id, stable_id, parts, 0 if not content else 1

@@ -154,7 +154,7 @@ class BiliShareSendTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(self.history_call)
         kwargs = self.history_call.kwargs
-        self.assertEqual(kwargs["source"], "bili")
+        self.assertEqual(kwargs["producer"], "bili_worker")
         self.assertIn("刚刷到一个视频《火山温泉》", kwargs["content"])
         self.assertEqual(kwargs["content_parts"], ())
         self.assertTrue(kwargs["idempotency_key"].startswith("bili_share:"))

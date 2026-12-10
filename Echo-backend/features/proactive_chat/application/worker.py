@@ -408,7 +408,8 @@ class ProcessProactiveChatJobs:
                             user_id=job.user_id,
                             content=note,
                             idempotency_key=f"agenda_action:{goal.goal_id}",
-                            source="presence",
+                            producer="presence",
+                            event_source="presence",
                         )
                     except Exception:
                         logger.warning("activity history failed", exc_info=True)
@@ -420,7 +421,8 @@ class ProcessProactiveChatJobs:
                             user_id=job.user_id,
                             conversation_id=conversation_id,
                             content=note,
-                            source="presence_action",
+                            producer="presence",
+                            event_source="presence_action",
                         )
                     except Exception:
                         logger.warning("record pure action note failed", exc_info=True)

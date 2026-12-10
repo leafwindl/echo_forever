@@ -57,6 +57,8 @@ class ChatPostgresRepositoryTests(unittest.TestCase):
                 conversation_id=None,
                 message_type="voice_asr",
                 conn=_FakeConnection(cursor),
+                producer="inbound",
+                conversation_channel="device_voice",
             )
 
         reset_calls = [
@@ -78,6 +80,8 @@ class ChatPostgresRepositoryTests(unittest.TestCase):
                 conversation_id=None,
                 message_type="voice_reply",
                 conn=_FakeConnection(cursor),
+                producer="agent",
+                conversation_channel="device_voice",
             )
 
         self.assertFalse(
@@ -101,6 +105,60 @@ class ChatPostgresRepositoryTests(unittest.TestCase):
         self.assertFalse(has_more)
         page_query = next(query for query, _ in cursor.calls if "FROM chat_messages" in query)
         self.assertIn("visibility = 'main_chat'", page_query)
+
+
+class ChatTurnContractTests(unittest.TestCase):
+    """同步回合必须把助手回复关联回触发它的用户消息，且渠道继承。"""
+
+    def test_sync_turn_links_assistant_to_user_message(self):
+        from contextlib import contextmanager
+
+        captured: list[dict] = []
+
+        @contextmanager
+        def fake_transaction():
+            yield object()
+
+        def fake_add_message_record(**kwargs):
+            captured.append(kwargs)
+            index = len(captured)
+            return index * 10, f"msg_{index}"
+
+        with (
+            patch.object(postgres_repositories, "transaction", new=fake_transaction),
+            patch.object(
+                postgres_repositories,
+                "_add_message_record",
+                new=fake_add_message_record,
+            ),
+            patch.object(postgres_repositories, "_add_message_attachments"),
+            patch.object(postgres_repositories, "_add_context_notes"),
+        ):
+            postgres_repositories.add_chat_turn(
+                user_id="user-a",
+                conversation_id="conv-a",
+                user_message="你好",
+                assistant_reply="在呢",
+                conversation_channel="wechat",
+            )
+
+        self.assertEqual(len(captured), 2)
+        user_call, assistant_call = captured
+        self.assertEqual(user_call["producer"], "inbound")
+        self.assertEqual(user_call["conversation_channel"], "wechat")
+        self.assertEqual(assistant_call["producer"], "agent")
+        self.assertEqual(assistant_call["conversation_channel"], "wechat")
+        self.assertEqual(assistant_call["in_reply_to_message_id"], 10)
+
+    def test_internal_note_requires_explicit_producer(self):
+        from features.chat.public import record_internal_assistant_note
+
+        with self.assertRaises(TypeError):
+            record_internal_assistant_note(
+                user_id="user-a",
+                conversation_id="conv-a",
+                content="内部留痕",
+            )
 
 
 if __name__ == "__main__":

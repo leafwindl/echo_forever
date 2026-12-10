@@ -34,9 +34,9 @@ class PostgresSchemaTests(unittest.TestCase):
         self.assertIn("token_hash TEXT NOT NULL UNIQUE", schema_text)
         self.assertIn("CREATE TABLE IF NOT EXISTS speaker_profiles", schema_text)
         self.assertIn("CREATE TABLE IF NOT EXISTS device_voice_turns", schema_text)
-        self.assertIn("channel TEXT NOT NULL DEFAULT 'app_chat'", schema_text)
+        self.assertIn("conversation_channel TEXT", schema_text)
+        self.assertIn("producer TEXT NOT NULL", schema_text)
         self.assertIn("visibility TEXT NOT NULL DEFAULT 'main_chat'", schema_text)
-        self.assertIn("SET channel = 'device_voice', visibility = 'device_history'", schema_text)
         self.assertIn("storage_provider TEXT NOT NULL", schema_text)
 
     def test_schema_contains_user_persona_settings(self):

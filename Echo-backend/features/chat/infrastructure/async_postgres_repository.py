@@ -11,6 +11,7 @@ from features.agent.domain.delivery import (
 )
 from features.agent.domain.entities import ContentPart
 from features.chat.domain.entities import (
+    CHAT_CHANNEL_APP,
     ChatAcceptedTurn,
     ChatBatchInput,
     ChatDeliveryPresentation,
@@ -110,6 +111,8 @@ class PostgresAsyncChatRepository:
                 message_type=message_type,
                 conn=conn,
                 client_message_id=client_message_id,
+                producer="inbound",
+                conversation_channel=CHAT_CHANNEL_APP,
             )
             postgres_repositories._add_message_attachments(
                 conn,
@@ -356,6 +359,8 @@ class PostgresAsyncChatRepository:
                     reply_group_id=reply_group_id,
                     sequence_in_group=sequence,
                     in_reply_to_message_id=turn.input_last_message_id,
+                    producer="agent",
+                    conversation_channel=CHAT_CHANNEL_APP,
                 )
                 postgres_repositories._add_message_attachments(
                     conn,

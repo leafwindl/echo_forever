@@ -31,7 +31,7 @@ class ChatConversationRepository(Protocol):
         assistant_message_type: str,
         user_content_parts: tuple[ContentPart, ...] = (),
         assistant_content_parts: tuple[ContentPart, ...] = (),
-        channel: str = CHAT_CHANNEL_APP,
+        conversation_channel: str = CHAT_CHANNEL_APP,
         visibility: str = CHAT_VISIBILITY_MAIN,
         context_notes: tuple[ContextNote, ...] = (),
     ) -> tuple[int, int]: ...
