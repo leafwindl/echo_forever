@@ -9,6 +9,7 @@ from shared.config import settings
 from features.agent.domain.entities import ContentPart, ContextNote, SourceReference
 from features.auth.public import ensure_user_identity
 from features.chat.domain.entities import (
+    CHANNEL_LABELS,
     CHAT_CHANNEL_APP,
     CHAT_VISIBILITY_MAIN,
     ChatHistoryMessage,
@@ -231,7 +232,7 @@ def add_external_assistant_message(
                 SELECT id, message_id, client_message_id, role, content,
                        message_type, agent_turn_id, reply_group_id,
                        sequence_in_group, in_reply_to_message_id, created_at,
-                       conversation_id
+                       conversation_id, conversation_channel, producer
                 FROM chat_messages
                 WHERE user_id = %s AND client_message_id = %s
                 LIMIT 1
@@ -258,6 +259,12 @@ def add_external_assistant_message(
                     else None
                 ),
                 created_at=existing["created_at"],
+                conversation_channel=(
+                    str(existing["conversation_channel"])
+                    if existing["conversation_channel"] is not None
+                    else None
+                ),
+                producer=str(existing["producer"] or ""),
             )
             return ExternalAssistantDelivery(
                 conversation_id=str(existing["conversation_id"] or ""),
@@ -298,6 +305,8 @@ def add_external_assistant_message(
             sources=(),
             reply_group_id=reply_group_id,
             created_at=created_at,
+            conversation_channel=None,
+            producer=producer,
         )
         return ExternalAssistantDelivery(
             conversation_id=conversation_id,
@@ -601,7 +610,8 @@ def get_history(
                 params.append(limit)
                 cursor.execute(
                     f"""
-                    SELECT message_id, role, content, created_at, channel
+                    SELECT message_id, role, content, created_at,
+                           conversation_channel, producer
                     FROM chat_messages
                     WHERE user_id = %s
                       AND conversation_id = %s
@@ -626,7 +636,8 @@ def get_history(
                 params.append(limit)
                 cursor.execute(
                     f"""
-                    SELECT message_id, role, content, created_at, channel
+                    SELECT message_id, role, content, created_at,
+                           conversation_channel, producer
                     FROM chat_messages
                     WHERE user_id = %s
                       AND id > %s
@@ -677,6 +688,9 @@ def _render_timestamped_history(
             str(row["content"]),
             (attachments or {}).get(str(row["message_id"] or ""), ()),
         )
+        label = _history_source_label(row)
+        if label:
+            rendered = f"[{label}] {rendered}"
         messages.append(
             {
                 "role": str(row["role"]),
@@ -685,6 +699,24 @@ def _render_timestamped_history(
             }
         )
     return messages
+
+
+# 自主消息没有对话渠道，用 producer 标签说明它由谁发起；
+# 有渠道的消息一律用渠道标签，避免把自主消息误归到 APP/微信。
+_PRODUCER_HISTORY_LABELS = {
+    "bili_worker": "B站自主",
+    "presence": "主动活动",
+    "proactive": "主动消息",
+    "system": "系统",
+}
+
+
+def _history_source_label(row) -> str:
+    channel = str(row.get("conversation_channel") or "").strip()
+    if channel:
+        return CHANNEL_LABELS.get(channel, channel)
+    producer = str(row.get("producer") or "").strip()
+    return _PRODUCER_HISTORY_LABELS.get(producer, producer)
 
 
 def _append_history_facts(
@@ -818,7 +850,7 @@ def list_messages_page(
                 SELECT id, message_id, client_message_id, role, content,
                        message_type, agent_turn_id, reply_group_id,
                        sequence_in_group, in_reply_to_message_id, created_at,
-                       channel, visibility
+                       conversation_channel, producer, visibility
                 FROM chat_messages
                 WHERE user_id = %s
                   AND conversation_id = %s
@@ -864,7 +896,12 @@ def list_messages_page(
                     else None
                 ),
                 "created_at": row["created_at"],
-                "channel": str(row["channel"] or CHAT_CHANNEL_APP),
+                "conversation_channel": (
+                    str(row["conversation_channel"])
+                    if row["conversation_channel"] is not None
+                    else None
+                ),
+                "producer": str(row["producer"] or ""),
                 "visibility": str(row["visibility"] or CHAT_VISIBILITY_MAIN),
             }
             for row in page_rows

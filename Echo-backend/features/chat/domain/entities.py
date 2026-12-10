@@ -137,7 +137,8 @@ class ChatHistoryMessage:
     sequence_in_group: int = 0
     in_reply_to_message_id: int | None = None
     sources: tuple[SourceReference, ...] = ()
-    channel: str = CHAT_CHANNEL_APP
+    conversation_channel: str | None = None
+    producer: str = ""
     visibility: str = CHAT_VISIBILITY_MAIN
 
 

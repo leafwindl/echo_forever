@@ -60,7 +60,8 @@ class ChatHistoryMessageResponse(BaseModel):
     reply_group_id: str = ""
     sequence_in_group: int = 0
     in_reply_to_message_id: int | None = None
-    channel: str = "app_chat"
+    conversation_channel: str | None = None
+    producer: str = ""
     visibility: str = "main_chat"
     created_at: datetime
 

@@ -73,7 +73,8 @@ def _history_message_response(item: ChatHistoryMessage) -> ChatHistoryMessageRes
         reply_group_id=item.reply_group_id,
         sequence_in_group=item.sequence_in_group,
         in_reply_to_message_id=item.in_reply_to_message_id,
-        channel=item.channel,
+        conversation_channel=item.conversation_channel,
+        producer=item.producer,
         visibility=item.visibility,
         created_at=item.created_at,
     )
