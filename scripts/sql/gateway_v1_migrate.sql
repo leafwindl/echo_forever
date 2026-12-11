@@ -93,7 +93,7 @@ UPDATE relationship_events SET source_message_id = NULL WHERE source_message_id 
 UPDATE study_focus_sessions SET completion_message_id = NULL
 WHERE completion_message_id IS NOT NULL;
 UPDATE proactive_chat_jobs SET message_id = NULL WHERE message_id IS NOT NULL;
-UPDATE letters SET source_message_ids = '[]'::jsonb
+UPDATE daily_letters SET source_message_ids = '[]'::jsonb
 WHERE source_message_ids IS NOT NULL AND source_message_ids <> '[]'::jsonb;
 UPDATE conversations SET summary = '', summary_message_id = 0;
 

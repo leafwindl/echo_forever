@@ -12,7 +12,13 @@
 | P0-1 | 门禁在 `BEGIN` 之前，`psql -f` 默认不停止，检查失败后仍删数据且退出码为 0 | 门禁移入事务内、首次删除之前；脚本首行 `\set ON_ERROR_STOP on` |
 | P0-2 | 迁移成功后重跑，清理先删掉迁移后新增的消息，迁移才报 `already applied` | 版本表与列名检查放在首次删除前；**清理、DDL、版本登记共用一个事务** |
 | P1-1 | 通知门禁漏了 Worker 实际使用的 `retry_wait` / `sending` | 未完成状态定义为 `pending` / `retry_wait` / `sending`，命中即中止 |
-| P1-2 | `chat_request_results` 未清理；`proactive_chat_jobs.message_id`、`letters.source_message_ids` 悬空 | 删除幂等缓存；两处引用置空或置 `[]` |
+| P1-2 | `chat_request_results` 未清理；`proactive_chat_jobs.message_id`、`daily_letters.source_message_ids` 悬空 | 删除幂等缓存；两处引用置空或置 `[]` |
+| P0-3 | 脚本写 `UPDATE letters`，实际表名是 `daily_letters`，迁移在真实 schema 上直接失败 | 改用 `daily_letters`；**验证改用迁移前真实 schema**（由 `4a3b357` 的 schema 构建器生成），不再手写推断 |
+
+### 验证方式的教训
+
+前几轮演练的库结构是手写的。手写时我按记忆建了 `letters`，于是脚本里的 `letters` 和假库对得上，错误被掩盖。
+现在改为：从 `git show 4a3b357:Echo-backend/db/postgres_schema.py` 取迁移前建表语句，生成完整 schema（229 条语句）后再跑脚本。表名、列名、非空约束全部来自真实定义。
 
 ### 为什么合并成单事务
 
@@ -41,7 +47,7 @@
 | `relationship_events` | `source_message_id` | 置 NULL |
 | `study_focus_sessions` | `completion_message_id` | 置 NULL |
 | `proactive_chat_jobs` | `message_id` | 置 NULL |
-| `letters` | `source_message_ids`（JSONB） | 置 `[]` |
+| `daily_letters` | `source_message_ids`（JSONB） | 置 `[]` |
 | `conversations` | `summary_message_id` | 重置为 0 |
 
 `proactive_goals.trigger_ref` 存 `memory_id` / agenda 引用，不是消息 ID，保留不动。
@@ -49,14 +55,16 @@
 ## 3. 隔离库复验结果
 
 环境：`pgvector/pgvector:pg16` 临时容器，无端口映射，验证后已删除，未连接现有数据库。
+库结构由迁移前真实 schema 构建器生成，不是手写。
 
 | 场景 | 命令 | 结果 |
 | --- | --- | --- |
 | 正常迁移 | `psql -f`（未加 `-v`） | 成功：列改名、约束、索引、版本登记；派生表清零，业务记录保留 |
 | 迁移后重跑 | 先插新消息再重跑 | `ERROR: gateway-v1 already applied`，**新增消息保留** |
-| `pending` 通知 | 未加 `-v` | 中止，**消息保留 2 条** |
+| `pending` 通知 | 未加 `-v` | 中止，**消息保留** |
 | `retry_wait` 通知 | 未加 `-v` | 中止，消息保留 |
 | `sending` 通知 | 未加 `-v` | 中止，消息保留 |
+| 后续 DDL 失败 | 人为制造 | 清理、改名、版本登记一起回滚 |
 
 正常路径后的关键状态：
 
@@ -64,7 +72,7 @@
 conversation_channel | 可空 | 无默认值
 producer             | NOT NULL | 无默认值
 user_memories        | 1 行（source_message_id 已置空）
-letters              | source_message_ids = []
+daily_letters        | 正文保留，source_message_ids = []
 proactive_chat_jobs  | message_id = NULL
 chat_request_results | 0 行
 ```
