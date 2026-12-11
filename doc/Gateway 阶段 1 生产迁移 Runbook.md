@@ -76,12 +76,15 @@ docker exec echo-postgres psql -U echo -d echo -t -c "SELECT count(1) FROM chat_
 ### 1.4 停写后备份（可单事务恢复的格式）
 
 ```bash
-docker exec echo-postgres sh -c \
-  "pg_dump -U echo -d echo -Fp --clean --if-exists --no-owner --no-privileges \
-   > /opt/echo/app/data/backups/pre_migration_20261212.sql"
+mkdir -p ~/gateway_backup
+docker exec echo-postgres pg_dump -U echo -d echo -Fp --clean --if-exists --no-owner --no-privileges \
+  > ~/gateway_backup/pre_migration_20261212.sql
 echo "exit=$?"
-wc -c /opt/echo/app/data/backups/pre_migration_20261212.sql
+wc -c ~/gateway_backup/pre_migration_20261212.sql
 ```
+
+注意：重定向必须在**宿主机**执行。`docker exec sh -c "... > path"` 会把文件写进容器，重启即丢。
+`/opt/echo/app/data/backups` 属 root，备份先落在 `~/gateway_backup`，需要时再 `sudo cp` 归档。
 
 **必须是 `-Fp --clean --if-exists`**：回滚用 `psql -1` 单事务恢复，自定义格式 `-Fc` 无法参与事务。
 
@@ -93,7 +96,7 @@ wc -c /opt/echo/app/data/backups/pre_migration_20261212.sql
 docker run -d --rm --name verify-restore \
   -e POSTGRES_USER=echo -e POSTGRES_PASSWORD=x -e POSTGRES_DB=echo pgvector/pgvector:pg16
 sleep 5
-docker cp /opt/echo/app/data/backups/pre_migration_20261212.sql verify-restore:/tmp/b.sql
+docker cp $HOME/gateway_backup/pre_migration_20261212.sql verify-restore:/tmp/b.sql
 docker exec verify-restore psql -U echo -d echo -1 -v ON_ERROR_STOP=1 -f /tmp/b.sql
 echo "restore_exit=$?"
 docker exec verify-restore psql -U echo -d echo -t -c \
@@ -208,7 +211,7 @@ docker inspect echo-backend --format '{{.Image}}'   # 必须等于 old_image
 
 # 2) 数据恢复到停写时刻（单事务，失败自动回滚）
 docker exec echo-postgres psql -U echo -d echo -1 -v ON_ERROR_STOP=1 \
-  -f /opt/echo/app/data/backups/pre_migration_20261212.sql
+  -f $HOME/gateway_backup/pre_migration_20261212.sql
 echo "restore_exit=$?"
 
 # 3) 清掉迁移版本记录，避免下次误判
