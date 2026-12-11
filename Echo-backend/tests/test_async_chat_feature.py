@@ -450,7 +450,14 @@ def _turn_fixture(channel: str = "app_chat") -> ChatTurnJob:
 
 
 class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
-    def _build(self, *, guard_available=True, generator_error=None, channel_delivery=None, turn_channel="app_chat"):
+    def _build(
+        self,
+        *,
+        guard_available=True,
+        generator_error=None,
+        channel_delivery=None,
+        turn_channel="app_chat",
+    ):
         turn = _turn_fixture(turn_channel)
         batch = ChatBatchInput(
             turn=turn,
@@ -522,8 +529,8 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
     async def test_wechat_delivery_failure_marks_turn_for_retry(self):
         delivered = []
 
-        async def failing_delivery(user_id, channel, _prepared, _group):
-            delivered.append((user_id, channel))
+        async def failing_delivery(_user_id, channel, _prepared, _group):
+            delivered.append((_user_id, channel))
             return False
 
         worker, repository, _, _, _ = self._build(
@@ -542,7 +549,7 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
     async def test_app_turn_does_not_use_channel_delivery(self):
         delivered = []
 
-        async def delivery(user_id, channel, _prepared, _group):
+        async def delivery(_user_id, channel, _prepared, _group):
             delivered.append(channel)
             return True
 
