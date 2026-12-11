@@ -201,33 +201,38 @@ curl -s -o /dev/null -w '%{http_code}\n' https://api.echoaiforever.cn/health/rea
 
 ### 3.2 回滚
 
+顺序必须是：**停后端 → 恢复数据 → 再启动旧镜像**。先启动旧后端会连上新 schema，直接崩。
+
 ```bash
-# 1) 代码回到基线
+set -e   # 任何一步失败立即停止，不继续往后执行
+
+# 1) 代码回到基线并停后端（恢复期间后端保持停止）
 cd /opt/echo/app && git checkout -f 4a3b357
 docker stop echo-backend
+docker inspect echo-backend --format '{{.State.Status}}'   # 期望 exited
+
+# 2) 数据恢复：宿主机文件流式传入容器，单事务，且在同一事务里清理迁移记录
+cd ~/gateway_backup
+{ echo "DROP TABLE IF EXISTS schema_migrations;"; cat pre_migration_20261212.sql; } \
+  | docker exec -i echo-postgres psql -U echo -d echo -1 -v ON_ERROR_STOP=1
+echo "restore_exit=$?"
+
+# 3) 恢复成功后才切镜像并启动旧后端
 docker tag echo-backend:pre-migration "$COMPOSE_IMAGE"
 docker compose up -d --no-build echo-backend
 docker inspect echo-backend --format '{{.Image}}'   # 必须等于 old_image
 
-# 2) 数据恢复到停写时刻（单事务，失败自动回滚）
-docker exec echo-postgres psql -U echo -d echo -1 -v ON_ERROR_STOP=1 \
-  -f $HOME/gateway_backup/pre_migration_20261212.sql
-echo "restore_exit=$?"
-
-# 3) 清掉迁移版本记录，避免下次误判
-docker exec echo-postgres psql -U echo -d echo -c "DROP TABLE IF EXISTS schema_migrations;"
-
-# 4) 启动并验证
-docker start echo-backend
+# 4) 验证
 sleep 15
 curl -s localhost:8000/health/ready
 ```
 
 **要点：**
 
-- 必须用 `echo` 角色。该实例没有 `postgres` 角色，`pg_restore`/`psql` 用错角色会失败。
-- 恢复用 `psql -1`，失败自动回滚，不会卡在「schema 已删、数据没回来」。
-- 恢复成功后退回代码，最后才放开 Nginx。
+- 必须用 `echo` 角色。该实例没有 `postgres` 角色。
+- 备份在**宿主机** `~/gateway_backup/`，容器看不到这个路径，所以必须用 `docker exec -i ... < 文件` 流式传入，**不能用 `psql -f 宿主机路径`**。
+- `DROP TABLE IF EXISTS schema_migrations` 放在 `-1` 事务的**第一句**，与数据恢复同事务：恢复失败时它一起回滚，不会出现「新 schema + 迁移记录已删」。
+- `set -e` 保证恢复失败时不会继续执行启动旧镜像。
 - 恢复完成前**不要**打开入口。
 
 回滚后数据回到停写时刻，停写期间的测试消息会丢失，可接受。
