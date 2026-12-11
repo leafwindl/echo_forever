@@ -86,7 +86,7 @@ head -1 ~/gateway_backup/pre_migration_20261212.sql
 wc -c ~/gateway_backup/pre_migration_20261212.sql
 ```
 
-**把 `DROP TABLE ... schema_migrations` 写进备份文件第一行**，回滚时只走 `psql -1 -f -`，DROP 与数据恢复才会真正共用一个事务。
+**把 `DROP TABLE ... schema_migrations` 写进备份文件第一行**，回滚时用 `docker cp` 复制进容器再 `psql -1 -f 真实文件`，DROP 与数据恢复才会共用一个事务。
 
 注意：重定向必须在**宿主机**执行。`docker exec sh -c "... > path"` 会把文件写进容器，重启即丢。
 `/opt/echo/app/data/backups` 属 root，备份先落在 `~/gateway_backup`，需要时再 `sudo cp` 归档。
@@ -240,7 +240,9 @@ curl -s localhost:8000/health/ready
 
 - 必须用 `echo` 角色。该实例没有 `postgres` 角色。
 - 备份在**宿主机** `~/gateway_backup/`，要先 `docker cp` 进容器再 `-f`。
-- **必须用 `-f 真实文件`，不能用 `-f -` 或 `< 文件` 走 stdin**：`psql -1` 需要可寻址输入才能把整份脚本包进一个事务；走 stdin 时会退化成逐条执行，中途报错只回滚最后一条，前面的 DROP/CREATE 已经提交。这一条在隔离库复现过：stdin 方式下失败后列名已是旧结构且版本记录被删。
+- **统一用 `docker cp` 复制进容器后 `-f 真实文件`**。这是复演中完整走通并核对过退出码、版本记录与列名的方式。
+  本环境曾观察到 stdin 方式（`-f -` / `< 文件`）在中途失败时未整体回滚，但该差异未在其他版本复现，无法断言是 psql 版本行为。为避免版本差异，生产统一采用已验证的文件方案。
+- `DROP TABLE IF EXISTS schema_migrations` 写在备份文件首行，与数据恢复共用同一个 `-1` 事务：恢复失败时它一起回滚，不会出现「新 schema + 迁移记录已删」。
 - `DROP TABLE IF EXISTS schema_migrations` 写在备份文件首行，与数据恢复共用同一个 `-1` 事务：恢复失败时它一起回滚，不会出现「新 schema + 迁移记录已删」。
 - 第 2 步工作目录是 `~/gateway_backup`，所以第 3 步必须用 `-f` 和 `--project-directory` 显式指向 `/opt/echo/app`，否则 compose 找不到项目。
 - `set -e` 保证恢复失败时不会继续执行启动旧镜像。
