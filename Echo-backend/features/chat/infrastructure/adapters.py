@@ -171,6 +171,7 @@ class ChatHistoryRepositoryAdapter(ChatHistoryRepository):
         before_id: int | None,
         after_id: int | None,
         limit: int,
+        channel: str = "app_chat",
     ) -> tuple[tuple[ChatHistoryMessage, ...], bool]:
         rows, has_more = postgres_repositories.list_messages_page(
             user_id,
@@ -178,6 +179,7 @@ class ChatHistoryRepositoryAdapter(ChatHistoryRepository):
             before_id,
             after_id,
             limit,
+            channel=channel,
         )
         return (
             tuple(ChatHistoryMessage(**row) for row in rows),
