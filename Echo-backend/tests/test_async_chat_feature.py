@@ -433,8 +433,9 @@ class FakeEventBroker:
         self.events.append((user_id, event))
 
 
-def _turn_fixture() -> ChatTurnJob:
+def _turn_fixture(channel: str = "app_chat") -> ChatTurnJob:
     return ChatTurnJob(
+        channel=channel,
         turn_id="turn-1",
         user_id="user-1",
         conversation_id="conv-1",
@@ -449,8 +450,8 @@ def _turn_fixture() -> ChatTurnJob:
 
 
 class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
-    def _build(self, *, guard_available=True, generator_error=None):
-        turn = _turn_fixture()
+    def _build(self, *, guard_available=True, generator_error=None, channel_delivery=None, turn_channel="app_chat"):
+        turn = _turn_fixture(turn_channel)
         batch = ChatBatchInput(
             turn=turn,
             messages=(_message(1, "user", "hello"),),
@@ -473,6 +474,7 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
             event_broker=broker,
             timing_policy=_timing_policy(),
             lease_seconds=180,
+            channel_delivery=channel_delivery,
         )
         return worker, repository, generator, guard, broker
 
@@ -515,6 +517,43 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
         )
         delivery = broker.events[1][1]
         self.assertEqual(len(delivery.data["messages"]), 2)
+
+
+    async def test_wechat_delivery_failure_marks_turn_for_retry(self):
+        delivered = []
+
+        async def failing_delivery(user_id, channel, _prepared, _group):
+            delivered.append((user_id, channel))
+            return False
+
+        worker, repository, _, _, _ = self._build(
+            channel_delivery=failing_delivery,
+            turn_channel="wechat",
+        )
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(delivered, [("user-1", "wechat")])
+        self.assertEqual(
+            repository.delivery_failed_calls,
+            [("turn-1", "channel_delivery_failed")],
+        )
+
+    async def test_app_turn_does_not_use_channel_delivery(self):
+        delivered = []
+
+        async def delivery(user_id, channel, _prepared, _group):
+            delivered.append(channel)
+            return True
+
+        worker, _, _, _, _ = self._build(
+            channel_delivery=delivery,
+            turn_channel="app_chat",
+        )
+
+        await worker.run_once()
+
+        self.assertEqual(delivered, [])
 
     async def test_busy_guard_reschedules_without_starting_agent(self):
         worker, repository, generator, guard, broker = self._build(guard_available=False)
