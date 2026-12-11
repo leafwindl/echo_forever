@@ -12,6 +12,7 @@ class ListChatMessages:
         before_id: int | None = None,
         after_id: int | None = None,
         limit: int = 10,
+        channel: str = "app_chat",
     ) -> ChatHistoryPage:
         clean_user_id = user_id.strip()
         if not clean_user_id:
@@ -32,6 +33,7 @@ class ListChatMessages:
             before_id,
             after_id,
             limit,
+            channel=channel,
         )
         return ChatHistoryPage(
             conversation_id=conversation_id,

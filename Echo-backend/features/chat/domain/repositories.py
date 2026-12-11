@@ -60,6 +60,7 @@ class ChatHistoryRepository(Protocol):
         before_id: int | None,
         after_id: int | None,
         limit: int,
+        channel: str = "app_chat",
     ) -> tuple[tuple[ChatHistoryMessage, ...], bool]: ...
 
 

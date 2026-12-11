@@ -92,12 +92,14 @@ def list_chat_messages(
     before_id: int | None = None,
     after_id: int | None = None,
     limit: int = 10,
+    channel: str = CHAT_CHANNEL_APP,
 ) -> ChatHistoryPage:
     return get_list_chat_messages_use_case().execute(
         user_id,
         before_id=before_id,
         after_id=after_id,
         limit=limit,
+        channel=channel,
     )
 
 

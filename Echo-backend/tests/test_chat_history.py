@@ -19,8 +19,12 @@ class FakeChatHistoryRepository:
         self.calls.append(("conversation", user_id))
         return "conv_active"
 
-    def list_messages_page(self, user_id, conversation_id, before_id, after_id, limit):
-        self.calls.append(("page", user_id, conversation_id, before_id, after_id, limit))
+    def list_messages_page(
+        self, user_id, conversation_id, before_id, after_id, limit, channel="app_chat"
+    ):
+        self.calls.append(
+            ("page", user_id, conversation_id, before_id, after_id, limit, channel)
+        )
         return self.items, self.has_more
 
 
@@ -50,7 +54,7 @@ class ListChatMessagesTests(unittest.TestCase):
         self.assertEqual(result.next_before_id, 11)
         self.assertEqual(
             repository.calls[-1],
-            ("page", "user-a", "conv_active", None, None, 10),
+            ("page", "user-a", "conv_active", None, None, 10, "app_chat"),
         )
 
     def test_last_page_has_no_next_cursor(self):

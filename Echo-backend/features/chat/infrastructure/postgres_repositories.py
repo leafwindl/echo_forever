@@ -920,8 +920,9 @@ def list_messages_page(
     before_id: int | None,
     after_id: int | None,
     limit: int,
+    channel: str = CHAT_CHANNEL_APP,
 ) -> tuple[list[dict[str, object]], bool]:
-    params: list[object] = [user_id, conversation_id]
+    params: list[object] = [user_id, conversation_id, channel]
     cursor_clause = ""
     order_direction = "DESC"
     if before_id is not None:
@@ -946,6 +947,7 @@ def list_messages_page(
                   AND conversation_id = %s
                   AND status = 'active'
                   AND visibility = 'main_chat'
+                  AND (conversation_channel = %s OR conversation_channel IS NULL)
                   {cursor_clause}
                 ORDER BY id {order_direction}
                 LIMIT %s
