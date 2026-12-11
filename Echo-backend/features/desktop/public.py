@@ -34,6 +34,7 @@ async def relay_wechat_message(
     local_id: int,
     images: tuple[str, ...] = (),
     source_created_at: datetime | None = None,
+    use_async_queue: bool = False,
 ) -> None:
     """微信桥事件入口：Echo 回复后把结果发回微信。"""
     # 延迟导入：wechat_events 依赖 chat.public，而 chat 侧也可能导入 desktop
@@ -47,6 +48,7 @@ async def relay_wechat_message(
         local_id=local_id,
         images=images,
         source_created_at=source_created_at,
+        use_async_queue=use_async_queue,
     )
 
 

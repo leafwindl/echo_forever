@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Awaitable, Callable
 
 from features.agent.domain.delivery import build_delivery_items
 from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.delivery_timing import DeliveryTimingPolicy
+from features.chat.domain.entities import CHAT_CHANNEL_APP, ChatReplyGroup, PreparedChatReply
 from features.chat.domain.repositories import ChatTurnRepository
 from features.chat.domain.services import ChatRequestGuard
 from features.chat.infrastructure.events import ChatEvent, ChatEventBroker
@@ -29,6 +31,9 @@ class ProcessPendingChatTurns:
         event_broker: ChatEventBroker,
         timing_policy: DeliveryTimingPolicy,
         lease_seconds: int,
+        channel_delivery: (
+            Callable[[str, str, PreparedChatReply, ChatReplyGroup], Awaitable[bool]] | None
+        ) = None,
     ):
         self.repository = repository
         self.reply_generator = reply_generator
@@ -36,6 +41,7 @@ class ProcessPendingChatTurns:
         self.event_broker = event_broker
         self.timing_policy = timing_policy
         self.lease_seconds = lease_seconds
+        self.channel_delivery = channel_delivery
 
     async def run_once(self) -> bool:
         turn = self.repository.claim_due_turn(self.lease_seconds)
@@ -86,7 +92,12 @@ class ProcessPendingChatTurns:
                 agent_elapsed_ms=elapsed_ms,
                 text_segments=prepared.reply_segments,
             )
-            group = self.repository.complete_turn(turn, prepared, presentation)
+            group = self.repository.complete_turn(
+                turn,
+                prepared,
+                presentation,
+                conversation_channel=batch.conversation_channel,
+            )
             if group is None:
                 return True
             self._record_turn_events(turn, batch, group)
@@ -111,6 +122,7 @@ class ProcessPendingChatTurns:
                     data=self._reply_group_payload(group),
                 ),
             )
+            await self._deliver_to_channel(turn, prepared, group)
             logger.info(
                 "Queued chat turn completed turn_id=%s message_count=%s deliveries=%s "
                 "duration_ms=%s",
@@ -147,6 +159,37 @@ class ProcessPendingChatTurns:
                         "conversation_id": turn.conversation_id,
                     },
                 ),
+            )
+
+    async def _deliver_to_channel(
+        self,
+        turn,
+        prepared: PreparedChatReply,
+        group: ChatReplyGroup,
+    ) -> None:
+        """把队列里生成的回复投递回来源渠道。
+
+        APP 走 SSE（上面已经发布），其余渠道由注入的投递端口处理。
+        """
+        if self.channel_delivery is None or not group.messages:
+            return
+        channel = group.messages[0].conversation_channel
+        if not channel or channel == CHAT_CHANNEL_APP:
+            return
+        try:
+            ok = await self.channel_delivery(turn.user_id, channel, prepared, group)
+            logger.info(
+                "Channel delivery dispatched channel=%s turn_id=%s ok=%s",
+                channel,
+                turn.turn_id,
+                ok,
+            )
+        except Exception:
+            logger.warning(
+                "Channel delivery failed channel=%s turn_id=%s",
+                channel,
+                turn.turn_id,
+                exc_info=True,
             )
 
     @staticmethod

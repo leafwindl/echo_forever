@@ -6,12 +6,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import uuid
 from datetime import datetime
 from urllib.parse import urlsplit
 
 from features.chat.public import (
     CHAT_CHANNEL_WECHAT,
     DeliveryItem,
+    accept_chat_message,
     build_chat_delivery_items,
     compose_reply_text,
     generate_chat_reply,
@@ -224,10 +226,12 @@ async def handle_wechat_message(
     local_id: int,
     images: tuple[str, ...] = (),
     source_created_at: datetime | None = None,
+    use_async_queue: bool = False,
 ) -> None:
     """把微信新消息交给 Echo，回复按回复分段逐条发回微信。
 
     全局串行：同一时间只处理一条微信消息，避免回复交错乱序。
+    `use_async_queue` 由接口层按配置注入；开启后纯文本消息进入统一队列。
     """
     async with _WECHAT_TURN_LOCK:
         await _handle_wechat_message_locked(
@@ -238,6 +242,7 @@ async def handle_wechat_message(
             local_id=local_id,
             images=images,
             source_created_at=source_created_at,
+            use_async_queue=use_async_queue,
         )
 
 
@@ -250,6 +255,7 @@ async def _handle_wechat_message_locked(
     local_id: int,
     images: tuple[str, ...] = (),
     source_created_at: datetime | None = None,
+    use_async_queue: bool = False,
 ) -> None:
     try:
         message_text = f"（微信）{chat} 对你说：{content}"
@@ -263,6 +269,24 @@ async def _handle_wechat_message_locked(
                 local_id,
                 len(images),
             )
+        # 纯文本走统一异步队列：窗口内多条会合并成一批再回复。
+        # 带图片的消息仍然同步处理，队列的 content_parts 目前不接受外部图片。
+        if use_async_queue and not images:
+            await asyncio.to_thread(
+                accept_chat_message,
+                user_id=user_id,
+                client_message_id=str(
+                    uuid.uuid5(
+                        uuid.NAMESPACE_URL,
+                        f"wechat:{chat}:{local_id}:{content}:{source_created_at}",
+                    )
+                ),
+                message_type="text",
+                text=message_text,
+                message_channel=CHAT_CHANNEL_WECHAT,
+            )
+            logger.info("wechat message queued local_id=%s", local_id)
+            return
         result = await generate_chat_reply(
             user_id,
             message=message_text,

@@ -356,7 +356,7 @@ class FakeTurnRepository:
     def load_batch(self, _turn):
         return self.batch
 
-    def complete_turn(self, turn, reply, presentation):
+    def complete_turn(self, turn, reply, presentation, conversation_channel=None):
         self.completed.append((turn, reply, presentation))
         if not self.return_group:
             return None

@@ -40,6 +40,7 @@ class PostgresAsyncChatRepository:
         maximum_batch_messages: int,
         maximum_batch_characters: int,
         maximum_queued_messages: int,
+        message_channel: str = CHAT_CHANNEL_APP,
     ) -> ChatMessageAcceptance:
         with transaction() as conn:
             conversation_id = postgres_repositories.get_or_create_active_conversation(
@@ -112,7 +113,7 @@ class PostgresAsyncChatRepository:
                 conn=conn,
                 client_message_id=client_message_id,
                 producer="inbound",
-                conversation_channel=CHAT_CHANNEL_APP,
+                conversation_channel=message_channel,
             )
             postgres_repositories._add_message_attachments(
                 conn,
@@ -161,7 +162,7 @@ class PostgresAsyncChatRepository:
                     content_parts=content_parts,
                     created_at=created_row["created_at"],
                     agent_turn_id=turn_id,
-                    conversation_channel=CHAT_CHANNEL_APP,
+                    conversation_channel=message_channel,
                     producer="inbound",
                 ),
                 turn=ChatAcceptedTurn(turn_id=turn_id, status=turn_status),
@@ -292,6 +293,9 @@ class PostgresAsyncChatRepository:
             messages=messages,
             combined_content=combined_content,
             sticker_intent="；".join(sticker_intents),
+            conversation_channel=(
+                messages[0].conversation_channel if messages else None
+            ),
         )
 
     def complete_turn(
@@ -299,6 +303,7 @@ class PostgresAsyncChatRepository:
         turn: ChatTurnJob,
         reply: PreparedChatReply,
         presentation: ChatDeliveryPresentation,
+        conversation_channel: str | None = None,
     ) -> ChatReplyGroup | None:
         reply_group_id = f"reply_{uuid.uuid4().hex}"
         with transaction() as conn:
@@ -315,6 +320,8 @@ class PostgresAsyncChatRepository:
                 current = cursor.fetchone()
                 if current is None or current["status"] != "running":
                     return None
+            # 回复继承触发它的用户消息所在渠道，由批次带入，避免额外查询。
+            source_channel = conversation_channel
 
             text_segments = tuple(
                 segment.strip()
@@ -364,7 +371,7 @@ class PostgresAsyncChatRepository:
                     sequence_in_group=sequence,
                     in_reply_to_message_id=turn.input_last_message_id,
                     producer="agent",
-                    conversation_channel=CHAT_CHANNEL_APP,
+                    conversation_channel=source_channel,
                 )
                 postgres_repositories._add_message_attachments(
                     conn,
@@ -409,7 +416,7 @@ class PostgresAsyncChatRepository:
                         reply_group_id=reply_group_id,
                         sequence_in_group=sequence,
                         in_reply_to_message_id=turn.input_last_message_id,
-                        conversation_channel=CHAT_CHANNEL_APP,
+                        conversation_channel=source_channel,
                         producer="agent",
                     )
                 )

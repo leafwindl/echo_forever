@@ -31,6 +31,7 @@ class AcceptChatMessage:
         message_type: str,
         text: str = "",
         content_parts: tuple[ContentPart, ...] = (),
+        message_channel: str = "app_chat",
     ) -> ChatMessageAcceptance:
         clean_user_id = user_id.strip()
         clean_client_message_id = client_message_id.strip()
@@ -67,6 +68,7 @@ class AcceptChatMessage:
             message_type=clean_type,
             content=clean_text,
             content_parts=content_parts,
+            message_channel=message_channel.strip() or "app_chat",
             quiet_window_ms=self.policy.quiet_window_ms,
             maximum_window_ms=self.policy.maximum_window_ms,
             maximum_batch_messages=self.policy.maximum_batch_messages,

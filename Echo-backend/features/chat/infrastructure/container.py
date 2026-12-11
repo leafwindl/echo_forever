@@ -130,8 +130,40 @@ def get_process_pending_chat_turns_use_case() -> ProcessPendingChatTurns:
             event_broker=get_chat_event_broker(),
             timing_policy=get_delivery_timing_policy(),
             lease_seconds=settings.chat_turn_lease_seconds,
+            channel_delivery=deliver_reply_to_channel,
         )
     return _process_pending_chat_turns_use_case
+
+
+async def deliver_reply_to_channel(
+    user_id: str,
+    channel: str,
+    prepared,
+    _group,
+) -> bool:
+    """把队列产出的回复投递回非 APP 渠道。
+
+    目前只有微信需要外部投递；APP 已经在 worker 里通过 SSE 发布。
+    """
+    if channel != "wechat":
+        return False
+    from features.chat.public import build_chat_delivery_items, compose_reply_text
+    from features.desktop.public import send_wechat_delivery
+
+    segments = tuple(
+        segment.strip() for segment in prepared.reply_segments if segment.strip()
+    )
+    if not segments and prepared.reply.strip():
+        segments = (prepared.reply.strip(),)
+    segments = compose_reply_text(segments, prepared.sources)
+    items = build_chat_delivery_items(
+        segments,
+        prepared.content_parts,
+        prepared.sticker_placement,
+    )
+    if not items:
+        return False
+    return await send_wechat_delivery(user_id=user_id, items=items)
 
 
 def get_async_chat_repository() -> PostgresAsyncChatRepository:

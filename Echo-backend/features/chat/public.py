@@ -59,6 +59,7 @@ def accept_chat_message(
     message_type: str,
     text: str = "",
     content_parts: tuple[ContentPart, ...] = (),
+    message_channel: str = CHAT_CHANNEL_APP,
 ) -> ChatMessageAcceptance:
     return get_accept_chat_message_use_case().execute(
         user_id=user_id,
@@ -66,6 +67,7 @@ def accept_chat_message(
         message_type=message_type,
         text=text,
         content_parts=content_parts,
+        message_channel=message_channel,
     )
 
 

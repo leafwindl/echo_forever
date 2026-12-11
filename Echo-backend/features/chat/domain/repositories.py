@@ -77,6 +77,7 @@ class ChatIntakeRepository(Protocol):
         maximum_batch_messages: int,
         maximum_batch_characters: int,
         maximum_queued_messages: int,
+        message_channel: str = "app_chat",
     ) -> ChatMessageAcceptance: ...
 
 
@@ -90,6 +91,7 @@ class ChatTurnRepository(Protocol):
         turn: ChatTurnJob,
         reply: PreparedChatReply,
         presentation: ChatDeliveryPresentation,
+        conversation_channel: str | None = None,
     ) -> ChatReplyGroup | None: ...
 
     def fail_turn(self, turn_id: str, error_code: str) -> bool: ...

@@ -746,6 +746,10 @@ class Settings(BaseSettings):
         default=True,
         validation_alias="APP_CHAT_ENABLED",
     )
+    wechat_async_queue: bool = Field(
+        default=False,
+        validation_alias="WECHAT_ASYNC_QUEUE",
+    )
     chat_async_enabled: bool = Field(
         default=True,
         validation_alias="CHAT_ASYNC_ENABLED",

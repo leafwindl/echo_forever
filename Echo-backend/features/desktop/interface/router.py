@@ -16,6 +16,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
+from shared.config import settings
 from shared.interface.dependencies import CurrentUser, get_current_user
 from shared.security import RateLimitExceeded, RateLimitRule, request_limiter
 
@@ -218,5 +219,6 @@ async def wechat_event(
         local_id=local_id,
         images=tuple(str(item) for item in images),
         source_created_at=source_created_at,
+        use_async_queue=settings.wechat_async_queue,
     )
     return {"ok": True}

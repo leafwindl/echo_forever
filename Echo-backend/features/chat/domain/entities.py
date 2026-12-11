@@ -194,6 +194,7 @@ class ChatBatchInput:
     messages: tuple[ChatHistoryMessage, ...]
     combined_content: str
     sticker_intent: str = ""
+    conversation_channel: str | None = None
 
 
 @dataclass(frozen=True)
