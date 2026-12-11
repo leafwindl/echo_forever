@@ -655,9 +655,12 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
             turn_id TEXT NOT NULL UNIQUE,
             user_id TEXT NOT NULL,
             conversation_id TEXT NOT NULL,
+            -- 批次按渠道隔离：APP 与微信交错发送时不能合并进同一次回复。
+            channel VARCHAR(24) NOT NULL,
             status VARCHAR(24) NOT NULL DEFAULT 'collecting'
                 CHECK (status IN (
-                    'collecting', 'queued', 'running', 'completed', 'failed', 'cancelled'
+                    'collecting', 'queued', 'running', 'completed', 'delivery_failed',
+                    'failed', 'cancelled'
                 )),
             input_first_message_id BIGINT NOT NULL,
             input_last_message_id BIGINT NOT NULL,

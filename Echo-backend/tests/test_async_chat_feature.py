@@ -373,6 +373,22 @@ class FakeTurnRepository:
             presentation=presentation,
         )
 
+    def mark_delivery_failed(self, turn_id, error_code):
+        self.delivery_failed_calls = getattr(self, "delivery_failed_calls", [])
+        self.delivery_failed_calls.append((turn_id, error_code))
+        return True
+
+    def claim_delivery_retry_turn(self, _lease_seconds):
+        return None
+
+    def load_reply_group(self, _turn):
+        return None
+
+    def mark_delivery_completed(self, turn_id):
+        self.delivery_completed_calls = getattr(self, "delivery_completed_calls", [])
+        self.delivery_completed_calls.append(turn_id)
+        return True
+
     def fail_turn(self, turn_id, error_code):
         self.failed.append((turn_id, error_code))
         return True
@@ -582,6 +598,55 @@ class ChatStickerPersistenceTests(unittest.TestCase):
                     [(parts[0],), (parts[1],)],
                 )
                 self.assertEqual(len(group.presentation.message_delays_ms), 3)
+
+
+class ChannelBatchIsolationTests(unittest.TestCase):
+    """APP 与微信交错发送时，批次必须按渠道隔离。"""
+
+    def test_batch_lookup_and_insert_carry_channel(self):
+        from features.chat.infrastructure.async_postgres_repository import (
+            PostgresAsyncChatRepository,
+        )
+
+        captured: list[tuple[str, tuple | None]] = []
+
+        class _Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, query, params=None):
+                captured.append((query, params))
+
+            def fetchone(self):
+                return None
+
+        class _Connection:
+            def cursor(self):
+                return _Cursor()
+
+        PostgresAsyncChatRepository()._append_or_create_turn(
+            conn=_Connection(),
+            user_id="user-a",
+            conversation_id="conv-a",
+            channel="wechat",
+            message_id=1,
+            character_count=2,
+            quiet_window_ms=2500,
+            maximum_window_ms=10000,
+            maximum_batch_messages=8,
+            maximum_batch_characters=6000,
+        )
+
+        lookup_sql, lookup_params = captured[0]
+        self.assertIn("AND channel = %s", lookup_sql)
+        self.assertIn("wechat", lookup_params)
+
+        insert_sql, insert_params = captured[1]
+        self.assertIn("channel", insert_sql)
+        self.assertIn("wechat", insert_params)
 
 
 if __name__ == "__main__":

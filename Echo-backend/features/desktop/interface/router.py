@@ -31,6 +31,7 @@ from features.desktop.interface.schemas import (
 )
 from features.desktop.public import (
     authenticate_desktop_node,
+    enqueue_wechat_message,
     list_desktop_nodes,
     pair_desktop_node,
     relay_wechat_message,
@@ -211,14 +212,32 @@ async def wechat_event(
             source_created_at = datetime.fromisoformat(str(raw_created_at))
         except ValueError:
             source_created_at = None
+    clean_images = tuple(str(item) for item in images)
+    if settings.wechat_async_queue:
+        try:
+            await enqueue_wechat_message(
+                user_id=node.user_id,
+                chat=chat,
+                content=content[:2000],
+                local_id=local_id,
+                images=clean_images,
+                source_created_at=source_created_at,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("wechat enqueue failed local_id=%s", local_id, exc_info=True)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="chat queue unavailable, retry later",
+            ) from exc
+        return {"ok": True}
     background.add_task(
         relay_wechat_message,
         user_id=node.user_id,
         chat=chat,
         content=content[:2000],
         local_id=local_id,
-        images=tuple(str(item) for item in images),
+        images=clean_images,
         source_created_at=source_created_at,
-        use_async_queue=settings.wechat_async_queue,
+        use_async_queue=False,
     )
     return {"ok": True}

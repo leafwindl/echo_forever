@@ -246,6 +246,49 @@ async def handle_wechat_message(
         )
 
 
+
+def _build_wechat_message_text(chat: str, content: str, images: tuple[str, ...]) -> str:
+    if images:
+        if content.strip() and content.strip() != "[图片]":
+            return f"（微信）{chat} 给你发来图片，并说：{content}"
+        return f"（微信）{chat} 给你发来图片"
+    return f"（微信）{chat} 对你说：{content}"
+
+
+def _wechat_client_message_id(chat: str, local_id: int, content: str, created_at) -> str:
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"wechat:{chat}:{local_id}:{content}:{created_at}",
+        )
+    )
+
+
+async def enqueue_wechat_message(
+    *,
+    user_id: str,
+    chat: str,
+    content: str,
+    local_id: int,
+    images: tuple[str, ...] = (),
+    source_created_at: datetime | None = None,
+) -> None:
+    """只负责入队，供接口层在返回 202 之前同步调用。
+
+    入队失败会抛出异常，让桥接端按原消息重试，避免 202 之后丢消息。
+    """
+    await asyncio.to_thread(
+        accept_chat_message,
+        user_id=user_id,
+        client_message_id=_wechat_client_message_id(
+            chat, local_id, content, source_created_at
+        ),
+        message_type="text",
+        text=_build_wechat_message_text(chat, content, images),
+        message_channel=CHAT_CHANNEL_WECHAT,
+    )
+
+
 async def _handle_wechat_message_locked(
     *,
     service: DesktopService,
@@ -258,12 +301,8 @@ async def _handle_wechat_message_locked(
     use_async_queue: bool = False,
 ) -> None:
     try:
-        message_text = f"（微信）{chat} 对你说：{content}"
+        message_text = _build_wechat_message_text(chat, content, images)
         if images:
-            if content.strip() and content.strip() != "[图片]":
-                message_text = f"（微信）{chat} 给你发来图片，并说：{content}"
-            else:
-                message_text = f"（微信）{chat} 给你发来图片"
             logger.info(
                 "wechat message with images local_id=%s images=%s",
                 local_id,
@@ -275,11 +314,8 @@ async def _handle_wechat_message_locked(
             await asyncio.to_thread(
                 accept_chat_message,
                 user_id=user_id,
-                client_message_id=str(
-                    uuid.uuid5(
-                        uuid.NAMESPACE_URL,
-                        f"wechat:{chat}:{local_id}:{content}:{source_created_at}",
-                    )
+                client_message_id=_wechat_client_message_id(
+                    chat, local_id, content, source_created_at
                 ),
                 message_type="text",
                 text=message_text,

@@ -138,8 +138,8 @@ def get_process_pending_chat_turns_use_case() -> ProcessPendingChatTurns:
 async def deliver_reply_to_channel(
     user_id: str,
     channel: str,
-    prepared,
-    _group,
+    _prepared,
+    group,
 ) -> bool:
     """把队列产出的回复投递回非 APP 渠道。
 
@@ -150,17 +150,14 @@ async def deliver_reply_to_channel(
     from features.chat.public import build_chat_delivery_items, compose_reply_text
     from features.desktop.public import send_wechat_delivery
 
+    messages = group.messages
     segments = tuple(
-        segment.strip() for segment in prepared.reply_segments if segment.strip()
+        message.content.strip() for message in messages if message.content.strip()
     )
-    if not segments and prepared.reply.strip():
-        segments = (prepared.reply.strip(),)
-    segments = compose_reply_text(segments, prepared.sources)
-    items = build_chat_delivery_items(
-        segments,
-        prepared.content_parts,
-        prepared.sticker_placement,
-    )
+    content_parts = tuple(part for message in messages for part in message.content_parts)
+    sources = tuple(source for message in messages for source in message.sources)
+    segments = compose_reply_text(segments, sources)
+    items = build_chat_delivery_items(segments, content_parts, ())
     if not items:
         return False
     return await send_wechat_delivery(user_id=user_id, items=items)

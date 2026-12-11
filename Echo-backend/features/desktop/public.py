@@ -26,6 +26,29 @@ from features.desktop.infrastructure.container import (
 logger = logging.getLogger(__name__)
 
 
+
+async def enqueue_wechat_message(
+    *,
+    user_id: str,
+    chat: str,
+    content: str,
+    local_id: int,
+    images: tuple[str, ...] = (),
+    source_created_at: datetime | None = None,
+) -> None:
+    """微信消息只入队；供接口层在返回 202 前同步调用，失败向上抛。"""
+    from features.desktop.application.wechat_events import enqueue_wechat_message as _enqueue
+
+    await _enqueue(
+        user_id=user_id,
+        chat=chat,
+        content=content,
+        local_id=local_id,
+        images=images,
+        source_created_at=source_created_at,
+    )
+
+
 async def relay_wechat_message(
     *,
     user_id: str,

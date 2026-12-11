@@ -46,7 +46,7 @@ class ProcessPendingChatTurns:
     async def run_once(self) -> bool:
         turn = self.repository.claim_due_turn(self.lease_seconds)
         if turn is None:
-            return False
+            return await self._retry_delivery_once()
         if not self.request_guard.try_acquire(turn.user_id):
             self.repository.reschedule_turn(turn.turn_id, 250)
             return True
@@ -92,12 +92,7 @@ class ProcessPendingChatTurns:
                 agent_elapsed_ms=elapsed_ms,
                 text_segments=prepared.reply_segments,
             )
-            group = self.repository.complete_turn(
-                turn,
-                prepared,
-                presentation,
-                conversation_channel=batch.conversation_channel,
-            )
+            group = self.repository.complete_turn(turn, prepared, presentation)
             if group is None:
                 return True
             self._record_turn_events(turn, batch, group)
@@ -122,7 +117,10 @@ class ProcessPendingChatTurns:
                     data=self._reply_group_payload(group),
                 ),
             )
-            await self._deliver_to_channel(turn, prepared, group)
+            if not await self._deliver_to_channel(turn, group):
+                self.repository.mark_delivery_failed(
+                    turn.turn_id, "channel_delivery_failed"
+                )
             logger.info(
                 "Queued chat turn completed turn_id=%s message_count=%s deliveries=%s "
                 "duration_ms=%s",
@@ -164,26 +162,27 @@ class ProcessPendingChatTurns:
     async def _deliver_to_channel(
         self,
         turn,
-        prepared: PreparedChatReply,
         group: ChatReplyGroup,
-    ) -> None:
+    ) -> bool:
         """把队列里生成的回复投递回来源渠道。
 
         APP 走 SSE（上面已经发布），其余渠道由注入的投递端口处理。
+        返回 False 表示需要重试投递。
         """
-        if self.channel_delivery is None or not group.messages:
-            return
-        channel = group.messages[0].conversation_channel
+        if self.channel_delivery is None:
+            return True
+        channel = turn.channel
         if not channel or channel == CHAT_CHANNEL_APP:
-            return
+            return True
         try:
-            ok = await self.channel_delivery(turn.user_id, channel, prepared, group)
+            ok = bool(await self.channel_delivery(turn.user_id, channel, None, group))
             logger.info(
                 "Channel delivery dispatched channel=%s turn_id=%s ok=%s",
                 channel,
                 turn.turn_id,
                 ok,
             )
+            return ok
         except Exception:
             logger.warning(
                 "Channel delivery failed channel=%s turn_id=%s",
@@ -191,6 +190,24 @@ class ProcessPendingChatTurns:
                 turn.turn_id,
                 exc_info=True,
             )
+            return False
+
+    async def _retry_delivery_once(self) -> bool:
+        """重投已经落库但渠道发送失败的回复；不会重新生成内容。"""
+        turn = self.repository.claim_delivery_retry_turn(self.lease_seconds)
+        if turn is None:
+            return False
+        group = self.repository.load_reply_group(turn)
+        if group is None:
+            self.repository.mark_delivery_failed(turn.turn_id, "reply_group_missing")
+            return True
+        if await self._deliver_to_channel(turn, group):
+            self.repository.mark_delivery_completed(turn.turn_id)
+            logger.info("Delivery retry succeeded turn_id=%s", turn.turn_id)
+        else:
+            self.repository.mark_delivery_failed(turn.turn_id, "channel_delivery_failed")
+            logger.warning("Delivery retry failed turn_id=%s", turn.turn_id)
+        return True
 
     @staticmethod
     def _record_turn_events(turn, batch, group) -> None:
@@ -198,7 +215,7 @@ class ProcessPendingChatTurns:
         try:
             record_conversation_event(
                 event_type=EVENT_MESSAGE,
-                source="app_chat",
+                source=turn.channel,
                 actor=ACTOR_USER,
                 user_id=turn.user_id,
                 conversation_id=turn.conversation_id,
@@ -213,7 +230,7 @@ class ProcessPendingChatTurns:
             for message in group.messages:
                 record_conversation_event(
                     event_type=EVENT_MESSAGE,
-                    source="app_chat",
+                    source=turn.channel,
                     actor=ACTOR_ECHO,
                     user_id=turn.user_id,
                     conversation_id=turn.conversation_id,

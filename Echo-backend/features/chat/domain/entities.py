@@ -42,6 +42,7 @@ class ChatTurnStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
     COMPLETED = "completed"
+    DELIVERY_FAILED = "delivery_failed"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -186,6 +187,8 @@ class ChatTurnJob:
     attempt_count: int
     max_attempts: int
     started_at: datetime | None = None
+    channel: str = "app_chat"
+    reply_group_id: str = ""
 
 
 @dataclass(frozen=True)

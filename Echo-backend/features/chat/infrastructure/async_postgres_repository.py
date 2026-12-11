@@ -128,6 +128,7 @@ class PostgresAsyncChatRepository:
                 conn=conn,
                 user_id=user_id,
                 conversation_id=conversation_id,
+                channel=message_channel,
                 message_id=internal_id,
                 character_count=character_count,
                 quiet_window_ms=quiet_window_ms,
@@ -303,7 +304,6 @@ class PostgresAsyncChatRepository:
         turn: ChatTurnJob,
         reply: PreparedChatReply,
         presentation: ChatDeliveryPresentation,
-        conversation_channel: str | None = None,
     ) -> ChatReplyGroup | None:
         reply_group_id = f"reply_{uuid.uuid4().hex}"
         with transaction() as conn:
@@ -320,8 +320,8 @@ class PostgresAsyncChatRepository:
                 current = cursor.fetchone()
                 if current is None or current["status"] != "running":
                     return None
-            # 回复继承触发它的用户消息所在渠道，由批次带入，避免额外查询。
-            source_channel = conversation_channel
+            # 回复继承该批次自身的渠道；批次已按渠道隔离。
+            source_channel = turn.channel
 
             text_segments = tuple(
                 segment.strip()
@@ -455,6 +455,99 @@ class PostgresAsyncChatRepository:
             presentation=normalized_presentation,
         )
 
+
+    def mark_delivery_failed(self, turn_id: str, error_code: str) -> bool:
+        """回复已落库但渠道投递失败：保留内容，等后续重试投递。"""
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE chat_turn_jobs
+                SET status = 'delivery_failed', error_code = %s, updated_at = NOW()
+                WHERE turn_id = %s AND status IN ('completed', 'running')
+                """,
+                (error_code[:120], turn_id),
+            )
+            return cursor.rowcount == 1
+
+    def claim_delivery_retry_turn(self, lease_seconds: int) -> ChatTurnJob | None:
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE chat_turn_jobs
+                SET status = 'running',
+                    attempt_count = attempt_count + 1,
+                    lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                    updated_at = NOW()
+                WHERE turn_id = (
+                    SELECT turn_id FROM chat_turn_jobs
+                    WHERE status = 'delivery_failed'
+                    ORDER BY updated_at ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING *
+                """,
+                (lease_seconds,),
+            )
+            row = cursor.fetchone()
+        return self._turn_job(row) if row is not None else None
+
+    def load_reply_group(self, turn: ChatTurnJob) -> ChatReplyGroup | None:
+        """按 reply_group_id 读回已持久化的回复，用于重试投递。"""
+        if not turn.reply_group_id:
+            return None
+        with get_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, message_id, client_message_id, role, content, message_type,
+                       created_at, agent_turn_id, reply_group_id, sequence_in_group,
+                       in_reply_to_message_id, conversation_channel, producer
+                FROM chat_messages
+                WHERE reply_group_id = %s
+                ORDER BY sequence_in_group, id
+                """,
+                (turn.reply_group_id,),
+            )
+            rows = cursor.fetchall()
+            if not rows:
+                return None
+            attachments = postgres_repositories._load_message_attachments(
+                conn,
+                turn.user_id,
+                [str(row["message_id"] or "") for row in rows],
+            )
+        messages = tuple(
+            self._history_message(
+                row,
+                attachments.get(str(row["message_id"] or ""), ()),
+            )
+            for row in rows
+        )
+        return ChatReplyGroup(
+            turn_id=turn.turn_id,
+            reply_group_id=turn.reply_group_id,
+            conversation_id=turn.conversation_id,
+            messages=messages,
+            presentation=ChatDeliveryPresentation(
+                agent_elapsed_ms=0,
+                initial_delay_ms=0,
+                message_delays_ms=(0,) * len(messages),
+            ),
+        )
+
+    def mark_delivery_completed(self, turn_id: str) -> bool:
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE chat_turn_jobs
+                SET status = 'completed', error_code = NULL,
+                    lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
+                WHERE turn_id = %s AND status = 'running'
+                """,
+                (turn_id,),
+            )
+            return cursor.rowcount == 1
+
     def fail_turn(self, turn_id: str, error_code: str) -> bool:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
@@ -503,6 +596,7 @@ class PostgresAsyncChatRepository:
         conn,
         user_id: str,
         conversation_id: str,
+        channel: str,
         message_id: int,
         character_count: int,
         quiet_window_ms: int,
@@ -517,6 +611,7 @@ class PostgresAsyncChatRepository:
                 FROM chat_turn_jobs
                 WHERE user_id = %s
                   AND conversation_id = %s
+                  AND channel = %s
                   AND status = 'collecting'
                   AND collect_until > NOW()
                   AND collect_deadline > NOW()
@@ -524,7 +619,7 @@ class PostgresAsyncChatRepository:
                 LIMIT 1
                 FOR UPDATE
                 """,
-                (user_id, conversation_id),
+                (user_id, conversation_id, channel),
             )
             row = cursor.fetchone()
             can_append = bool(
@@ -571,11 +666,11 @@ class PostgresAsyncChatRepository:
             cursor.execute(
                 """
                 INSERT INTO chat_turn_jobs (
-                    turn_id, user_id, conversation_id, status,
+                    turn_id, user_id, conversation_id, channel, status,
                     input_first_message_id, input_last_message_id,
                     message_count, character_count, collect_until, collect_deadline
                 ) VALUES (
-                    %s, %s, %s, 'collecting', %s, %s, 1, %s,
+                    %s, %s, %s, %s, 'collecting', %s, %s, 1, %s,
                     NOW() + (%s * INTERVAL '1 millisecond'),
                     NOW() + (%s * INTERVAL '1 millisecond')
                 )
@@ -584,6 +679,7 @@ class PostgresAsyncChatRepository:
                     turn_id,
                     user_id,
                     conversation_id,
+                    channel,
                     message_id,
                     message_id,
                     character_count,
@@ -667,6 +763,8 @@ class PostgresAsyncChatRepository:
             turn_id=str(row["turn_id"]),
             user_id=str(row["user_id"]),
             conversation_id=str(row["conversation_id"]),
+            channel=str(row.get("channel") or "app_chat"),
+            reply_group_id=str(row.get("reply_group_id") or ""),
             status=ChatTurnStatus(str(row["status"])),
             input_first_message_id=int(row["input_first_message_id"]),
             input_last_message_id=int(row["input_last_message_id"]),
