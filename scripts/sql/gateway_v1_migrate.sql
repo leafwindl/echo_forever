@@ -8,11 +8,32 @@
 
 BEGIN;
 
--- 0) 迁移版本表
+-- 0) 迁移版本表与重复执行保护
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version TEXT PRIMARY KEY,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM schema_migrations WHERE version = 'gateway-v1') THEN
+        RAISE EXCEPTION 'gateway-v1 already applied';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'chat_messages' AND column_name = 'channel'
+    ) THEN
+        RAISE EXCEPTION 'chat_messages.channel not found; nothing to migrate';
+    END IF;
+    -- 未清理就加 CHECK 会因 bili / presence_action 等旧值失败，提前给出明确报错。
+    IF EXISTS (
+        SELECT 1 FROM chat_messages
+        WHERE channel IS NOT NULL
+          AND channel NOT IN ('app_chat', 'wechat', 'douyin', 'device_voice')
+    ) THEN
+        RAISE EXCEPTION 'chat_messages still has legacy channel values; run cleanup first';
+    END IF;
+END $$;
 
 -- 1) 重命名列
 ALTER TABLE chat_messages RENAME COLUMN channel TO conversation_channel;
