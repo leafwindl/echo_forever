@@ -438,6 +438,23 @@ class PostgresAsyncChatRepository:
                 )
                 if cursor.rowcount != 1:
                     raise RuntimeError("Chat turn completion lost its running lease")
+                # 回复与待投递记录同事务提交：进程中断后仍有任务可以接手。
+                if source_channel and source_channel != CHAT_CHANNEL_APP:
+                    cursor.execute(
+                        """
+                        INSERT INTO outbound_deliveries (
+                            delivery_id, turn_id, user_id, channel, reply_group_id
+                        ) VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (turn_id, channel) DO NOTHING
+                        """,
+                        (
+                            f"dlv_{uuid.uuid4().hex}",
+                            turn.turn_id,
+                            turn.user_id,
+                            source_channel,
+                            reply_group_id,
+                        ),
+                    )
 
         normalized_delays = tuple(presentation.message_delays_ms[: len(created_messages)])
         if len(normalized_delays) < len(created_messages):
@@ -455,6 +472,112 @@ class PostgresAsyncChatRepository:
             presentation=normalized_presentation,
         )
 
+
+
+    def claim_delivery(self, lease_seconds: int) -> dict[str, object] | None:
+        """独立领取一条待投递记录；与生成队列状态互不影响。"""
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE outbound_deliveries d
+                SET status = 'sending',
+                    attempt_count = attempt_count + 1,
+                    lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                    updated_at = NOW()
+                WHERE d.delivery_id = (
+                    SELECT delivery_id FROM outbound_deliveries
+                    WHERE status IN ('pending', 'retry')
+                      AND next_attempt_at <= NOW()
+                      AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+                    ORDER BY next_attempt_at ASC, created_at ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING delivery_id, turn_id, user_id, channel, reply_group_id,
+                          status, attempt_count, max_attempts
+                """,
+                (lease_seconds,),
+            )
+            row = cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def mark_delivery_delivered(self, delivery_id: str) -> bool:
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE outbound_deliveries
+                SET status = 'delivered', delivered_at = NOW(),
+                    lease_expires_at = NULL, last_error = NULL, updated_at = NOW()
+                WHERE delivery_id = %s AND status = 'sending'
+                """,
+                (delivery_id,),
+            )
+            return cursor.rowcount == 1
+
+    def mark_delivery_retry(self, delivery_id: str, error_code: str, delay_seconds: int) -> bool:
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE outbound_deliveries
+                SET status = CASE
+                        WHEN attempt_count < max_attempts THEN 'retry'
+                        ELSE 'failed'
+                    END,
+                    next_attempt_at = NOW() + (%s * INTERVAL '1 second'),
+                    lease_expires_at = NULL,
+                    last_error = %s,
+                    updated_at = NOW()
+                WHERE delivery_id = %s AND status = 'sending'
+                """,
+                (delay_seconds, error_code[:200], delivery_id),
+            )
+            return cursor.rowcount == 1
+
+    def load_reply_group_by_id(
+        self,
+        user_id: str,
+        reply_group_id: str,
+    ) -> ChatReplyGroup | None:
+        if not reply_group_id:
+            return None
+        with get_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, message_id, client_message_id, role, content, message_type,
+                       created_at, agent_turn_id, reply_group_id, sequence_in_group,
+                       in_reply_to_message_id, conversation_channel, producer
+                FROM chat_messages
+                WHERE user_id = %s AND reply_group_id = %s
+                ORDER BY sequence_in_group, id
+                """,
+                (user_id, reply_group_id),
+            )
+            rows = cursor.fetchall()
+            if not rows:
+                return None
+            attachments = postgres_repositories._load_message_attachments(
+                conn,
+                user_id,
+                [str(row["message_id"] or "") for row in rows],
+            )
+        messages = tuple(
+            self._history_message(
+                row,
+                attachments.get(str(row["message_id"] or ""), ()),
+            )
+            for row in rows
+        )
+        return ChatReplyGroup(
+            turn_id=str(rows[0]["agent_turn_id"] or ""),
+            reply_group_id=reply_group_id,
+            conversation_id="",
+            messages=messages,
+            presentation=ChatDeliveryPresentation(
+                agent_elapsed_ms=0,
+                initial_delay_ms=0,
+                message_delays_ms=(0,) * len(messages),
+            ),
+        )
 
     def mark_delivery_failed(self, turn_id: str, error_code: str) -> bool:
         """回复已落库但渠道投递失败：保留内容，等后续重试投递。"""

@@ -373,6 +373,24 @@ class FakeTurnRepository:
             presentation=presentation,
         )
 
+    def claim_delivery(self, _lease_seconds):
+        queue = getattr(self, "delivery_queue", [])
+        return queue.pop(0) if queue else None
+
+    def mark_delivery_delivered(self, delivery_id):
+        self.delivery_delivered_calls = getattr(self, "delivery_delivered_calls", [])
+        self.delivery_delivered_calls.append(delivery_id)
+        return True
+
+    def mark_delivery_retry(self, delivery_id, error_code, delay_seconds):
+        self.delivery_retry_calls = getattr(self, "delivery_retry_calls", [])
+        self.delivery_retry_calls.append((delivery_id, error_code, delay_seconds))
+        return True
+
+    def load_reply_group_by_id(self, user_id, reply_group_id):
+        del user_id, reply_group_id
+        return getattr(self, "reply_group", None)
+
     def mark_delivery_failed(self, turn_id, error_code):
         self.delivery_failed_calls = getattr(self, "delivery_failed_calls", [])
         self.delivery_failed_calls.append((turn_id, error_code))
@@ -526,25 +544,56 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(delivery.data["messages"]), 2)
 
 
-    async def test_wechat_delivery_failure_marks_turn_for_retry(self):
+    async def test_generation_defers_channel_delivery(self):
         delivered = []
 
-        async def failing_delivery(_user_id, channel, _prepared, _group):
+        async def delivery(_user_id, channel, _prepared, _group):
             delivered.append((_user_id, channel))
-            return False
+            return True
 
-        worker, repository, _, _, _ = self._build(
-            channel_delivery=failing_delivery,
+        worker, _, _, _, _ = self._build(
+            channel_delivery=delivery,
             turn_channel="wechat",
         )
 
         self.assertTrue(await worker.run_once())
 
-        self.assertEqual(delivered, [("user-1", "wechat")])
-        self.assertEqual(
-            repository.delivery_failed_calls,
-            [("turn-1", "channel_delivery_failed")],
+        # 生成阶段不投递；投递记录已随事务写入，由独立领取处理。
+        self.assertEqual(delivered, [])
+
+    async def test_delivery_claim_marks_delivered(self):
+        delivered = []
+
+        async def delivery(_user_id, channel, _prepared, group):
+            delivered.append((channel, len(group.messages)))
+            return True
+
+        worker, repository, _, _, _ = self._build(channel_delivery=delivery)
+        repository.delivery_queue = [
+            {
+                "delivery_id": "dlv_1",
+                "turn_id": "turn-1",
+                "user_id": "user-1",
+                "channel": "wechat",
+                "reply_group_id": "reply_fake",
+                "status": "sending",
+                "attempt_count": 1,
+                "max_attempts": 5,
+            }
+        ]
+        repository.reply_group = repository.complete_turn(
+            _turn_fixture("wechat"),
+            PreparedChatReply(reply="one", reply_segments=("one",)),
+            _timing_policy().build(
+                delivery_types=("text",), agent_elapsed_ms=0, text_segments=("one",)
+            ),
         )
+        repository.claim_due_turn = lambda _lease: None
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(repository.delivery_delivered_calls, ["dlv_1"])
 
     async def test_app_turn_does_not_use_channel_delivery(self):
         delivered = []

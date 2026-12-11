@@ -46,13 +46,13 @@ class ProcessPendingChatTurns:
     async def run_once(self) -> bool:
         turn = self.repository.claim_due_turn(self.lease_seconds)
         if turn is None:
-            return await self._retry_delivery_once()
+            return await self._deliver_once()
         if not self.request_guard.try_acquire(turn.user_id):
             self.repository.reschedule_turn(turn.turn_id, 250)
             return True
 
-        await self.event_broker.publish(
-            turn.user_id,
+        await self._publish_app_event(
+            turn,
             ChatEvent(
                 event="chat.typing.started",
                 data={
@@ -110,17 +110,13 @@ class ProcessPendingChatTurns:
                     turn.turn_id,
                     exc_info=True,
                 )
-            await self.event_broker.publish(
-                turn.user_id,
+            await self._publish_app_event(
+                turn,
                 ChatEvent(
                     event="chat.delivery.created",
                     data=self._reply_group_payload(group),
                 ),
             )
-            if not await self._deliver_to_channel(turn, group):
-                self.repository.mark_delivery_failed(
-                    turn.turn_id, "channel_delivery_failed"
-                )
             logger.info(
                 "Queued chat turn completed turn_id=%s message_count=%s deliveries=%s "
                 "duration_ms=%s",
@@ -134,8 +130,8 @@ class ProcessPendingChatTurns:
             error_code = type(exc).__name__[:120]
             self.repository.fail_turn(turn.turn_id, error_code)
             logger.exception("Queued chat turn failed turn_id=%s", turn.turn_id)
-            await self.event_broker.publish(
-                turn.user_id,
+            await self._publish_app_event(
+                turn,
                 ChatEvent(
                     event="chat.turn.failed",
                     data={
@@ -148,8 +144,8 @@ class ProcessPendingChatTurns:
             return True
         finally:
             self.request_guard.release(turn.user_id)
-            await self.event_broker.publish(
-                turn.user_id,
+            await self._publish_app_event(
+                turn,
                 ChatEvent(
                     event="chat.typing.stopped",
                     data={
@@ -158,6 +154,12 @@ class ProcessPendingChatTurns:
                     },
                 ),
             )
+
+    async def _publish_app_event(self, turn, event: ChatEvent) -> None:
+        """实时事件只发给 APP 渠道，微信回复不进入 APP 的实时流。"""
+        if turn.channel != CHAT_CHANNEL_APP:
+            return
+        await self.event_broker.publish(turn.user_id, event)
 
     async def _deliver_to_channel(
         self,
@@ -192,21 +194,41 @@ class ProcessPendingChatTurns:
             )
             return False
 
-    async def _retry_delivery_once(self) -> bool:
-        """重投已经落库但渠道发送失败的回复；不会重新生成内容。"""
-        turn = self.repository.claim_delivery_retry_turn(self.lease_seconds)
-        if turn is None:
+    async def _deliver_once(self) -> bool:
+        """领取一条待投递记录并投递；与生成任务使用独立状态和租约。"""
+        delivery = self.repository.claim_delivery(self.lease_seconds)
+        if delivery is None:
             return False
-        group = self.repository.load_reply_group(turn)
+        delivery_id = str(delivery["delivery_id"])
+        group = self.repository.load_reply_group_by_id(
+            str(delivery["user_id"]),
+            str(delivery["reply_group_id"]),
+        )
         if group is None:
-            self.repository.mark_delivery_failed(turn.turn_id, "reply_group_missing")
+            self.repository.mark_delivery_retry(delivery_id, "reply_group_missing", 30)
+            logger.warning("Delivery reply group missing delivery_id=%s", delivery_id)
             return True
-        if await self._deliver_to_channel(turn, group):
-            self.repository.mark_delivery_completed(turn.turn_id)
-            logger.info("Delivery retry succeeded turn_id=%s", turn.turn_id)
+        ok = False
+        if self.channel_delivery is not None:
+            try:
+                ok = bool(
+                    await self.channel_delivery(
+                        str(delivery["user_id"]),
+                        str(delivery["channel"]),
+                        None,
+                        group,
+                    )
+                )
+            except Exception:
+                logger.warning("Delivery raised delivery_id=%s", delivery_id, exc_info=True)
+        if ok:
+            self.repository.mark_delivery_delivered(delivery_id)
+            logger.info("Delivery succeeded delivery_id=%s", delivery_id)
         else:
-            self.repository.mark_delivery_failed(turn.turn_id, "channel_delivery_failed")
-            logger.warning("Delivery retry failed turn_id=%s", turn.turn_id)
+            self.repository.mark_delivery_retry(
+                delivery_id, "channel_delivery_failed", 30
+            )
+            logger.warning("Delivery retry scheduled delivery_id=%s", delivery_id)
         return True
 
     @staticmethod

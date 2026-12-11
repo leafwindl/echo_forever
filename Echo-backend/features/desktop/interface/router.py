@@ -213,7 +213,8 @@ async def wechat_event(
         except ValueError:
             source_created_at = None
     clean_images = tuple(str(item) for item in images)
-    if settings.wechat_async_queue:
+    # 图片尚未接入队列，带图请求继续走同步图文处理链路。
+    if settings.wechat_async_queue and not clean_images:
         try:
             await enqueue_wechat_message(
                 user_id=node.user_id,

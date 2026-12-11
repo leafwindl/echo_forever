@@ -650,6 +650,30 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
         )
         """,
         """
+        CREATE TABLE IF NOT EXISTS outbound_deliveries (
+            delivery_id TEXT PRIMARY KEY,
+            turn_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            channel VARCHAR(24) NOT NULL,
+            reply_group_id TEXT NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'sending', 'delivered', 'retry', 'failed')),
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+            next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            lease_expires_at TIMESTAMPTZ,
+            last_error TEXT,
+            delivered_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE(turn_id, channel)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_outbound_deliveries_due
+        ON outbound_deliveries (status, next_attempt_at)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS chat_turn_jobs (
             id BIGSERIAL PRIMARY KEY,
             turn_id TEXT NOT NULL UNIQUE,
