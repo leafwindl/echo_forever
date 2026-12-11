@@ -728,7 +728,7 @@ def get_message_by_id(user_id: str, message_id: str) -> dict[str, object] | None
         "reply_group_id": str(row["reply_group_id"] or ""),
         "sequence_in_group": int(row["sequence_in_group"] or 0),
         "created_at": row["created_at"].isoformat(),
-        "content_parts": _history_content_parts(attachment_rows),
+        "content_parts": _history_content_parts(attachment_rows, include_images=True),
         "sources": _history_sources(attachment_rows),
     }
 
@@ -1085,6 +1085,7 @@ def _load_message_attachments(
             """
             SELECT attachment.message_id, attachment.attachment_type,
                    attachment.resource_id, attachment.position, attachment.metadata,
+                   sticker.sticker_id AS sticker_owned_id,
                    sticker.source AS sticker_source,
                    sticker.storage_key AS sticker_storage_key,
                    sticker.public_url AS sticker_public_url
@@ -1092,15 +1093,19 @@ def _load_message_attachments(
             LEFT JOIN stickers sticker
               ON attachment.attachment_type = 'sticker'
              AND sticker.sticker_id = attachment.resource_id
+             AND (sticker.owner_type = 'echo' OR sticker.owner_user_id = %s)
             WHERE attachment.message_id = ANY(%s)
               AND attachment.user_id = %s
             ORDER BY attachment.message_id, attachment.position, attachment.id
             """,
-            (clean_ids, user_id),
+            (user_id, clean_ids, user_id),
         )
         rows = cursor.fetchall()
     grouped: dict[str, list[dict[str, object]]] = {}
     for row in rows:
+        # 贴纸被引用时也要确认它现在仍归本账号或属于 Echo 公共素材。
+        if str(row["attachment_type"]) == "sticker" and not row["sticker_owned_id"]:
+            continue
         metadata = row["metadata"] or {}
         if isinstance(metadata, str):
             metadata = json.loads(metadata)
@@ -1124,12 +1129,21 @@ def _load_message_attachments(
 
 def _history_content_parts(
     attachments: tuple[dict[str, object], ...],
+    *,
+    include_images: bool = False,
 ) -> tuple[ContentPart, ...]:
+    """历史消息的附件摘要。
+
+    `image` 只在按 ID 回查时返回；APP 历史契约目前只接受 text/sticker，
+    无条件返回 image 会让客户端序列化直接 500。
+    """
     parts: list[ContentPart] = []
     for attachment in attachments:
         attachment_type = str(attachment.get("type") or "")
         metadata = attachment.get("metadata") or {}
         if attachment_type == "image":
+            if not include_images:
+                continue
             parts.append(
                 ContentPart(
                     type="image",

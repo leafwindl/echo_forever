@@ -272,7 +272,87 @@ class AttachmentOwnershipTests(unittest.TestCase):
         repo._load_message_attachments(_Connection(), "user-a", ["msg_1"])
 
         self.assertIn("attachment.user_id = %s", captured["query"])
-        self.assertEqual(captured["params"], (["msg_1"], "user-a"))
+        self.assertIn("sticker.owner_user_id = %s", captured["query"])
+        self.assertEqual(captured["params"], ("user-a", ["msg_1"], "user-a"))
+
+    def test_sticker_without_owner_match_is_skipped(self):
+        class _Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, query, params=None):
+                pass
+
+            def fetchall(self):
+                return [
+                    {
+                        "message_id": "msg_1",
+                        "attachment_type": "sticker",
+                        "resource_id": "sticker-other",
+                        "position": 0,
+                        "metadata": {},
+                        "sticker_owned_id": None,
+                        "sticker_source": None,
+                        "sticker_storage_key": None,
+                        "sticker_public_url": None,
+                    }
+                ]
+
+        class _Connection:
+            def cursor(self):
+                return _Cursor()
+
+        grouped = repo._load_message_attachments(_Connection(), "user-a", ["msg_1"])
+
+        self.assertEqual(grouped, {})
+
+
+class HistoryImageContractTests(unittest.TestCase):
+    """APP 历史契约只接受 text/sticker，图片只在按 ID 回查时返回。"""
+
+    def _image_attachment(self):
+        return (
+            {
+                "type": "image",
+                "resource_id": "",
+                "position": 0,
+                "metadata": {"url": "https://cos.example/a.jpg"},
+            },
+        )
+
+    def test_app_history_omits_image_parts(self):
+        parts = repo._history_content_parts(self._image_attachment())
+
+        self.assertEqual(parts, ())
+
+    def test_lookup_includes_image_parts(self):
+        parts = repo._history_content_parts(
+            self._image_attachment(),
+            include_images=True,
+        )
+
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0].type, "image")
+        self.assertEqual(parts[0].url, "https://cos.example/a.jpg")
+
+    def test_sticker_is_returned_in_both_modes(self):
+        attachments = (
+            {
+                "type": "sticker",
+                "resource_id": "sticker-1",
+                "position": 0,
+                "metadata": {"url": "https://cos.example/s.png"},
+            },
+        )
+
+        self.assertEqual(len(repo._history_content_parts(attachments)), 1)
+        self.assertEqual(
+            len(repo._history_content_parts(attachments, include_images=True)),
+            1,
+        )
 
 
 if __name__ == "__main__":

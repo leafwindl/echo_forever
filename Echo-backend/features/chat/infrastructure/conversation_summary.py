@@ -137,7 +137,19 @@ async def maybe_update_conversation_summary(user_id: str, conversation_id: str) 
     if not messages_to_summarize:
         return False
 
+    # 游标按原始窗口的最后一条推进，避免尾部的空消息被反复重试。
     new_summary_boundary = int(messages_to_summarize[-1]["id"])
+    # 允许集合必须和真正喂给模型的候选是同一份数据：
+    # 空正文或没有稳定 ID 的消息不会出现在 prompt 里，就不能成为合法来源。
+    messages_to_summarize = [
+        message
+        for message in messages_to_summarize
+        if str(message.get("stable_message_id") or "").strip()
+        and str(message.get("content") or "").strip()
+    ]
+    if not messages_to_summarize:
+        return False
+
     messages = _build_summary_messages(existing_summary, messages_to_summarize)
     llm_provider = get_llm_provider()
     updated_summary = (
