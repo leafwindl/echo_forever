@@ -77,11 +77,16 @@ docker exec echo-postgres psql -U echo -d echo -t -c "SELECT count(1) FROM chat_
 
 ```bash
 mkdir -p ~/gateway_backup
-docker exec echo-postgres pg_dump -U echo -d echo -Fp --clean --if-exists --no-owner --no-privileges \
-  > ~/gateway_backup/pre_migration_20261212.sql
+{
+  echo "DROP TABLE IF EXISTS public.schema_migrations;"
+  docker exec echo-postgres pg_dump -U echo -d echo -Fp --clean --if-exists --no-owner --no-privileges
+} > ~/gateway_backup/pre_migration_20261212.sql
 echo "exit=$?"
+head -1 ~/gateway_backup/pre_migration_20261212.sql
 wc -c ~/gateway_backup/pre_migration_20261212.sql
 ```
+
+**把 `DROP TABLE ... schema_migrations` 写进备份文件第一行**，回滚时只走 `psql -1 -f -`，DROP 与数据恢复才会真正共用一个事务。
 
 注意：重定向必须在**宿主机**执行。`docker exec sh -c "... > path"` 会把文件写进容器，重启即丢。
 `/opt/echo/app/data/backups` 属 root，备份先落在 `~/gateway_backup`，需要时再 `sudo cp` 归档。
@@ -206,20 +211,24 @@ curl -s -o /dev/null -w '%{http_code}\n' https://api.echoaiforever.cn/health/rea
 ```bash
 set -e   # 任何一步失败立即停止，不继续往后执行
 
+BACKUP="$HOME/gateway_backup/pre_migration_20261212.sql"
+test -s "$BACKUP"   # 备份不存在或为空时立即失败，绝不进入恢复
+
 # 1) 代码回到基线并停后端（恢复期间后端保持停止）
 cd /opt/echo/app && git checkout -f 4a3b357
 docker stop echo-backend
 docker inspect echo-backend --format '{{.State.Status}}'   # 期望 exited
 
-# 2) 数据恢复：宿主机文件流式传入容器，单事务，且在同一事务里清理迁移记录
-cd ~/gateway_backup
-{ echo "DROP TABLE IF EXISTS schema_migrations;"; cat pre_migration_20261212.sql; } \
-  | docker exec -i echo-postgres psql -U echo -d echo -1 -v ON_ERROR_STOP=1
+# 2) 数据恢复：先复制进容器，再用真实文件执行（-1 必须可寻址文件）
+docker cp "$BACKUP" echo-postgres:/tmp/restore.sql
+docker exec echo-postgres psql -U echo -d echo -1 -v ON_ERROR_STOP=1 -f /tmp/restore.sql
 echo "restore_exit=$?"
+docker exec echo-postgres rm -f /tmp/restore.sql
 
-# 3) 恢复成功后才切镜像并启动旧后端
-docker tag echo-backend:pre-migration "$COMPOSE_IMAGE"
-docker compose up -d --no-build echo-backend
+# 3) 恢复成功后才切镜像并启动旧后端（必须显式指定 compose 目录）
+docker tag echo-backend:pre-migration app-echo-backend
+docker compose -f /opt/echo/app/docker-compose.yml --project-directory /opt/echo/app \
+  up -d --no-build echo-backend
 docker inspect echo-backend --format '{{.Image}}'   # 必须等于 old_image
 
 # 4) 验证
@@ -230,8 +239,10 @@ curl -s localhost:8000/health/ready
 **要点：**
 
 - 必须用 `echo` 角色。该实例没有 `postgres` 角色。
-- 备份在**宿主机** `~/gateway_backup/`，容器看不到这个路径，所以必须用 `docker exec -i ... < 文件` 流式传入，**不能用 `psql -f 宿主机路径`**。
-- `DROP TABLE IF EXISTS schema_migrations` 放在 `-1` 事务的**第一句**，与数据恢复同事务：恢复失败时它一起回滚，不会出现「新 schema + 迁移记录已删」。
+- 备份在**宿主机** `~/gateway_backup/`，要先 `docker cp` 进容器再 `-f`。
+- **必须用 `-f 真实文件`，不能用 `-f -` 或 `< 文件` 走 stdin**：`psql -1` 需要可寻址输入才能把整份脚本包进一个事务；走 stdin 时会退化成逐条执行，中途报错只回滚最后一条，前面的 DROP/CREATE 已经提交。这一条在隔离库复现过：stdin 方式下失败后列名已是旧结构且版本记录被删。
+- `DROP TABLE IF EXISTS schema_migrations` 写在备份文件首行，与数据恢复共用同一个 `-1` 事务：恢复失败时它一起回滚，不会出现「新 schema + 迁移记录已删」。
+- 第 2 步工作目录是 `~/gateway_backup`，所以第 3 步必须用 `-f` 和 `--project-directory` 显式指向 `/opt/echo/app`，否则 compose 找不到项目。
 - `set -e` 保证恢复失败时不会继续执行启动旧镜像。
 - 恢复完成前**不要**打开入口。
 
