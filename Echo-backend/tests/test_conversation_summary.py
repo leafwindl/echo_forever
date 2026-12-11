@@ -16,7 +16,7 @@ class FakeSummaryLLM:
         self.calls.append((messages, options))
         return (
             "[USER_FACTS]\n"
-            "- source_message_id=1 | 用户是研究生。\n"
+            "- source_message_id=msg_a1 | 用户是研究生。\n"
             "[/USER_FACTS]\n"
             "[DORMANT_TOPICS]\n[/DORMANT_TOPICS]"
         )
@@ -26,8 +26,18 @@ class ConversationSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_summary_uses_provenance_prompt_and_dedicated_generation_budget(self):
         provider = FakeSummaryLLM()
         messages = [
-            {"id": 1, "role": "user", "content": "我是研究生"},
-            {"id": 2, "role": "assistant", "content": "你一定每天都在实验室"},
+            {
+                "id": 1,
+                "stable_message_id": "msg_a1",
+                "role": "user",
+                "content": "我是研究生",
+            },
+            {
+                "id": 2,
+                "stable_message_id": "msg_a2",
+                "role": "assistant",
+                "content": "你一定每天都在实验室",
+            },
         ] * 13
 
         with (
@@ -62,7 +72,7 @@ class ConversationSummaryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(updated)
         prompt = provider.calls[0][0][1]["content"]
-        self.assertIn("message_id=1 role=user", prompt)
+        self.assertIn("message_id=msg_a1 role=user", prompt)
         self.assertIn("role=assistant 只用于理解指代", prompt)
         self.assertIn("DORMANT_TOPICS", prompt)
         self.assertEqual(

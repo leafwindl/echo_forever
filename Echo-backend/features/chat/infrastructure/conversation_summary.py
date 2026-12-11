@@ -8,52 +8,69 @@ from features.chat.infrastructure import postgres_repositories
 
 logger = logging.getLogger(__name__)
 
-# 摘要条目格式：`- source_message_id=<id> | <事实>`
-_SOURCE_LINE = re.compile(r"^-\s*source_message_id=(\d+)\s*\|\s*(.+)$")
-_SOURCE_ID = re.compile(r"source_message_id=(\d+)")
+# 摘要只接受两种区块，每条事实必须严格写成
+# `- source_message_id=<稳定ID> | <事实>`。格式不对或来源越界的条目整条丢弃。
+_BLOCK = re.compile(r"\[(USER_FACTS|DORMANT_TOPICS)\](.*?)\[/\1\]", re.S)
+_ENTRY = re.compile(r"^-\s*source_message_id=(msg_[A-Za-z0-9]+)\s*\|\s*(.+)$")
+_SOURCE_ID = re.compile(r"source_message_id=(msg_[A-Za-z0-9]+)")
+
+
+def _extract_summary_ids(summary: str) -> set[str]:
+    return set(_SOURCE_ID.findall(summary))
+
+
+def _sanitize_summary(summary: str, allowed_ids: set[str]) -> str:
+    """按区块重建摘要，只保留格式合规且来源合法的条目。
+
+    采用「重建」而不是「删除某些行」：`- source_message_id = 99 | ...`
+    这类等号带空格的变体无法通过严格匹配，会连同内容一起被丢掉，
+    避免越界事实换个写法就绕过去。
+    """
+    blocks: list[str] = []
+    for name, body in _BLOCK.findall(summary):
+        entries: list[str] = []
+        for raw_line in body.splitlines():
+            match = _ENTRY.match(raw_line.strip())
+            if not match:
+                continue
+            message_id, fact = match.group(1), match.group(2).strip()
+            if message_id not in allowed_ids or not fact:
+                continue
+            entries.append(f"- source_message_id={message_id} | {fact}")
+        if entries:
+            blocks.append(f"[{name}]\n" + "\n".join(entries) + f"\n[/{name}]")
+    return "\n".join(blocks).strip()
+
 
 
 def _allowed_source_ids(
+    *,
+    user_id: str,
+    conversation_id: str,
     existing_summary: str,
     messages_to_summarize: list[dict[str, object]],
-) -> set[int]:
+) -> set[str]:
     """本次允许引用的来源 ID。
 
-    新引用必须来自本次候选；旧摘要里已经存在的 ID 也允许保留，
-    否则每次合并都会把历史事实整条删掉。
+    新引用必须来自本次候选；旧摘要里已有的引用要先确认消息仍存在、
+    属于当前账号和会话，否则别的账号或已删除的消息会被带进新摘要。
     """
-    allowed = {int(message.get("id", 0)) for message in messages_to_summarize}
-    allowed.discard(0)
-    allowed.update(int(value) for value in _SOURCE_ID.findall(existing_summary))
-    return allowed
-
-
-def _sanitize_summary(summary: str, allowed_ids: set[int]) -> str:
-    """丢弃引用了集合外来源的条目，连带内容一起删。
-
-    只删 ID 不删内容会让摘要失去可回查的依据。
-    """
-    lines: list[str] = []
-    for raw_line in summary.splitlines():
-        match = _SOURCE_LINE.match(raw_line.strip())
-        if match and int(match.group(1)) not in allowed_ids:
-            continue
-        lines.append(raw_line)
-
-    cleaned = "\n".join(lines).strip()
-    # 条目全被删掉时，留下空区块会误导后续渲染，直接移除。
-    cleaned = re.sub(
-        r"\[USER_FACTS\]\s*\[/USER_FACTS\]",
-        "",
-        cleaned,
-    ).strip()
-    cleaned = re.sub(
-        r"\[DORMANT_TOPICS\]\s*\[/DORMANT_TOPICS\]",
-        "",
-        cleaned,
-    ).strip()
-    return cleaned
-
+    candidates = {
+        str(message.get("stable_message_id") or "")
+        for message in messages_to_summarize
+    }
+    candidates.discard("")
+    legacy = _extract_summary_ids(existing_summary) - candidates
+    verified_legacy = (
+        postgres_repositories.filter_owned_message_ids(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            message_ids=legacy,
+        )
+        if legacy
+        else set()
+    )
+    return candidates | verified_legacy
 
 
 def _format_messages_for_summary(messages: list[dict[str, object]]) -> str:
@@ -62,7 +79,9 @@ def _format_messages_for_summary(messages: list[dict[str, object]]) -> str:
         role = message.get("role", "")
         content = str(message.get("content", "")).strip()
         if content:
-            message_id = int(message.get("id", 0))
+            message_id = str(message.get("stable_message_id") or "").strip()
+            if not message_id:
+                continue
             lines.append(f"message_id={message_id} role={role}: {content}")
     return "\n".join(lines)
 
@@ -74,7 +93,8 @@ def _build_summary_messages(
     prompt = (
         "你是 Echo 后端的会话摘要模块。请把下面的历史对话压缩为后续对话可用的中文摘要。\n"
         "要求：\n"
-        "1. 只把 role=user 的原话归纳为用户事实、偏好、称呼、目标或边界；每条必须附 source_message_id。\n"
+        "1. 只把 role=user 的原话归纳为用户事实、偏好、称呼、目标或边界；"
+        "每条必须附 source_message_id，且只能使用输入里出现过的 message_id。\n"
         "2. 保留必要的情绪脉络，但不要夸大或诊断。\n"
         "3. role=assistant 只用于理解指代，不得转写成用户事实；不要加入用户没有说过的信息。\n"
         "4. 如果已有旧摘要，请把新内容合并进去，输出一份更新后的完整摘要。\n"
@@ -134,16 +154,21 @@ async def maybe_update_conversation_summary(user_id: str, conversation_id: str) 
         )
         return False
 
-    allowed_ids = _allowed_source_ids(existing_summary, messages_to_summarize)
+    allowed_ids = _allowed_source_ids(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        existing_summary=existing_summary,
+        messages_to_summarize=messages_to_summarize,
+    )
     sanitized_summary = _sanitize_summary(updated_summary, allowed_ids)
     if not sanitized_summary:
         logger.warning(
             "Conversation summary dropped every entry for conversation_id=%s", conversation_id
         )
         return False
-    if sanitized_summary != updated_summary:
+    if sanitized_summary != updated_summary.strip():
         logger.info(
-            "Conversation summary pruned unsupported source ids conversation_id=%s",
+            "Conversation summary pruned unsupported entries conversation_id=%s",
             conversation_id,
         )
     updated_summary = sanitized_summary

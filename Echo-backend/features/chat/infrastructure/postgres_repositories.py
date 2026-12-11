@@ -670,6 +670,7 @@ def get_history(
             rows = cursor.fetchall()
         attachments = _load_message_attachments(
             conn,
+            user_id,
             [str(row["message_id"] or "") for row in rows],
         )
 
@@ -703,7 +704,7 @@ def get_message_by_id(user_id: str, message_id: str) -> dict[str, object] | None
         row = cursor.fetchone()
         if row is None:
             return None
-        attachments = _load_message_attachments(conn, [clean_message_id])
+        attachments = _load_message_attachments(conn, user_id, [clean_message_id])
 
     attachment_rows = attachments.get(clean_message_id, ())
     return {
@@ -811,6 +812,29 @@ def _append_history_facts(
     return "\n".join([content, *lines]).strip()
 
 
+def filter_owned_message_ids(
+    *,
+    user_id: str,
+    conversation_id: str,
+    message_ids: set[str],
+) -> set[str]:
+    """返回仍存在且属于该账号、该会话的稳定消息 ID。"""
+    clean_ids = [message_id for message_id in message_ids if message_id]
+    if not clean_ids:
+        return set()
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT message_id FROM chat_messages
+            WHERE user_id = %s
+              AND conversation_id = %s
+              AND message_id = ANY(%s)
+            """,
+            (user_id, conversation_id, clean_ids),
+        )
+        return {str(row["message_id"]) for row in cursor.fetchall()}
+
+
 def get_conversation_messages(
     user_id: str,
     conversation_id: str,
@@ -833,12 +857,14 @@ def get_conversation_messages(
             rows = cursor.fetchall()
         attachments = _load_message_attachments(
             conn,
+            user_id,
             [str(row["message_id"] or "") for row in rows],
         )
 
     return [
         {
             "id": int(row["id"]),
+            "stable_message_id": str(row["message_id"] or ""),
             "role": row["role"],
             "content": _render_message_content(
                 str(row["content"]),
@@ -931,6 +957,7 @@ def list_messages_page(
         page_rows = rows[:limit]
         attachments = _load_message_attachments(
             conn,
+            user_id,
             [str(row["message_id"] or "") for row in page_rows],
         )
 
@@ -1047,6 +1074,7 @@ def classify_conversation_gap(gap_seconds: int) -> str:
 
 def _load_message_attachments(
     conn,
+    user_id: str,
     message_ids: list[str],
 ) -> dict[str, tuple[dict[str, object], ...]]:
     clean_ids = [message_id for message_id in message_ids if message_id]
@@ -1065,9 +1093,10 @@ def _load_message_attachments(
               ON attachment.attachment_type = 'sticker'
              AND sticker.sticker_id = attachment.resource_id
             WHERE attachment.message_id = ANY(%s)
+              AND attachment.user_id = %s
             ORDER BY attachment.message_id, attachment.position, attachment.id
             """,
-            (clean_ids,),
+            (clean_ids, user_id),
         )
         rows = cursor.fetchall()
     grouped: dict[str, list[dict[str, object]]] = {}
@@ -1098,9 +1127,18 @@ def _history_content_parts(
 ) -> tuple[ContentPart, ...]:
     parts: list[ContentPart] = []
     for attachment in attachments:
-        if attachment.get("type") != "sticker":
-            continue
+        attachment_type = str(attachment.get("type") or "")
         metadata = attachment.get("metadata") or {}
+        if attachment_type == "image":
+            parts.append(
+                ContentPart(
+                    type="image",
+                    url=str(metadata.get("url") or ""),
+                )
+            )
+            continue
+        if attachment_type != "sticker":
+            continue
         parts.append(
             ContentPart(
                 type="sticker",

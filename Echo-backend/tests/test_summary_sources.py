@@ -1,10 +1,11 @@
 """Part 3：摘要来源 ID 校验与按 ID 回查消息。
 
 覆盖：
-- 摘要只能引用本次候选（或旧摘要已有）的来源 ID；
-- 越界条目连同内容一起丢弃；
-- 空区块移除；
-- get_message_by_id 只按 user_id 隔离返回，并带出渠道与 producer。
+- 摘要只接受严格格式的条目，等号带空格、数字 ID 等变体一律丢弃；
+- 越界条目连同内容一起丢弃，空区块移除；
+- 旧摘要引用须经账号与会话校验；
+- 回查消息带出渠道与 producer；
+- 回查带出图片附件，且附件查询限定账号。
 """
 
 from __future__ import annotations
@@ -20,52 +21,120 @@ from features.chat.infrastructure.conversation_summary import (
 )
 
 
-class SummarySourceTests(unittest.TestCase):
+class SummaryStrictParsingTests(unittest.TestCase):
+    def test_keeps_strict_entry(self):
+        summary = "[USER_FACTS]\n- source_message_id=msg_1 | 用户喜欢猫\n[/USER_FACTS]"
+
+        self.assertEqual(
+            _sanitize_summary(summary, {"msg_1"}),
+            "[USER_FACTS]\n- source_message_id=msg_1 | 用户喜欢猫\n[/USER_FACTS]",
+        )
+
     def test_drops_entry_outside_candidate_set(self):
         summary = (
             "[USER_FACTS]\n"
-            "- source_message_id=1 | 用户喜欢猫\n"
-            "- source_message_id=99 | 模型编造的事实\n"
+            "- source_message_id=msg_1 | 用户喜欢猫\n"
+            "- source_message_id=msg_99 | 模型编造的事实\n"
             "[/USER_FACTS]"
         )
 
-        cleaned = _sanitize_summary(summary, {1})
+        cleaned = _sanitize_summary(summary, {"msg_1"})
 
         self.assertIn("用户喜欢猫", cleaned)
-        self.assertNotIn("99", cleaned)
+        self.assertNotIn("msg_99", cleaned)
         self.assertNotIn("模型编造的事实", cleaned)
 
-    def test_keeps_ids_already_present_in_existing_summary(self):
-        existing = "[USER_FACTS]\n- source_message_id=5 | 旧事实\n[/USER_FACTS]"
+    def test_rejects_spaced_assignment_variant(self):
+        summary = "[USER_FACTS]\n- source_message_id = msg_99 | 绕过校验\n[/USER_FACTS]"
 
-        allowed = _allowed_source_ids(existing, [{"id": 7}, {"id": 8}])
+        self.assertEqual(_sanitize_summary(summary, {"msg_99"}), "")
 
-        self.assertEqual(allowed, {5, 7, 8})
+    def test_rejects_numeric_message_id(self):
+        summary = "[USER_FACTS]\n- source_message_id=99 | 数字主键\n[/USER_FACTS]"
+
+        self.assertEqual(_sanitize_summary(summary, {"msg_99"}), "")
+
+    def test_rejects_entry_without_pipe(self):
+        summary = "[USER_FACTS]\n- source_message_id=msg_1 用户喜欢猫\n[/USER_FACTS]"
+
+        self.assertEqual(_sanitize_summary(summary, {"msg_1"}), "")
 
     def test_removes_empty_block_after_pruning(self):
         summary = (
             "[USER_FACTS]\n"
-            "- source_message_id=99 | 编造\n"
+            "- source_message_id=msg_99 | 编造\n"
             "[/USER_FACTS]\n"
             "[DORMANT_TOPICS]\n"
-            "- source_message_id=1 | 未完成话题\n"
+            "- source_message_id=msg_1 | 未完成话题\n"
             "[/DORMANT_TOPICS]"
         )
 
-        cleaned = _sanitize_summary(summary, {1})
+        cleaned = _sanitize_summary(summary, {"msg_1"})
 
         self.assertNotIn("[USER_FACTS]", cleaned)
         self.assertIn("[DORMANT_TOPICS]", cleaned)
         self.assertIn("未完成话题", cleaned)
 
-    def test_returns_empty_when_every_entry_dropped(self):
-        summary = "[USER_FACTS]\n- source_message_id=99 | x\n[/USER_FACTS]"
+    def test_ignores_text_outside_known_blocks(self):
+        summary = (
+            "随便写的结论\n"
+            "[USER_FACTS]\n- source_message_id=msg_1 | 事实\n[/USER_FACTS]"
+        )
 
-        self.assertEqual(_sanitize_summary(summary, {1}), "")
+        cleaned = _sanitize_summary(summary, {"msg_1"})
+
+        self.assertNotIn("随便写的结论", cleaned)
+        self.assertIn("事实", cleaned)
+
+
+class SummaryAllowedIdsTests(unittest.TestCase):
+    def test_verifies_legacy_ids_before_keeping(self):
+        existing = "[USER_FACTS]\n- source_message_id=msg_old | 旧事实\n[/USER_FACTS]"
+
+        with patch.object(
+            repo,
+            "filter_owned_message_ids",
+            return_value={"msg_old"},
+        ) as verify:
+            allowed = _allowed_source_ids(
+                user_id="user-a",
+                conversation_id="conv-a",
+                existing_summary=existing,
+                messages_to_summarize=[{"stable_message_id": "msg_new"}],
+            )
+
+        self.assertEqual(allowed, {"msg_new", "msg_old"})
+        verify.assert_called_once()
+        self.assertEqual(verify.call_args.kwargs["message_ids"], {"msg_old"})
+
+    def test_drops_legacy_ids_owned_by_another_account(self):
+        existing = "[USER_FACTS]\n- source_message_id=msg_other | 别人的事实\n[/USER_FACTS]"
+
+        with patch.object(repo, "filter_owned_message_ids", return_value=set()):
+            allowed = _allowed_source_ids(
+                user_id="user-a",
+                conversation_id="conv-a",
+                existing_summary=existing,
+                messages_to_summarize=[{"stable_message_id": "msg_new"}],
+            )
+
+        self.assertEqual(allowed, {"msg_new"})
+
+    def test_skips_verification_when_no_legacy_ids(self):
+        with patch.object(repo, "filter_owned_message_ids") as verify:
+            allowed = _allowed_source_ids(
+                user_id="user-a",
+                conversation_id="conv-a",
+                existing_summary="",
+                messages_to_summarize=[{"stable_message_id": "msg_new"}],
+            )
+
+        self.assertEqual(allowed, {"msg_new"})
+        verify.assert_not_called()
 
 
 class GetMessageByIdTests(unittest.TestCase):
-    def _run(self, row):
+    def _run(self, row, attachments=None):
         captured: dict[str, object] = {}
 
         class _Cursor:
@@ -92,12 +161,13 @@ class GetMessageByIdTests(unittest.TestCase):
             def cursor(self):
                 return _Cursor()
 
-        def _no_attachments(*_args, **_kwargs):
-            return {}
+        def _fake_attachments(_conn, user_id, _message_ids):
+            captured["attachment_user_id"] = user_id
+            return attachments or {}
 
         with (
             patch.object(repo, "get_connection", new=lambda: _Connection()),
-            patch.object(repo, "_load_message_attachments", new=_no_attachments),
+            patch.object(repo, "_load_message_attachments", new=_fake_attachments),
         ):
             result = repo.get_message_by_id("user-a", "msg_1")
 
@@ -129,6 +199,40 @@ class GetMessageByIdTests(unittest.TestCase):
         # 查询必须限定 user_id，不能只按 message_id 取。
         self.assertIn("user_id = %s", captured["query"])
         self.assertEqual(captured["params"], ("user-a", "msg_1"))
+        # 附件也按同一个账号读取。
+        self.assertEqual(captured["attachment_user_id"], "user-a")
+
+    def test_returns_image_attachment_in_content_parts(self):
+        row = {
+            "id": 12,
+            "message_id": "msg_1",
+            "role": "assistant",
+            "content": "看这个",
+            "message_type": "text",
+            "created_at": datetime(2026, 12, 10, 2, 30, tzinfo=UTC),
+            "conversation_channel": None,
+            "producer": "bili_worker",
+            "in_reply_to_message_id": None,
+            "agent_turn_id": "",
+            "reply_group_id": "",
+            "sequence_in_group": 0,
+        }
+        attachments = {
+            "msg_1": (
+                {
+                    "type": "image",
+                    "resource_id": "",
+                    "position": 0,
+                    "metadata": {"url": "https://cos.example/a.jpg"},
+                },
+            )
+        }
+
+        result, _ = self._run(row, attachments=attachments)
+
+        self.assertEqual(len(result["content_parts"]), 1)
+        self.assertEqual(result["content_parts"][0].type, "image")
+        self.assertEqual(result["content_parts"][0].url, "https://cos.example/a.jpg")
 
     def test_returns_none_when_message_missing(self):
         result, _ = self._run(None)
@@ -141,6 +245,34 @@ class GetMessageByIdTests(unittest.TestCase):
 
         self.assertIsNone(result)
         connection.assert_not_called()
+
+
+class AttachmentOwnershipTests(unittest.TestCase):
+    def test_attachment_query_filters_by_user(self):
+        captured: dict[str, object] = {}
+
+        class _Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, query, params=None):
+                captured["query"] = query
+                captured["params"] = params
+
+            def fetchall(self):
+                return []
+
+        class _Connection:
+            def cursor(self):
+                return _Cursor()
+
+        repo._load_message_attachments(_Connection(), "user-a", ["msg_1"])
+
+        self.assertIn("attachment.user_id = %s", captured["query"])
+        self.assertEqual(captured["params"], (["msg_1"], "user-a"))
 
 
 if __name__ == "__main__":

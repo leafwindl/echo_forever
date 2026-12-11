@@ -246,6 +246,7 @@ class PostgresAsyncChatRepository:
                 rows = cursor.fetchall()
             attachments = postgres_repositories._load_message_attachments(
                 conn,
+                turn.user_id,
                 [str(row["message_id"] or "") for row in rows],
             )
 
@@ -604,6 +605,7 @@ class PostgresAsyncChatRepository:
             return None
         attachments = postgres_repositories._load_message_attachments(
             conn,
+            user_id,
             [str(row["message_id"] or "")],
         )
         return PostgresAsyncChatRepository._history_message(
