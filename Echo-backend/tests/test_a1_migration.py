@@ -22,6 +22,7 @@ from db.a1_fencing_counters import (
     MIGRATION_LOCK_KEY,
     MigrationBlocked,
     MigrationDrainTimeout,
+    MigrationError,
     MigrationStats,
     MigrationStopped,
     _stage_verify_and_mark,
@@ -391,6 +392,10 @@ class RollbackTests(_MigrationTestCase):
         self._migrate()
         with self.assertRaises(MigrationBlocked):
             run_rollback(self.url, rehearsal=True, service_stopped=True)
+
+    def test_rollback_requires_service_stopped(self):
+        with self.assertRaises(MigrationError):
+            run_rollback(self.url, rehearsal=True, service_stopped=False)
 
     def test_rollback_refuses_new_code_rows(self):
         with self.assertRaises(MigrationStopped):
