@@ -294,6 +294,20 @@
 
 **未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
 
+### 5.9 A1-3 三次审查修复（2026-12-13）
+
+复验 BLOCK：Worker 时钟落后 PostgreSQL 500ms 时，`SELECT ... FOR UPDATE` 的 `lease_valid` 仍可能在等锁前求值，失败/重排/投递成功/投递重试四条路径仍能在租约过期后写入。
+
+| 项 | 修复 |
+| --- | --- |
+| 最终校验 | 七个 owner 回写方法的最终 `UPDATE` 全部补回 `lease_expires_at > clock_timestamp()` 谓词；此时行锁已由前一步 `SELECT ... FOR UPDATE` 持有，谓词在持锁后求值 |
+| 判定顺序 | `SELECT` 的 `lease_valid` 与进程时钟只作早期拒绝；数据库最终 UPDATE 是唯一准入依据，不依赖 Worker 时钟 |
+| 复验测试 | 新增 4 项：模拟 Worker 时钟落后 500ms + 真实行锁等待跨过 DB 到期点，`fail_turn` / `reschedule_turn` / `mark_delivery_delivered` / `mark_delivery_retry` 均拒绝且计数不变；有效租约正常路径由既有用例覆盖 |
+
+验证：10 个相关测试文件 **273 项 passed**；架构 passed；ruff 新增行 passed。
+
+**未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*

@@ -17,6 +17,8 @@ import threading
 import time
 import unittest
 import uuid
+from datetime import datetime, timedelta
+from unittest import mock
 
 import db.postgres_connection as postgres_connection
 import psycopg
@@ -25,6 +27,7 @@ from features.chat.domain.entities import (
     ChatDeliveryPresentation,
     PreparedChatReply,
 )
+from features.chat.infrastructure import async_postgres_repository
 from features.chat.infrastructure.async_postgres_repository import (
     PostgresAsyncChatRepository,
 )
@@ -430,6 +433,118 @@ class SingleUpdateLockWaitTests(_FencingTestCase):
 
         self.assertFalse(value)
         row = self._delivery_row("dlv_lock")
+        self.assertEqual(row["status"], "sending")
+        self.assertEqual(row["attempt_count"], 0)
+
+
+_REAL_DATETIME = datetime
+
+
+class _SlowDatetime(_REAL_DATETIME):
+    """模拟 Worker 时钟落后 PostgreSQL 500ms。"""
+
+    @classmethod
+    def now(cls, tz=None):
+        return _REAL_DATETIME.now(tz) - timedelta(milliseconds=500)
+
+
+class ClockSkewLockWaitTests(_FencingTestCase):
+    """Worker 时钟偏差时，最终 UPDATE 必须用数据库时钟拒绝过期写入。"""
+
+    def _run_with_held_lock(self, lock_sql, lock_params, action) -> object:
+        holder = psycopg.connect(self.url)
+        try:
+            with holder.cursor() as cursor:
+                cursor.execute(lock_sql, lock_params)
+            result: dict = {}
+
+            def worker() -> None:
+                result["value"] = action()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            time.sleep(1.2)
+            holder.commit()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            return result.get("value")
+        finally:
+            holder.close()
+
+    def test_fail_turn_rejects_under_clock_skew(self):
+        self._insert_turn("turn_skew_fail")
+        turn = self.repo.claim_due_turn(1, "run_skew_fail")
+        self.assertIsNotNone(turn)
+
+        with mock.patch.object(async_postgres_repository, "datetime", _SlowDatetime):
+            value = self._run_with_held_lock(
+                "SELECT 1 FROM chat_turn_jobs WHERE turn_id = %s FOR UPDATE",
+                ("turn_skew_fail",),
+                lambda: self.repo.fail_turn(
+                    "turn_skew_fail", "late", turn.lease_generation
+                ),
+            )
+
+        self.assertFalse(value)
+        row = self._row("turn_skew_fail")
+        self.assertEqual(row["status"], "running")
+        self.assertEqual(row["attempt_count"], 0)
+
+    def test_reschedule_turn_rejects_under_clock_skew(self):
+        self._insert_turn("turn_skew_resched")
+        turn = self.repo.claim_due_turn(1, "run_skew_resched")
+        self.assertIsNotNone(turn)
+
+        with mock.patch.object(async_postgres_repository, "datetime", _SlowDatetime):
+            value = self._run_with_held_lock(
+                "SELECT 1 FROM chat_turn_jobs WHERE turn_id = %s FOR UPDATE",
+                ("turn_skew_resched",),
+                lambda: self.repo.reschedule_turn(
+                    "turn_skew_resched", 250, turn.lease_generation
+                ),
+            )
+
+        self.assertFalse(value)
+        self.assertEqual(self._row("turn_skew_resched")["status"], "running")
+
+    def test_delivery_delivered_rejects_under_clock_skew(self):
+        self._insert_delivery("dlv_skew_delivered", turn_id="turn_skew_delivered")
+        delivery = self.repo.claim_delivery(1)
+        self.assertIsNotNone(delivery)
+
+        with mock.patch.object(async_postgres_repository, "datetime", _SlowDatetime):
+            value = self._run_with_held_lock(
+                "SELECT 1 FROM outbound_deliveries WHERE delivery_id = %s FOR UPDATE",
+                ("dlv_skew_delivered",),
+                lambda: self.repo.mark_delivery_delivered(
+                    "dlv_skew_delivered", int(delivery["lease_generation"])
+                ),
+            )
+
+        self.assertFalse(value)
+        row = self._delivery_row("dlv_skew_delivered")
+        self.assertEqual(row["status"], "sending")
+        self.assertEqual(row["attempt_count"], 0)
+
+    def test_delivery_retry_rejects_under_clock_skew(self):
+        self._insert_delivery("dlv_skew_retry", turn_id="turn_skew_retry")
+        delivery = self.repo.claim_delivery(1)
+        self.assertIsNotNone(delivery)
+
+        with mock.patch.object(async_postgres_repository, "datetime", _SlowDatetime):
+            value = self._run_with_held_lock(
+                "SELECT 1 FROM outbound_deliveries WHERE delivery_id = %s FOR UPDATE",
+                ("dlv_skew_retry",),
+                lambda: self.repo.mark_delivery_retry(
+                    "dlv_skew_retry",
+                    "channel_failed",
+                    30,
+                    int(delivery["lease_generation"]),
+                ),
+            )
+
+        self.assertFalse(value)
+        row = self._delivery_row("dlv_skew_retry")
         self.assertEqual(row["status"], "sending")
         self.assertEqual(row["attempt_count"], 0)
 

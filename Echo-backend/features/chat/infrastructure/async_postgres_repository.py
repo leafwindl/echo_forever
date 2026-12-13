@@ -331,8 +331,12 @@ class PostgresAsyncChatRepository:
                 UPDATE chat_turn_jobs
                 SET agent_run_id = %s, updated_at = NOW()
                 WHERE turn_id = %s
+                  AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
                 """,
-                (run_id, turn_id),
+                (run_id, turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -693,9 +697,12 @@ class PostgresAsyncChatRepository:
                     attempt_count_known = TRUE,
                     delivered_at = NOW(),
                     lease_expires_at = NULL, last_error = NULL, updated_at = NOW()
-                WHERE delivery_id = %s
+                WHERE delivery_id = %s AND status = 'sending'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
                 """,
-                (delivery_id,),
+                (delivery_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -743,9 +750,17 @@ class PostgresAsyncChatRepository:
                     lease_expires_at = NULL,
                     last_error = %s,
                     updated_at = NOW()
-                WHERE delivery_id = %s
+                WHERE delivery_id = %s AND status = 'sending'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
                 """,
-                (delay_seconds, error_code[:200], delivery_id),
+                (
+                    delay_seconds,
+                    error_code[:200],
+                    delivery_id,
+                    max(int(lease_generation), 0),
+                ),
             )
             return cursor.rowcount == 1
 
@@ -830,9 +845,17 @@ class PostgresAsyncChatRepository:
                 """
                 UPDATE chat_turn_jobs
                 SET status = 'delivery_failed', error_code = %s, updated_at = NOW()
-                WHERE turn_id = %s
+                WHERE turn_id = %s AND lease_generation = %s
+                  AND (
+                    status = 'completed'
+                    OR (
+                      status = 'running'
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at > clock_timestamp()
+                    )
+                  )
                 """,
-                (error_code[:120], turn_id),
+                (error_code[:120], turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -928,9 +951,12 @@ class PostgresAsyncChatRepository:
                 UPDATE chat_turn_jobs
                 SET status = 'completed', error_code = NULL,
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
-                WHERE turn_id = %s
+                WHERE turn_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
                 """,
-                (turn_id,),
+                (turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -966,9 +992,12 @@ class PostgresAsyncChatRepository:
                     attempt_count = attempt_count + 1,
                     attempt_count_known = TRUE,
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
-                WHERE turn_id = %s
+                WHERE turn_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
                 """,
-                (error_code[:120], turn_id),
+                (error_code[:120], turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -1001,9 +1030,12 @@ class PostgresAsyncChatRepository:
                     collect_until = NOW() + (%s * INTERVAL '1 millisecond'),
                     lease_expires_at = NULL,
                     updated_at = NOW()
-                WHERE turn_id = %s
+                WHERE turn_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
                 """,
-                (max(delay_ms, 0), turn_id),
+                (max(delay_ms, 0), turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
