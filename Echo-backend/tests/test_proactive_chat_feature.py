@@ -1,10 +1,11 @@
 # ruff: noqa: ARG002, ARG005
+import inspect
 import sys
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, create_autospec, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -12,6 +13,7 @@ from features.agent.application.execute_tool import ToolExecutor
 from features.agent.domain.entities import AgentToolCall, AgentToolStatus, ContentPart
 from features.agent.domain.tools import ToolExecutionContext, ToolRegistry
 from features.agent.infrastructure.tools.schedule_tools import register_schedule_tools
+from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.entities import PreparedChatReply
 from features.proactive_chat.application.worker import ProcessProactiveChatJobs
 from features.proactive_chat.domain.entities import ProactiveChatJob
@@ -532,6 +534,215 @@ class ProactiveWorkerTests(unittest.IsolatedAsyncioTestCase):
         items = delivery.await_args.kwargs["items"]
         self.assertEqual([item.message_type for item in items], ["text", "sticker"])
         self.assertEqual(items[1].parts[0].sticker_id, "stk_a")
+
+
+def _signature_generator(prepared):
+    """按真实 GenerateChatReply.prepare 签名校验关键字，传错参数名即 TypeError。"""
+    generator = create_autospec(GenerateChatReply, instance=True)
+    generator.prepare.return_value = prepared
+    return generator
+
+
+class _GoalRepository:
+    def __init__(self, *, job):
+        self.job = job
+        self.goal = SimpleNamespace(
+            goal_id=job.goal_id,
+            user_id=job.user_id,
+            intent="问问面试结果",
+            action_intent="",
+            plan="",
+        )
+        self.marked_reported = []
+        self.marked_failed = []
+        self.suppressed = []
+        self.failed = []
+        self.persisted = False
+        self.enabled = True
+        self.suppress_accepted = True
+        self.messages = [
+            {
+                "message_id": "msg_goal",
+                "message_type": "text",
+                "content": "面试顺利吗？",
+                "reply_group_id": "group_goal",
+            }
+        ]
+
+    def claim_due_job(self, _lease_seconds, run_id):
+        return self.job
+
+    def job_run_owner_state(self, _job_id, _run_id, _lease_generation):
+        return None
+
+    def get_goal(self, _goal_id):
+        return self.goal
+
+    def load_job_context(self, _job):
+        return (
+            SimpleNamespace(
+                enabled=self.enabled,
+                pause_indefinite=False,
+                paused_until=None,
+            ),
+            None,
+            "conversation_a",
+        )
+
+    def is_quiet(self, _preference, _now):
+        return False
+
+    def count_goals_reported_today(self, _user_id):
+        return 0
+
+    def persist_delivery(self, **_kwargs):
+        self.persisted = True
+        return self.messages
+
+    def mark_goal_reported(
+        self,
+        goal_id,
+        *,
+        job_id,
+        lease_generation,
+        result_status="success",
+        result_summary="",
+    ):
+        self.marked_reported.append((goal_id, job_id, lease_generation))
+        return True
+
+    def mark_goal_failed(self, goal_id, *, job_id, lease_generation, result_summary=""):
+        self.marked_failed.append((goal_id, job_id, lease_generation))
+        return True
+
+    def suppress_job(self, job_id, reason, lease_generation=None):
+        self.suppressed.append((job_id, reason))
+        return self.suppress_accepted
+
+    def fail_job(self, job, error_code):
+        self.failed.append((job.job_id, error_code))
+        return True
+
+
+def _goal_job(goal_id: str = "goal_1") -> ProactiveChatJob:
+    return ProactiveChatJob(
+        job_id="job_goal",
+        goal_id=goal_id,
+        schedule_id=None,
+        user_id="user_a",
+        conversation_id="conversation_a",
+        scheduled_for=datetime(2026, 8, 10, 12, tzinfo=UTC),
+        status="running",
+        attempt_count=0,
+        max_attempts=3,
+        lease_generation=1,
+    )
+
+
+def _worker(repository, reply_generator) -> ProcessProactiveChatJobs:
+    return ProcessProactiveChatJobs(
+        repository=repository,
+        reply_generator=reply_generator,
+        request_guard=SimpleNamespace(
+            try_acquire=lambda _user_id: True,
+            release=lambda _user_id: None,
+        ),
+        event_broker=SimpleNamespace(publish=AsyncMock()),
+        timing_policy=SimpleNamespace(
+            build=lambda **_kwargs: SimpleNamespace(
+                agent_elapsed_ms=0,
+                initial_delay_ms=0,
+                message_delays_ms=(0,),
+            )
+        ),
+        lease_seconds=30,
+    )
+
+
+class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_message_uses_claim_attempt_name(self):
+        repository = _DueSpontaneousJobRepository()
+        repository.persist_delivery = Mock(return_value=[{"message_id": "msg_a"}])
+        reply_generator = _signature_generator(
+            PreparedChatReply(reply="早", reply_segments=("早",))
+        )
+        worker = _worker(repository, reply_generator)
+
+        with patch(
+            "features.desktop.public.send_wechat_delivery",
+            new=AsyncMock(return_value=True),
+        ):
+            processed = await worker.run_once()
+
+        self.assertTrue(processed)
+        self.assertEqual(reply_generator.prepare.await_args.kwargs["claim_attempt"], 1)
+        repository.persist_delivery.assert_called_once()
+
+    async def test_goal_text_uses_claim_attempt_name(self):
+        repository = _GoalRepository(job=_goal_job())
+        reply_generator = _signature_generator(
+            PreparedChatReply(reply="面试顺利吗？", reply_segments=("面试顺利吗？",))
+        )
+        worker = _worker(repository, reply_generator)
+
+        processed = await worker.run_once()
+
+        self.assertTrue(processed)
+        self.assertTrue(repository.persisted)
+        self.assertEqual(reply_generator.prepare.await_args.kwargs["claim_attempt"], 1)
+        self.assertEqual(repository.marked_reported, [("goal_1", "job_goal", 1)])
+
+    def test_action_entry_keeps_claim_attempt_parameter(self):
+        parameters = inspect.signature(
+            ProcessProactiveChatJobs._execute_goal_actions
+        ).parameters
+        self.assertIn("claim_attempt", parameters)
+        self.assertNotIn("lease_generation", parameters)
+
+    async def test_old_worker_rejected_goal_failure_write_does_not_touch_goal(self):
+        repository = _GoalRepository(job=_goal_job())
+        repository.enabled = False
+        repository.suppress_accepted = False
+        reply_generator = _signature_generator(
+            PreparedChatReply(reply="x", reply_segments=("x",))
+        )
+        worker = _worker(repository, reply_generator)
+
+        processed = await worker.run_once()
+
+        self.assertTrue(processed)
+        self.assertEqual(repository.suppressed, [("job_goal", "proactive_disabled")])
+        self.assertEqual(repository.marked_failed, [])
+        self.assertFalse(repository.persisted)
+
+    async def test_rejected_goal_report_blocks_external_delivery(self):
+        repository = _GoalRepository(job=_goal_job(goal_id="goal_action"))
+        repository.goal.action_intent = "查天气"
+        repository.mark_goal_reported = Mock(return_value=False)
+        reply_generator = _signature_generator(
+            PreparedChatReply(reply="x", reply_segments=("x",))
+        )
+        worker = _worker(repository, reply_generator)
+        worker._execute_goal_actions = AsyncMock(
+            return_value=(("今天晴朗",), "success", "")
+        )
+
+        with (
+            patch(
+                "features.desktop.public.send_wechat_message",
+                new=AsyncMock(return_value=True),
+            ) as wechat,
+            patch(
+                "features.chat.public.deliver_external_assistant_message",
+                new=AsyncMock(return_value=True),
+            ) as history,
+        ):
+            processed = await worker.run_once()
+
+        self.assertTrue(processed)
+        repository.mark_goal_reported.assert_called_once()
+        wechat.assert_not_awaited()
+        history.assert_not_awaited()
 
 
 if __name__ == "__main__":

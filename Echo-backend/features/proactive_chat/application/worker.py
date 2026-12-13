@@ -213,7 +213,7 @@ class ProcessProactiveChatJobs:
                     owner_ref=job.job_id,
                     owner_kind="proactive_job",
                     run_id=run_id,
-                    lease_generation=job.lease_generation,
+                    claim_attempt=job.lease_generation,
                     owner_check=lambda: self.repository.job_run_owner_state(
                         job.job_id, run_id, job.lease_generation
                     ),
@@ -400,23 +400,25 @@ class ProcessProactiveChatJobs:
         try:
             preference, _schedule, conversation_id = self.repository.load_job_context(job)
             if not preference.enabled:
-                self.repository.suppress_job(
+                if not self.repository.suppress_job(
                     job.job_id,
                     "proactive_disabled",
                     lease_generation=job.lease_generation,
-                )
-                self.repository.mark_goal_failed(goal.goal_id)
+                ):
+                    return True
+                self._mark_goal_failed(job, goal)
                 return True
             if preference.pause_indefinite or (
                 preference.paused_until is not None
                 and preference.paused_until > datetime.now(UTC)
             ):
-                self.repository.suppress_job(
+                if not self.repository.suppress_job(
                     job.job_id,
                     "proactive_paused",
                     lease_generation=job.lease_generation,
-                )
-                self.repository.mark_goal_failed(goal.goal_id)
+                ):
+                    return True
+                self._mark_goal_failed(job, goal)
                 return True
             now = datetime.now(UTC)
             if self.repository.is_quiet(preference, now):
@@ -432,13 +434,15 @@ class ProcessProactiveChatJobs:
             level = getattr(preference, "proactivity_level", "standard") or "standard"
             budget = self.daily_budget
             if self.repository.count_goals_reported_today(goal.user_id) >= budget:
-                self.repository.suppress_job(
+                if not self.repository.suppress_job(
                     job.job_id,
                     "daily_budget",
                     lease_generation=job.lease_generation,
-                )
-                self.repository.mark_goal_failed(
-                    goal.goal_id,
+                ):
+                    return True
+                self._mark_goal_failed(
+                    job,
+                    goal,
                     result_summary=f"当日主动预算已用尽（{level}）",
                 )
                 return True
@@ -451,7 +455,7 @@ class ProcessProactiveChatJobs:
                     conversation_id,
                     owner_ref=job.job_id,
                     run_id=run_id,
-                    lease_generation=job.lease_generation,
+                    claim_attempt=job.lease_generation,
                 )
             else:
                 prepared = await self.reply_generator.prepare(
@@ -467,18 +471,19 @@ class ProcessProactiveChatJobs:
                     owner_ref=job.job_id,
                     owner_kind="proactive_job",
                     run_id=run_id,
-                    lease_generation=job.lease_generation,
+                    claim_attempt=job.lease_generation,
                     owner_check=lambda: self.repository.job_run_owner_state(
                         job.job_id, run_id, job.lease_generation
                     ),
                 )
                 if prepared.error_code:
-                    self.repository.suppress_job(
+                    if not self.repository.suppress_job(
                         job.job_id,
                         "agent_output_rejected",
                         lease_generation=job.lease_generation,
-                    )
-                    self.repository.mark_goal_failed(goal.goal_id)
+                    ):
+                        return True
+                    self._mark_goal_failed(job, goal)
                     logger.info(
                         "Proactive chat job suppressed job_id=%s "
                         "reason=agent_output_rejected code=%s",
@@ -497,6 +502,21 @@ class ProcessProactiveChatJobs:
                 note = " ".join(segment.strip() for segment in segments if segment.strip())
                 if not note:
                     note = f"做了{goal.action_intent[:40]}，没有更多细节。"
+                # 先做受保护的终态提交，再接触外部渠道；旧 Worker 在此被拒绝。
+                if not self.repository.mark_goal_reported(
+                    goal.goal_id,
+                    job_id=job.job_id,
+                    lease_generation=job.lease_generation,
+                    result_status=result_status,
+                    result_summary=result_summary,
+                ):
+                    logger.warning(
+                        "Proactive goal report rejected, skip delivery "
+                        "job_id=%s goal_id=%s",
+                        job.job_id,
+                        goal.goal_id,
+                    )
+                    return True
                 if tier > 0:
                     from features.chat.public import deliver_external_assistant_message
                     from features.desktop.public import send_wechat_message
@@ -532,11 +552,6 @@ class ProcessProactiveChatJobs:
                         )
                     except Exception:
                         logger.warning("record pure action note failed", exc_info=True)
-                self.repository.mark_goal_reported(
-                    goal.goal_id,
-                    result_status=result_status,
-                    result_summary=result_summary,
-                )
                 logger.info(
                     "Proactive pure action done job_id=%s goal_id=%s status=%s",
                     job.job_id,
@@ -545,12 +560,13 @@ class ProcessProactiveChatJobs:
                 )
                 return True
             if not any(segment.strip() for segment in segments):
-                self.repository.suppress_job(
+                if not self.repository.suppress_job(
                     job.job_id,
                     "empty_goal",
                     lease_generation=job.lease_generation,
-                )
-                self.repository.mark_goal_failed(goal.goal_id, result_summary=result_summary)
+                ):
+                    return True
+                self._mark_goal_failed(job, goal, result_summary=result_summary)
                 return True
             segments = tuple(segment.strip() for segment in segments if segment.strip())
 
@@ -570,12 +586,7 @@ class ProcessProactiveChatJobs:
                 agent_turn_id=goal.goal_id,
             )
             if not messages:
-                self.repository.suppress_job(
-                    job.job_id,
-                    "goal_persist_failed",
-                    lease_generation=job.lease_generation,
-                )
-                self.repository.mark_goal_failed(goal.goal_id)
+                # 受保护的投递提交被拒，说明本次领取已不属于自己；不得再写 Goal。
                 return True
             self._record_delivery_events(job.user_id, conversation_id, messages)
             await self.event_broker.publish(
@@ -599,6 +610,8 @@ class ProcessProactiveChatJobs:
             )
             self.repository.mark_goal_reported(
                 goal.goal_id,
+                job_id=job.job_id,
+                lease_generation=job.lease_generation,
                 result_status=result_status,
                 result_summary=result_summary,
             )
@@ -611,7 +624,7 @@ class ProcessProactiveChatJobs:
             return True
         except Exception as exc:
             self.repository.fail_job(job, type(exc).__name__)
-            self.repository.mark_goal_failed(goal.goal_id)
+            self._mark_goal_failed(job, goal)
             logger.exception("Proactive goal job failed job_id=%s", job.job_id)
             return True
         finally:
@@ -673,6 +686,12 @@ class ProcessProactiveChatJobs:
         )
         if result.status != AgentRunStatus.COMPLETED or not segments:
             return (), "failed", f"主动执行未完成：{result.error_code or 'empty_reply'}"
+        # 工具结果返回后可能已被新 Worker 接管；丢失归属时不得继续交付。
+        if (
+            job_run_owner_state(owner_ref or "", run_id or "", claim_attempt or 0)
+            is not None
+        ):
+            return (), "failed", "租约已失效"
 
         guarded_segments: list[str] = []
         for segment in segments:
@@ -698,6 +717,22 @@ class ProcessProactiveChatJobs:
                 "部分动作失败：" + ",".join(failed_tools),
             )
         return tuple(guarded_segments), "success", ""
+
+    def _mark_goal_failed(self, job, goal, result_summary: str = "") -> bool:
+        """写 Goal 终态；generation 不匹配时仓储会拒绝并返回 False。"""
+        marked = self.repository.mark_goal_failed(
+            goal.goal_id,
+            job_id=job.job_id,
+            lease_generation=job.lease_generation,
+            result_summary=result_summary,
+        )
+        if not marked:
+            logger.warning(
+                "Proactive goal failed-write rejected job_id=%s goal_id=%s",
+                job.job_id,
+                goal.goal_id,
+            )
+        return bool(marked)
 
     def _suppress_changed_spontaneous_job(self, job, schedule, phase: str) -> bool:
         if schedule is not None or not self.repository.spontaneous_job_context_changed(job):

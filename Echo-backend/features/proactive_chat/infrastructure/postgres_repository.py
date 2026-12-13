@@ -682,14 +682,48 @@ class PostgresProactiveChatRepository:
             row = cursor.fetchone()
         return int(row["goal_count"]) if row is not None else 0
 
+    def _goal_job_generation_is_current(
+        self, cursor, job_id: str, lease_generation: int
+    ) -> bool:
+        """Goal 终态只能由当前领取代次写入。
+
+        running 状态下租约还必须有效；succeeded/suppressed/failed/retry_wait
+        等终态允许同代次收尾（业务失败或放弃后仍要记账）。旧 Worker 的
+        generation 已被回收递增，因此这里会拒绝其写入。
+        """
+        cursor.execute(
+            """
+            SELECT status, lease_generation, lease_expires_at
+            FROM proactive_chat_jobs
+            WHERE job_id = %s
+            FOR UPDATE
+            """,
+            (job_id,),
+        )
+        current = cursor.fetchone()
+        if current is None:
+            return False
+        if int(current["lease_generation"]) != max(int(lease_generation), 0):
+            return False
+        if current["status"] == "running":
+            return (
+                current["lease_expires_at"] is not None
+                and current["lease_expires_at"] > datetime.now(UTC)
+            )
+        return True
+
     def mark_goal_reported(
         self,
         goal_id: str,
         *,
+        job_id: str,
+        lease_generation: int,
         result_status: str = "success",
         result_summary: str = "",
-    ) -> None:
+    ) -> bool:
         with transaction() as conn, conn.cursor() as cursor:
+            if not self._goal_job_generation_is_current(cursor, job_id, lease_generation):
+                return False
             cursor.execute(
                 """
                 UPDATE proactive_goals
@@ -699,9 +733,19 @@ class PostgresProactiveChatRepository:
                 """,
                 (result_status, result_summary[:2000], goal_id),
             )
+            return cursor.rowcount == 1
 
-    def mark_goal_failed(self, goal_id: str, *, result_summary: str = "") -> None:
+    def mark_goal_failed(
+        self,
+        goal_id: str,
+        *,
+        job_id: str,
+        lease_generation: int,
+        result_summary: str = "",
+    ) -> bool:
         with transaction() as conn, conn.cursor() as cursor:
+            if not self._goal_job_generation_is_current(cursor, job_id, lease_generation):
+                return False
             cursor.execute(
                 """
                 UPDATE proactive_goals
@@ -710,6 +754,7 @@ class PostgresProactiveChatRepository:
                 """,
                 (result_summary[:2000], goal_id),
             )
+            return cursor.rowcount == 1
 
     def create_spontaneous_job_if_due(self) -> bool:
         now = datetime.now(UTC)
