@@ -47,7 +47,7 @@ class ChatConversationRepository(Protocol):
 
 
 class ChatContextRepository(Protocol):
-    def clear_context(self, user_id: str) -> tuple[int, int]: ...
+    def clear_context(self, user_id: str) -> tuple[int, int, tuple[str, ...]]: ...
 
 
 class ChatHistoryRepository(Protocol):
@@ -83,7 +83,18 @@ class ChatIntakeRepository(Protocol):
 
 
 class ChatTurnRepository(Protocol):
-    def claim_due_turn(self, lease_seconds: int) -> ChatTurnJob | None: ...
+    def claim_due_turn(self, lease_seconds: int, run_id: str) -> ChatTurnJob | None:
+        """原子领取：同时写入本次领取身份与 Run 归属（`agent_run_id`）。"""
+        ...
+
+    def turn_run_owner_state(
+        self,
+        turn_id: str,
+        run_id: str,
+        claim_attempt: int,
+    ) -> str | None:
+        """启动确认与运行期归属检查；None 表示仍有效。"""
+        ...
 
     def load_batch(self, turn: ChatTurnJob) -> ChatBatchInput: ...
 
@@ -116,9 +127,9 @@ class ChatTurnRepository(Protocol):
 
     def mark_delivery_completed(self, turn_id: str) -> bool: ...
 
-    def fail_turn(self, turn_id: str, error_code: str) -> bool: ...
+    def fail_turn(self, turn_id: str, error_code: str, claim_attempt: int) -> bool: ...
 
-    def reschedule_turn(self, turn_id: str, delay_ms: int) -> bool: ...
+    def reschedule_turn(self, turn_id: str, delay_ms: int, claim_attempt: int) -> bool: ...
 
     def has_running_turn(self, user_id: str, conversation_id: str) -> bool: ...
 

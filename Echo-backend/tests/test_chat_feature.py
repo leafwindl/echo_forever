@@ -1,3 +1,4 @@
+# ruff: noqa: ARG002, ARG005
 import asyncio
 import sys
 import unittest
@@ -74,7 +75,7 @@ class FakeConversationRepository:
 
     def clear_context(self, user_id):
         self.cleared_user_ids.append(user_id)
-        return 4, 1
+        return 4, 1, ()
 
     def count_user_messages(self, user_id, conversation_id):
         return self.user_message_count
@@ -352,6 +353,116 @@ class ChatFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repository.cleared_user_ids, ["user_a"])
         self.assertEqual(result.deleted_messages, 4)
         self.assertEqual(result.reset_conversations, 1)
+
+    async def test_reminder_owner_lost_skips_schedule(self):
+        """旧领取/异常：提醒创建 0 次。"""
+        from types import SimpleNamespace
+
+        class _FakeScheduleRepository:
+            def __init__(self):
+                self.created = []
+
+            def create_schedule(self, **kwargs):
+                self.created.append(kwargs)
+                return SimpleNamespace(
+                    schedule_id="S001", user_visible_label="带伞", intent="带伞"
+                )
+
+        schedule_repo = _FakeScheduleRepository()
+        use_case = GenerateChatReply(
+            conversation_repository=FakeConversationRepository(),
+            context_provider=FakeContextProvider(),
+            summary_updater=FakeSummaryUpdater(),
+            memory_scheduler=FakeMemoryScheduler(),
+            agent_orchestrator=SequenceAgentOrchestrator(["不该走到这里"]),
+            schedule_repository=schedule_repo,
+        )
+        with self.assertRaises(RuntimeError):
+            await use_case.prepare(
+                user_id="user_a",
+                message="10分钟后提醒我带伞",
+                conversation_id="conv_a",
+                conversation_mode="chat",
+                run_id="R001",
+                claim_attempt=1,
+                owner_check=lambda: "owner_reassigned",
+            )
+        self.assertEqual(len(schedule_repo.created), 0)
+
+    async def test_reminder_owner_check_exception_skips_schedule(self):
+        """owner_check 抛异常：提醒创建 0 次。"""
+        from types import SimpleNamespace
+
+        class _FakeScheduleRepository:
+            def __init__(self):
+                self.created = []
+
+            def create_schedule(self, **kwargs):
+                self.created.append(kwargs)
+                return SimpleNamespace(
+                    schedule_id="S001", user_visible_label="带伞", intent="带伞"
+                )
+
+        def boom():
+            raise TimeoutError("owner check timeout")
+
+        schedule_repo = _FakeScheduleRepository()
+        use_case = GenerateChatReply(
+            conversation_repository=FakeConversationRepository(),
+            context_provider=FakeContextProvider(),
+            summary_updater=FakeSummaryUpdater(),
+            memory_scheduler=FakeMemoryScheduler(),
+            agent_orchestrator=SequenceAgentOrchestrator(["不该走到这里"]),
+            schedule_repository=schedule_repo,
+        )
+        with self.assertRaises(RuntimeError):
+            await use_case.prepare(
+                user_id="user_a",
+                message="10分钟后提醒我带伞",
+                conversation_id="conv_a",
+                conversation_mode="chat",
+                run_id="R001",
+                claim_attempt=1,
+                owner_check=boom,
+            )
+        self.assertEqual(len(schedule_repo.created), 0)
+
+    async def test_reminder_reply_keeps_claim_run_id(self):
+        """提醒确认回复必须保留本次领取的 Run ID，不能写成 schedule_id。"""
+        from types import SimpleNamespace
+
+        class _FakeScheduleRepository:
+            def __init__(self):
+                self.created = []
+
+            def create_schedule(self, **kwargs):
+                self.created.append(kwargs)
+                return SimpleNamespace(
+                    schedule_id="S001",
+                    user_visible_label="带伞",
+                    intent="带伞",
+                )
+
+        schedule_repo = _FakeScheduleRepository()
+        use_case = GenerateChatReply(
+            conversation_repository=FakeConversationRepository(),
+            context_provider=FakeContextProvider(),
+            summary_updater=FakeSummaryUpdater(),
+            memory_scheduler=FakeMemoryScheduler(),
+            agent_orchestrator=SequenceAgentOrchestrator(["不该走到这里"]),
+            schedule_repository=schedule_repo,
+        )
+        prepared = await use_case.prepare(
+            user_id="user_a",
+            message="10分钟后提醒我带伞",
+            conversation_id="conv_a",
+            conversation_mode="chat",
+            run_id="R001",
+            claim_attempt=1,
+        )
+        self.assertEqual(len(schedule_repo.created), 1)
+        self.assertEqual(prepared.run_id, "R001")
+        self.assertNotEqual(prepared.run_id, "S001")
 
     def build_generate_use_case(self):
         repository = FakeConversationRepository()

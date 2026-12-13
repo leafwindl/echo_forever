@@ -122,6 +122,7 @@ class ChatRequestClaim:
 class ChatContextClearResult:
     deleted_messages: int
     reset_conversations: int
+    cancelled_run_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

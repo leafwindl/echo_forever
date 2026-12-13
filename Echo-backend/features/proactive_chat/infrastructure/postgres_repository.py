@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import uuid
 from datetime import UTC, datetime, time, timedelta
@@ -18,6 +19,8 @@ from features.proactive_chat.domain.entities import (
     ProactiveChatPreferences,
     ProactiveGoal,
 )
+
+logger = logging.getLogger(__name__)
 
 _SLOT_SECONDS = 30 * 60
 _MAX_ACCUMULATED_SECONDS = 7 * 24 * 60 * 60
@@ -128,6 +131,12 @@ def _goal(row) -> ProactiveGoal:
 
 
 class PostgresProactiveChatRepository:
+    def job_run_owner_state(
+        self, job_id: str, run_id: str, claim_attempt: int
+    ) -> str | None:
+        """本次领取是否仍归属该 Run；None 表示仍有效。"""
+        return job_run_owner_state(job_id, run_id, claim_attempt)
+
     def get_preferences(self, user_id: str) -> ProactiveChatPreferences:
         with transaction() as conn:
             ensure_user_identity(user_id=user_id, conn=conn)
@@ -470,7 +479,12 @@ class PostgresProactiveChatRepository:
             )
         return True
 
-    def claim_due_job(self, lease_seconds: int) -> ProactiveChatJob | None:
+    def claim_due_job(self, lease_seconds: int, run_id: str) -> ProactiveChatJob | None:
+        """原子领取：同一条 UPDATE 写入领取身份与 Run 归属。
+
+        Proactive 保留自己的状态机与 `scheduled_for` 重试语义；`attempt_count`
+        每次 claim 递增，作为领取快照（A1 会切换为 lease_generation）。
+        """
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -513,11 +527,12 @@ class PostgresProactiveChatRepository:
                     UPDATE proactive_chat_jobs
                     SET status = 'running', attempt_count = attempt_count + 1,
                         lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                        agent_run_id = %s,
                         updated_at = NOW()
                     WHERE job_id = %s
                     RETURNING *
                     """,
-                (lease_seconds, row["job_id"]),
+                (lease_seconds, run_id, row["job_id"]),
             )
             claimed = cursor.fetchone()
         return ProactiveChatJob(
@@ -890,7 +905,10 @@ class PostgresProactiveChatRepository:
             row = cursor.fetchone()
         return bool(row and row["context_changed"])
 
-    def suppress_job(self, job_id: str, reason: str) -> None:
+    def suppress_job(
+        self, job_id: str, reason: str, claim_attempt: int | None = None
+    ) -> None:
+        """只允许本次领取压制自己的 job；旧 Worker 迟到不得影响新领取。"""
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -898,11 +916,19 @@ class PostgresProactiveChatRepository:
                 SET status = 'suppressed', error_code = %s, lease_expires_at = NULL,
                     updated_at = NOW()
                 WHERE job_id = %s
+                  AND (%s IS NULL OR attempt_count = %s)
                 """,
-                (reason[:120], job_id),
+                (reason[:120], job_id, claim_attempt, claim_attempt),
             )
 
-    def defer_job_to(self, job_id: str, run_at: datetime, reason: str) -> None:
+    def defer_job_to(
+        self,
+        job_id: str,
+        run_at: datetime,
+        reason: str,
+        claim_attempt: int | None = None,
+    ) -> None:
+        """只允许本次领取推迟自己的 job。"""
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -910,8 +936,9 @@ class PostgresProactiveChatRepository:
                 SET status = 'pending', scheduled_for = %s, error_code = %s,
                     lease_expires_at = NULL, updated_at = NOW()
                 WHERE job_id = %s
+                  AND (%s IS NULL OR attempt_count = %s)
                 """,
-                (run_at, reason[:120], job_id),
+                (run_at, reason[:120], job_id, claim_attempt, claim_attempt),
             )
 
     def fail_job(self, job: ProactiveChatJob, error_code: str) -> None:
@@ -922,9 +949,9 @@ class PostgresProactiveChatRepository:
                     UPDATE proactive_chat_jobs
                     SET status = 'failed', error_code = %s, lease_expires_at = NULL,
                         updated_at = NOW()
-                    WHERE job_id = %s
+                    WHERE job_id = %s AND attempt_count = %s
                     """,
-                    (error_code[:120], job.job_id),
+                    (error_code[:120], job.job_id, job.attempt_count),
                 )
                 if job.schedule_id:
                     cursor.execute(
@@ -940,9 +967,9 @@ class PostgresProactiveChatRepository:
                     UPDATE proactive_chat_jobs
                     SET status = 'retry_wait', scheduled_for = NOW() + INTERVAL '30 seconds',
                         error_code = %s, lease_expires_at = NULL, updated_at = NOW()
-                    WHERE job_id = %s
+                    WHERE job_id = %s AND attempt_count = %s
                     """,
-                    (error_code[:120], job.job_id),
+                    (error_code[:120], job.job_id, job.attempt_count),
                 )
 
     def persist_delivery(
@@ -964,6 +991,27 @@ class PostgresProactiveChatRepository:
         with transaction() as conn:
             ensure_user_identity(user_id=job.user_id, conn=conn)
             cursor = conn.cursor()
+            # 先锁定并验证当前领取：旧 Worker 不得写消息或通知。
+            cursor.execute(
+                """
+                SELECT status, attempt_count
+                FROM proactive_chat_jobs
+                WHERE job_id = %s
+                FOR UPDATE
+                """,
+                (job.job_id,),
+            )
+            current_job = cursor.fetchone()
+            if (
+                current_job is None
+                or str(current_job["status"]) != "running"
+                or int(current_job["attempt_count"]) != int(job.attempt_count)
+            ):
+                logger.warning(
+                    "Proactive delivery rejected: claim no longer valid job_id=%s",
+                    job.job_id,
+                )
+                return []
             if schedule is not None:
                 cursor.execute(
                     """
@@ -980,9 +1028,9 @@ class PostgresProactiveChatRepository:
                         UPDATE proactive_chat_jobs
                         SET status = 'suppressed', error_code = 'schedule_inactive',
                             lease_expires_at = NULL, updated_at = NOW()
-                        WHERE job_id = %s
+                        WHERE job_id = %s AND attempt_count = %s
                         """,
-                        (job.job_id,),
+                        (job.job_id, job.attempt_count),
                     )
                     return []
 
@@ -1080,10 +1128,12 @@ class PostgresProactiveChatRepository:
                 UPDATE proactive_chat_jobs
                 SET status = 'succeeded', message_id = %s, lease_expires_at = NULL,
                     error_code = NULL, updated_at = NOW()
-                WHERE job_id = %s
+                WHERE job_id = %s AND attempt_count = %s
                 """,
-                (first_message_id, job.job_id),
+                (first_message_id, job.job_id, job.attempt_count),
             )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Proactive delivery lost its claim")
             self._mark_preference_delivery(cursor, preference, now)
             if schedule is not None:
                 self._advance_schedule(cursor, schedule, now)
@@ -1179,3 +1229,66 @@ class PostgresProactiveChatRepository:
         self._insert_job(
             cursor, schedule.schedule_id, schedule.user_id, schedule.conversation_id, next_run_at
         )
+
+
+def get_job_owner_state(job_id: str) -> tuple[str, bool, str] | None:
+    """只读：job 状态、租约是否过期、当前绑定的 run_id（供恢复器判定）。"""
+    if not job_id:
+        return None
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT status,
+                   (lease_expires_at IS NOT NULL AND lease_expires_at < NOW())
+                       AS lease_expired,
+                   agent_run_id
+            FROM proactive_chat_jobs
+            WHERE job_id = %s
+            """,
+            (job_id,),
+        )
+        row = cursor.fetchone()
+    if row is None:
+        return None
+    return (
+        str(row["status"]),
+        bool(row["lease_expired"]),
+        str(row["agent_run_id"] or ""),
+    )
+
+
+def job_run_owner_state(
+    job_id: str,
+    run_id: str,
+    claim_attempt: int,
+) -> str | None:
+    """启动确认与运行期归属检查；None 表示仍有效。
+
+    与 Chat 共用同一套原因码，但领取身份来自 Proactive 自己的
+    `attempt_count`（每次 claim 递增），不复制 Chat 的判定代码。
+    """
+    if not job_id:
+        return "owner_missing"
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT status, attempt_count, agent_run_id,
+                   (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                       AS lease_expired
+            FROM proactive_chat_jobs
+            WHERE job_id = %s
+            """,
+            (job_id,),
+        )
+        row = cursor.fetchone()
+    if row is None:
+        return "owner_missing"
+    if str(row["status"]) != "running":
+        return "owner_not_running"
+    if int(row["attempt_count"]) != int(claim_attempt):
+        return "owner_reassigned"
+    if str(row["agent_run_id"] or "") != run_id:
+        return "owner_reassigned"
+    if bool(row["lease_expired"]):
+        return "owner_lease_expired"
+    return None

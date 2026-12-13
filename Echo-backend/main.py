@@ -8,10 +8,12 @@ from db.postgres_schema import init_db
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
+from features.agent.application.reap_runs import reap_abandoned_runs
+from features.agent.infrastructure.postgres_repository import PostgresAgentRunRepository
 from features.assistant_persona.public import get_assistant_persona
 from features.auth.interface.router import router as auth_router
 from features.chat.interface.router import router as chat_router
-from features.chat.public import process_pending_chat_turn_once
+from features.chat.public import get_turn_owner_state, process_pending_chat_turn_once
 from features.desktop.infrastructure.bili_scan_worker import run_bili_scan_loop
 from features.desktop.interface.router import router as desktop_router
 from features.devices.interface.router import router as devices_router
@@ -26,7 +28,7 @@ from features.presence.infrastructure.bili_share_worker import run_bili_share_lo
 from features.presence.interface.router import router as presence_router
 from features.presence.public import process_presence_once
 from features.proactive_chat.interface.router import router as proactive_chat_router
-from features.proactive_chat.public import process_proactive_chat_once
+from features.proactive_chat.public import get_job_owner_state, process_proactive_chat_once
 from features.push.interface.router import router as push_router
 from features.push.public import send_pending_notification_once
 from features.relationship.interface.router import router as relationship_router
@@ -157,6 +159,64 @@ async def run_push_notification_loop() -> None:
             await asyncio.sleep(0)
 
 
+AGENT_RUN_REAP_INTERVAL_SECONDS = 60
+
+
+async def run_agent_run_reaper_loop() -> None:
+    """周期收敛遗留 Run。
+
+    启动时只扫一次不足以覆盖"重启后队列才回收/重领"的情况；这里按固定间隔
+    分页扫完全部 running Run，用所属队列的事实在下一次复查时收敛。
+    """
+    while True:
+        await asyncio.sleep(AGENT_RUN_REAP_INTERVAL_SECONDS)
+        try:
+            stats = await asyncio.to_thread(
+                reap_abandoned_runs,
+                PostgresAgentRunRepository(),
+                owner_active=_make_agent_run_owner_probe(),
+            )
+            if any(stats.values()):
+                logger.info("Periodic agent run reap stats=%s", stats)
+        except Exception:
+            logger.warning("Periodic agent run reap failed", exc_info=True)
+
+
+def _agent_run_owner_state(owner_kind: str, owner_ref: str):
+    if owner_kind == "chat_turn":
+        return get_turn_owner_state(owner_ref)
+    if owner_kind == "proactive_job":
+        return get_job_owner_state(owner_ref)
+    return None
+
+
+def _make_agent_run_owner_probe():
+    """构造归属探针（只读队列行，不做任何时间推断）。
+
+    - 队列 running、租约未过期、且绑定的就是本 Run → 保留；
+    - 队列 running 但绑定了别的 Run → 收敛（本 Run 是旧执行）；
+    - 队列终态 / queued / collecting → 收敛；
+    - 租约过期 → 无法判定（保留，等队列自己回收）；
+    - 无法识别的 owner_kind → 无法判定（保留）。
+    """
+
+    def probe(owner_kind: str, owner_ref: str, run_id: str) -> bool | None:
+        if owner_kind not in ("chat_turn", "proactive_job"):
+            return None
+        state = _agent_run_owner_state(owner_kind, owner_ref)
+        if state is None:
+            return False
+        status, lease_expired = state[0], state[1]
+        if status != "running":
+            return False
+        if lease_expired:
+            return None
+        bound_run = state[2] if len(state) > 2 else ""
+        return bound_run == run_id
+
+    return probe
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Uvicorn installs its handlers after importing the app, so attach the filter again here.
@@ -165,6 +225,16 @@ async def lifespan(_app: FastAPI):
     init_db()
     logger.info("Database provider: PostgreSQL + pgvector")
     logger.info("Prompt version: %s", settings.prompt_version)
+    try:
+        run_reap_stats = reap_abandoned_runs(
+            PostgresAgentRunRepository(),
+            owner_active=_make_agent_run_owner_probe(),
+        )
+        if any(run_reap_stats.values()):
+            logger.info("Startup agent run reap stats=%s", run_reap_stats)
+    except Exception:
+        # 收敛失败不能阻断服务启动；由周期复查继续尝试。
+        logger.warning("Startup agent run reap failed", exc_info=True)
     assistant_persona = get_assistant_persona(settings.assistant_persona_version)
     logger.info("Assistant persona version: %s", assistant_persona.version)
     resumed_count = resume_pending_memory_extraction_jobs()
@@ -181,6 +251,7 @@ async def lifespan(_app: FastAPI):
     bili_share_task: asyncio.Task[None] | None = None
     bili_scan_task: asyncio.Task[None] | None = None
     push_notification_task: asyncio.Task[None] | None = None
+    agent_run_reaper_task: asyncio.Task[None] | None = None
     sticker_embedding_backfill_task = asyncio.create_task(
         run_sticker_embedding_backfill_once()
     )
@@ -201,6 +272,8 @@ async def lifespan(_app: FastAPI):
     bili_scan_task = asyncio.create_task(run_bili_scan_loop())
     if settings.push_enabled:
         push_notification_task = asyncio.create_task(run_push_notification_loop())
+    if settings.agent_enabled:
+        agent_run_reaper_task = asyncio.create_task(run_agent_run_reaper_loop())
 
     try:
         yield
@@ -241,6 +314,10 @@ async def lifespan(_app: FastAPI):
             push_notification_task.cancel()
             with suppress(asyncio.CancelledError):
                 await push_notification_task
+        if agent_run_reaper_task:
+            agent_run_reaper_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await agent_run_reaper_task
         if not sticker_embedding_backfill_task.done():
             sticker_embedding_backfill_task.cancel()
         with suppress(asyncio.CancelledError):

@@ -5,6 +5,9 @@ from features.proactive_chat.domain.entities import ProactiveChatPreferences
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
 )
+from features.proactive_chat.infrastructure.postgres_repository import (
+    get_job_owner_state as get_job_owner_state,
+)
 
 _worker: ProcessProactiveChatJobs | None = None
 

@@ -51,6 +51,11 @@ class ChatAgentOrchestratorAdapter(ChatAgentOrchestrator):
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_progress_text: Callable[[str], Awaitable[None]] | None = None,
         tools_enabled: bool | None = None,
+        owner_ref: str | None = None,
+        owner_kind: str | None = None,
+        run_id: str | None = None,
+        claim_attempt: int | None = None,
+        owner_check: Callable[[], str | None] | None = None,
     ):
         return await run_chat_agent(
             user_id,
@@ -62,6 +67,11 @@ class ChatAgentOrchestratorAdapter(ChatAgentOrchestrator):
             on_text_delta=on_text_delta,
             on_progress_text=on_progress_text,
             tools_enabled=tools_enabled,
+            owner_ref=owner_ref,
+            owner_kind=owner_kind,
+            run_id=run_id,
+            claim_attempt=claim_attempt,
+            owner_check=owner_check,
         )
 
 

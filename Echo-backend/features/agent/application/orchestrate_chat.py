@@ -70,6 +70,11 @@ class OrchestrateChatWithAgent:
         tool_call_limit: int | None = None,
         call_route_instruction: str = "",
         require_tool: bool = False,
+        owner_ref: str | None = None,
+        owner_kind: str | None = None,
+        run_id: str | None = None,
+        claim_attempt: int | None = None,
+        owner_check: Callable[[], str | None] | None = None,
     ) -> AgentTurnResult:
         return await self.runtime.run(
             AgentTurn(
@@ -86,5 +91,10 @@ class OrchestrateChatWithAgent:
                 require_tool=require_tool,
                 on_text_delta=on_text_delta,
                 on_progress_text=on_progress_text,
+                owner_ref=owner_ref,
+                owner_kind=owner_kind,
+                run_id=run_id,
+                claim_attempt=claim_attempt,
+                owner_check=owner_check,
             )
         )

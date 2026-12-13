@@ -349,6 +349,11 @@ class GenerateChatReply:
         memory_enabled: bool = True,
         message_channel: str = CHAT_CHANNEL_APP,
         user_images: tuple[str, ...] = (),
+        owner_ref: str | None = None,
+        owner_kind: str | None = None,
+        run_id: str | None = None,
+        claim_attempt: int | None = None,
+        owner_check: Callable[[], str | None] | None = None,
     ) -> PreparedChatReply:
         clean_user_id = user_id.strip()
         clean_message = message.strip()
@@ -363,6 +368,24 @@ class GenerateChatReply:
                 now=datetime.now(UTC),
             )
             if reminder is not None:
+                # 创建提醒前先确认本次领取仍归属本 Run；失效或检查异常都不落库。
+                if owner_check is not None:
+                    try:
+                        owner_reason = owner_check()
+                    except Exception:
+                        logger.warning(
+                            "Reminder owner check failed user_id=%s",
+                            clean_user_id,
+                            exc_info=True,
+                        )
+                        owner_reason = "owner_check_failed"
+                    if owner_reason is not None:
+                        logger.info(
+                            "Reminder skipped: claim no longer valid user_id=%s reason=%s",
+                            clean_user_id,
+                            owner_reason,
+                        )
+                        raise RuntimeError(f"reminder owner lost: {owner_reason}")
                 try:
                     schedule = self.schedule_repository.create_schedule(
                         user_id=clean_user_id,
@@ -382,7 +405,9 @@ class GenerateChatReply:
                     return PreparedChatReply(
                         reply=confirmation,
                         reply_segments=(confirmation,),
-                        run_id=schedule.schedule_id,
+                        # 提醒的确认回复不经过 Agent，但这里必须保留本次领取的
+                        # Run ID：完成落库要用它校验 agent_run_id，不能写成 schedule_id。
+                        run_id=run_id or "",
                     )
 
         context_started_at = time.perf_counter()
@@ -516,6 +541,14 @@ class GenerateChatReply:
             agent_kwargs["on_progress_text"] = on_progress_text
         if "tools_enabled" in inspect.signature(self.agent_orchestrator.run).parameters:
             agent_kwargs["tools_enabled"] = tools_enabled
+        if "owner_ref" in inspect.signature(self.agent_orchestrator.run).parameters:
+            agent_kwargs["owner_ref"] = owner_ref
+            agent_kwargs["owner_kind"] = owner_kind
+        parameters = inspect.signature(self.agent_orchestrator.run).parameters
+        if "run_id" in parameters:
+            agent_kwargs["run_id"] = run_id
+            agent_kwargs["claim_attempt"] = claim_attempt
+            agent_kwargs["owner_check"] = owner_check
         agent_result = await self.agent_orchestrator.run(
             clean_user_id,
             agent_message,

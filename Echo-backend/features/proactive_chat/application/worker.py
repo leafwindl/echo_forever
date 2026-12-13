@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from features.agent.domain.delivery import (
@@ -17,6 +18,7 @@ from features.chat.domain.services import ChatRequestGuard
 from features.chat.infrastructure.events import ChatEvent, ChatEventBroker
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
+    job_run_owner_state,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,63 +60,74 @@ class ProcessProactiveChatJobs:
         self.allow_spontaneous_jobs = allow_spontaneous_jobs
 
     async def run_once(self) -> bool:
-        job = self.repository.claim_due_job(self.lease_seconds)
+        # Run ID 在 claim 前生成，由 claim 原子写入队列行；整条链路只用一个 ID。
+        run_id = f"run_{uuid.uuid4().hex}"
+        job = self.repository.claim_due_job(self.lease_seconds, run_id)
         if job is None:
             if not self.allow_spontaneous_jobs:
                 return False
             return self.repository.create_spontaneous_job_if_due()
+        # 任何模型调用（含 planner）之前先确认本次领取仍归属本 Run。
+        if self.repository.job_run_owner_state(job.job_id, run_id, job.attempt_count) is not None:
+            logger.warning(
+                "Proactive job lost ownership before execution job_id=%s attempt=%s",
+                job.job_id,
+                job.attempt_count,
+            )
+            return True
         if job.goal_id is not None:
-            return await self._deliver_goal_job(job)
+            return await self._deliver_goal_job(job, run_id)
         if job.schedule_id is None and not self.allow_spontaneous_jobs:
-            self.repository.suppress_job(job.job_id, "presence_owns_spontaneous")
+            self.repository.suppress_job(job.job_id, "presence_owns_spontaneous", claim_attempt=job.attempt_count)
             return True
         if not self.request_guard.try_acquire(job.user_id):
             self.repository.defer_job_to(
                 job.job_id,
                 datetime.now(UTC) + timedelta(seconds=1),
                 "chat_busy",
+                claim_attempt=job.attempt_count,
             )
             return True
 
         try:
             preference, schedule, conversation_id = self.repository.load_job_context(job)
             if job.schedule_id is not None and schedule is None:
-                self.repository.suppress_job(job.job_id, "schedule_deleted")
+                self.repository.suppress_job(job.job_id, "schedule_deleted", claim_attempt=job.attempt_count)
                 return True
             if schedule is not None and schedule.status != "active":
-                self.repository.suppress_job(job.job_id, "schedule_inactive")
+                self.repository.suppress_job(job.job_id, "schedule_inactive", claim_attempt=job.attempt_count)
                 return True
             explicit = schedule is not None and schedule.created_by == "user_request"
             if not preference.enabled and not explicit:
-                self.repository.suppress_job(job.job_id, "proactive_disabled")
+                self.repository.suppress_job(job.job_id, "proactive_disabled", claim_attempt=job.attempt_count)
                 return True
             if schedule is None and not preference.allow_spontaneous_chat:
-                self.repository.suppress_job(job.job_id, "spontaneous_disabled")
+                self.repository.suppress_job(job.job_id, "spontaneous_disabled", claim_attempt=job.attempt_count)
                 return True
             if (
                 (schedule is None or schedule.created_by == "echo_agent")
                 and preference.pause_indefinite
             ):
-                self.repository.suppress_job(job.job_id, "proactive_paused")
+                self.repository.suppress_job(job.job_id, "proactive_paused", claim_attempt=job.attempt_count)
                 return True
             if (
                 (schedule is None or schedule.created_by == "echo_agent")
                 and preference.paused_until is not None
                 and preference.paused_until > datetime.now(UTC)
             ):
-                self.repository.suppress_job(job.job_id, "proactive_paused")
+                self.repository.suppress_job(job.job_id, "proactive_paused", claim_attempt=job.attempt_count)
                 return True
             if (
                 schedule is not None
                 and schedule.created_by == "echo_agent"
                 and not preference.allow_echo_scheduling
             ):
-                self.repository.suppress_job(job.job_id, "echo_scheduling_disabled")
+                self.repository.suppress_job(job.job_id, "echo_scheduling_disabled", claim_attempt=job.attempt_count)
                 return True
             if (
                 schedule is None or schedule.created_by == "echo_agent"
             ) and preference.consecutive_unanswered >= 2:
-                self.repository.suppress_job(job.job_id, "unanswered_pause")
+                self.repository.suppress_job(job.job_id, "unanswered_pause", claim_attempt=job.attempt_count)
                 return True
             if self._suppress_changed_spontaneous_job(job, schedule, "before_generation"):
                 return True
@@ -155,10 +168,17 @@ class ProcessProactiveChatJobs:
                     conversation_mode="proactive",
                     proactive_intent=(schedule.intent if schedule is not None else ""),
                     proactive_force_send=explicit,
+                    owner_ref=job.job_id,
+                    owner_kind="proactive_job",
+                    run_id=run_id,
+                    claim_attempt=job.attempt_count,
+                    owner_check=lambda: self.repository.job_run_owner_state(
+                        job.job_id, run_id, job.attempt_count
+                    ),
                 )
                 validate_agent_delivery_segments(prepared.reply_segments)
             except AgentDeliveryPlanError:
-                self.repository.suppress_job(job.job_id, "agent_output_rejected")
+                self.repository.suppress_job(job.job_id, "agent_output_rejected", claim_attempt=job.attempt_count)
                 logger.warning(
                     "Proactive chat job suppressed job_id=%s reason=agent_output_rejected",
                     job.job_id,
@@ -177,7 +197,7 @@ class ProcessProactiveChatJobs:
                     prepared.reply_segments,
                 )
             ):
-                self.repository.suppress_job(job.job_id, "duplicate_delivery")
+                self.repository.suppress_job(job.job_id, "duplicate_delivery", claim_attempt=job.attempt_count)
                 logger.info(
                     "Proactive chat job suppressed job_id=%s reason=duplicate_delivery",
                     job.job_id,
@@ -193,7 +213,7 @@ class ProcessProactiveChatJobs:
                     if prepared.error_code
                     else "agent_skip"
                 )
-                self.repository.suppress_job(job.job_id, reason)
+                self.repository.suppress_job(job.job_id, reason, claim_attempt=job.attempt_count)
                 logger.warning(
                     "Proactive chat job suppressed job_id=%s reason=%s",
                     job.job_id,
@@ -304,31 +324,32 @@ class ProcessProactiveChatJobs:
         except Exception:
             logger.warning("record proactive delivery events failed", exc_info=True)
 
-    async def _deliver_goal_job(self, job) -> bool:
+    async def _deliver_goal_job(self, job, run_id: str) -> bool:
         """投递 presence 产出的目标：文案已经在生成念头时写好，这里只做门禁与投递。"""
         goal = self.repository.get_goal(job.goal_id)
         if goal is None:
-            self.repository.suppress_job(job.job_id, "goal_missing")
+            self.repository.suppress_job(job.job_id, "goal_missing", claim_attempt=job.attempt_count)
             return True
         if not self.request_guard.try_acquire(job.user_id):
             self.repository.defer_job_to(
                 job.job_id,
                 datetime.now(UTC) + timedelta(seconds=1),
                 "chat_busy",
+                claim_attempt=job.attempt_count,
             )
             return True
 
         try:
             preference, _schedule, conversation_id = self.repository.load_job_context(job)
             if not preference.enabled:
-                self.repository.suppress_job(job.job_id, "proactive_disabled")
+                self.repository.suppress_job(job.job_id, "proactive_disabled", claim_attempt=job.attempt_count)
                 self.repository.mark_goal_failed(goal.goal_id)
                 return True
             if preference.pause_indefinite or (
                 preference.paused_until is not None
                 and preference.paused_until > datetime.now(UTC)
             ):
-                self.repository.suppress_job(job.job_id, "proactive_paused")
+                self.repository.suppress_job(job.job_id, "proactive_paused", claim_attempt=job.attempt_count)
                 self.repository.mark_goal_failed(goal.goal_id)
                 return True
             now = datetime.now(UTC)
@@ -344,7 +365,7 @@ class ProcessProactiveChatJobs:
             level = getattr(preference, "proactivity_level", "standard") or "standard"
             budget = self.daily_budget
             if self.repository.count_goals_reported_today(goal.user_id) >= budget:
-                self.repository.suppress_job(job.job_id, "daily_budget")
+                self.repository.suppress_job(job.job_id, "daily_budget", claim_attempt=job.attempt_count)
                 self.repository.mark_goal_failed(
                     goal.goal_id,
                     result_summary=f"当日主动预算已用尽（{level}）",
@@ -357,6 +378,9 @@ class ProcessProactiveChatJobs:
                 segments, result_status, result_summary = await self._execute_goal_actions(
                     goal,
                     conversation_id,
+                    owner_ref=job.job_id,
+                    run_id=run_id,
+                    claim_attempt=job.attempt_count,
                 )
             else:
                 prepared = await self.reply_generator.prepare(
@@ -369,9 +393,16 @@ class ProcessProactiveChatJobs:
                     proactive_force_send=True,
                     proactive_skip_planner=True,
                     proactive_brief=goal.intent,
+                    owner_ref=job.job_id,
+                    owner_kind="proactive_job",
+                    run_id=run_id,
+                    claim_attempt=job.attempt_count,
+                    owner_check=lambda: self.repository.job_run_owner_state(
+                        job.job_id, run_id, job.attempt_count
+                    ),
                 )
                 if prepared.error_code:
-                    self.repository.suppress_job(job.job_id, "agent_output_rejected")
+                    self.repository.suppress_job(job.job_id, "agent_output_rejected", claim_attempt=job.attempt_count)
                     self.repository.mark_goal_failed(goal.goal_id)
                     logger.info(
                         "Proactive chat job suppressed job_id=%s "
@@ -439,7 +470,7 @@ class ProcessProactiveChatJobs:
                 )
                 return True
             if not any(segment.strip() for segment in segments):
-                self.repository.suppress_job(job.job_id, "empty_goal")
+                self.repository.suppress_job(job.job_id, "empty_goal", claim_attempt=job.attempt_count)
                 self.repository.mark_goal_failed(goal.goal_id, result_summary=result_summary)
                 return True
             segments = tuple(segment.strip() for segment in segments if segment.strip())
@@ -460,7 +491,7 @@ class ProcessProactiveChatJobs:
                 agent_turn_id=goal.goal_id,
             )
             if not messages:
-                self.repository.suppress_job(job.job_id, "goal_persist_failed")
+                self.repository.suppress_job(job.job_id, "goal_persist_failed", claim_attempt=job.attempt_count)
                 self.repository.mark_goal_failed(goal.goal_id)
                 return True
             self._record_delivery_events(job.user_id, conversation_id, messages)
@@ -507,6 +538,10 @@ class ProcessProactiveChatJobs:
         self,
         goal,
         conversation_id: str,
+        *,
+        owner_ref: str | None = None,
+        run_id: str | None = None,
+        claim_attempt: int | None = None,
     ) -> tuple[tuple[str, ...], str, str]:
         """给模型一次主动机会：可以照念头做，也可以换个更有理由的动作。
 
@@ -539,6 +574,13 @@ class ProcessProactiveChatJobs:
                 conversation_mode="proactive",
                 tools_enabled=True,
                 tool_scope=tool_scope,
+                owner_ref=owner_ref,
+                owner_kind="proactive_job",
+                run_id=run_id,
+                claim_attempt=claim_attempt,
+                owner_check=lambda: job_run_owner_state(
+                    owner_ref or "", run_id or "", claim_attempt or 0
+                ),
             )
         except Exception as exc:
             return (), "failed", f"主动执行异常：{type(exc).__name__}"
@@ -577,7 +619,7 @@ class ProcessProactiveChatJobs:
     def _suppress_changed_spontaneous_job(self, job, schedule, phase: str) -> bool:
         if schedule is not None or not self.repository.spontaneous_job_context_changed(job):
             return False
-        self.repository.suppress_job(job.job_id, "spontaneous_context_changed")
+        self.repository.suppress_job(job.job_id, "spontaneous_context_changed", claim_attempt=job.attempt_count)
         logger.info(
             "Proactive chat job suppressed job_id=%s reason=spontaneous_context_changed "
             "phase=%s",

@@ -1,3 +1,4 @@
+# ruff: noqa: ARG002, ARG005
 import sys
 import unittest
 from datetime import UTC, datetime
@@ -138,13 +139,17 @@ class _DeletedScheduleRepository:
         )
         self.suppressed = []
 
-    def claim_due_job(self, _lease_seconds):
+    def claim_due_job(self, _lease_seconds, run_id):
+        self.last_claim_run_id = run_id
         return self.job
+
+    def job_run_owner_state(self, _job_id, _run_id, _claim_attempt):
+        return None
 
     def load_job_context(self, _job):
         return SimpleNamespace(enabled=True), None, "conversation_a"
 
-    def suppress_job(self, job_id, reason):
+    def suppress_job(self, job_id, reason, claim_attempt=None):
         self.suppressed.append((job_id, reason))
 
 
@@ -172,8 +177,12 @@ class _DueSpontaneousJobRepository:
         self.context_changes = list(context_changes)
         self.duplicate_delivery = False
 
-    def claim_due_job(self, _lease_seconds):
+    def claim_due_job(self, _lease_seconds, run_id):
+        self.last_claim_run_id = run_id
         return self.job
+
+    def job_run_owner_state(self, _job_id, _run_id, _claim_attempt):
+        return None
 
     def load_job_context(self, _job):
         return self.preference, None, "conversation_a"
@@ -187,7 +196,7 @@ class _DueSpontaneousJobRepository:
     def has_recent_assistant_content(self, _user_id, _conversation_id, _segments):
         return self.duplicate_delivery
 
-    def suppress_job(self, job_id, reason):
+    def suppress_job(self, job_id, reason, claim_attempt=None):
         self.suppressed.append((job_id, reason))
 
 

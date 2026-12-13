@@ -4,7 +4,6 @@ from shared.config import settings
 
 from db.postgres_connection import transaction
 
-
 def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
     """Build PostgreSQL + pgvector schema statements for the migration target."""
     dimension = vector_dimension or settings.embedding_vector_dimension
@@ -431,11 +430,42 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
             step_count INTEGER NOT NULL DEFAULT 0,
             max_steps INTEGER NOT NULL DEFAULT 6,
             error_code TEXT,
+            cancel_reason TEXT,
+            budget_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+            heartbeat_at TIMESTAMPTZ,
+            owner_ref TEXT,
+            owner_kind VARCHAR(16),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             started_at TIMESTAMPTZ,
             finished_at TIMESTAMPTZ
         )
         """,
+        "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS cancel_reason TEXT",
+        (
+            "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS "
+            "budget_json JSONB NOT NULL DEFAULT '{}'::jsonb"
+        ),
+        "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ",
+        "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS owner_ref TEXT",
+        "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS owner_kind VARCHAR(16)",
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'agent_runs_status_check'
+                  AND conrelid = 'agent_runs'::regclass
+            ) THEN
+                ALTER TABLE agent_runs
+                    ADD CONSTRAINT agent_runs_status_check
+                    CHECK (status IN (
+                        'pending', 'running', 'completed', 'failed',
+                        'cancelled', 'timed_out', 'blocked'
+                    )) NOT VALID;
+            END IF;
+        END $$
+        """,
+        "ALTER TABLE agent_runs VALIDATE CONSTRAINT agent_runs_status_check",
         """
         CREATE TABLE IF NOT EXISTS agent_tool_calls (
             id BIGSERIAL PRIMARY KEY,
@@ -1279,6 +1309,14 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
         "CREATE INDEX IF NOT EXISTS idx_voice_files_status_expires ON voice_files(status, expires_at)",
         "CREATE INDEX IF NOT EXISTS idx_agent_runs_user_created ON agent_runs(user_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_agent_runs_status_created ON agent_runs(status, created_at)",
+        """
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_status_started
+        ON agent_runs(status, started_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_owner
+        ON agent_runs(owner_kind, owner_ref)
+        """,
         "CREATE INDEX IF NOT EXISTS idx_agent_tool_calls_run_created ON agent_tool_calls(run_id, created_at)",
         "CREATE INDEX IF NOT EXISTS idx_daily_letters_user_published ON daily_letters(user_id, published_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_daily_letters_status_scheduled ON daily_letters(status, scheduled_at)",
@@ -1377,6 +1415,12 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
         ON firmware_releases(board_type, board_variant, version DESC)
         WHERE status='active'
         """,
+        # 增量列：必须放在 proactive_chat_jobs 的 CREATE TABLE 之后，空库初始化才不会先 ALTER 后建表。
+        "ALTER TABLE proactive_chat_jobs ADD COLUMN IF NOT EXISTS agent_run_id TEXT",
+        (
+            "CREATE INDEX IF NOT EXISTS idx_proactive_chat_jobs_run "
+            "ON proactive_chat_jobs(agent_run_id)"
+        ),
     ]
 
 

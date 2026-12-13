@@ -32,6 +32,11 @@ class ChatAgentOrchestrator(Protocol):
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_progress_text: Callable[[str], Awaitable[None]] | None = None,
         tools_enabled: bool | None = None,
+        owner_ref: str | None = None,
+        owner_kind: str | None = None,
+        run_id: str | None = None,
+        claim_attempt: int | None = None,
+        owner_check: Callable[[], str | None] | None = None,
     ) -> AgentTurnResult: ...
 
 

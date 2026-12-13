@@ -1,3 +1,4 @@
+# ruff: noqa: ARG002, ARG005
 import unittest
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
@@ -349,9 +350,13 @@ class FakeTurnRepository:
         self.completed = []
         self.return_group = True
 
-    def claim_due_turn(self, _lease_seconds):
+    def claim_due_turn(self, _lease_seconds, run_id):
+        self.last_claim_run_id = run_id
         turn, self.turn = self.turn, None
         return turn
+
+    def turn_run_owner_state(self, _turn_id, _run_id, _claim_attempt):
+        return None
 
     def load_batch(self, _turn):
         return self.batch
@@ -407,11 +412,11 @@ class FakeTurnRepository:
         self.delivery_completed_calls.append(turn_id)
         return True
 
-    def fail_turn(self, turn_id, error_code):
+    def fail_turn(self, turn_id, error_code, claim_attempt=None):
         self.failed.append((turn_id, error_code))
         return True
 
-    def reschedule_turn(self, turn_id, delay_ms):
+    def reschedule_turn(self, turn_id, delay_ms, claim_attempt=None):
         self.rescheduled.append((turn_id, delay_ms))
         return True
 
@@ -588,7 +593,7 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
                 delivery_types=("text",), agent_elapsed_ms=0, text_segments=("one",)
             ),
         )
-        repository.claim_due_turn = lambda _lease: None
+        repository.claim_due_turn = lambda _lease, _run_id: None
 
         self.assertTrue(await worker.run_once())
 
@@ -644,7 +649,7 @@ class ChatStickerPersistenceTests(unittest.TestCase):
                 cursor = MagicMock()
                 cursor.__enter__.return_value = cursor
                 cursor.fetchone.side_effect = [
-                    {"status": "running"},
+                    {"status": "running", "attempt_count": 1, "agent_run_id": ""},
                     *[{"created_at": datetime.now(UTC)} for _ in range(3)],
                 ]
                 cursor.rowcount = 1

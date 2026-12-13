@@ -37,6 +37,10 @@ from features.chat.infrastructure.postgres_repositories import (
     list_recent_assistant_contents,
 )
 from features.chat.infrastructure.postgres_repositories import (
+    # 显式 re-export：供 agent 收敛读取归属状态，不在 public 内写 SQL。
+    get_turn_owner_state as get_turn_owner_state,
+)
+from features.chat.infrastructure.postgres_repositories import (
     list_recent_chat_user_ids as _list_recent_chat_user_ids,
 )
 from features.conversation_events.public import (
@@ -49,7 +53,12 @@ logger = logging.getLogger(__name__)
 
 
 def clear_chat_context(user_id: str) -> ChatContextClearResult:
-    return get_clear_chat_context_use_case().execute(user_id)
+    result = get_clear_chat_context_use_case().execute(user_id)
+    if result.cancelled_run_ids:
+        from features.agent.public import cancel_runs
+
+        cancel_runs(result.cancelled_run_ids, "conversation_cleared")
+    return result
 
 
 def accept_chat_message(

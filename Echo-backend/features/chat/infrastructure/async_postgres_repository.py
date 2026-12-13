@@ -169,7 +169,12 @@ class PostgresAsyncChatRepository:
                 turn=ChatAcceptedTurn(turn_id=turn_id, status=turn_status),
             )
 
-    def claim_due_turn(self, lease_seconds: int) -> ChatTurnJob | None:
+    def claim_due_turn(self, lease_seconds: int, run_id: str) -> ChatTurnJob | None:
+        """原子领取：同一条 UPDATE 写入领取身份与 Run 归属。
+
+        `run_id` 由 Worker 在 claim 前预生成；写入后，恢复器只凭队列行即可
+        判断"当前领取属于哪个 Run"，不需要任何绑定标记或时间窗。
+        """
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -216,15 +221,85 @@ class PostgresAsyncChatRepository:
                     attempt_count = attempt_count + 1,
                     started_at = NOW(),
                     lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                    agent_run_id = %s,
                     updated_at = NOW(),
                     error_code = NULL
                 WHERE turn_id = %s
                 RETURNING *
                 """,
-                (lease_seconds, row["turn_id"]),
+                (lease_seconds, run_id, row["turn_id"]),
             )
             claimed = cursor.fetchone()
         return self._turn_job(claimed) if claimed else None
+
+    def turn_run_owner_state(
+        self,
+        turn_id: str,
+        run_id: str,
+        claim_attempt: int,
+    ) -> str | None:
+        """运行期/启动确认：返回 None 表示归属仍有效，否则返回失效原因。"""
+        if not turn_id:
+            return "owner_missing"
+        with get_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT status, attempt_count, agent_run_id,
+                       (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                           AS lease_expired
+                FROM chat_turn_jobs WHERE turn_id = %s
+                """,
+                (turn_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return "owner_missing"
+        if str(row["status"]) != "running":
+            return "owner_not_running"
+        if int(row["attempt_count"]) != int(claim_attempt):
+            return "owner_reassigned"
+        if str(row["agent_run_id"] or "") != run_id:
+            return "owner_reassigned"
+        if bool(row["lease_expired"]):
+            return "owner_lease_expired"
+        return None
+
+    def bind_turn_run(self, turn_id: str, run_id: str, claim_attempt: int) -> bool:
+        """Run 创建后立即绑定到 Turn，且只接受仍有效的本次领取。
+
+        条件包含本次 claim 的 `attempt_count` 与未过期租约：
+        - Turn 已回到 queued/collecting 或已终态 → 拒绝；
+        - Turn 已被重领（attempt_count 变化）→ 旧执行的迟到绑定被拒绝；
+        - 租约已过期 → 拒绝。
+        """
+        if not turn_id or not run_id:
+            return False
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE chat_turn_jobs
+                SET agent_run_id = %s, updated_at = NOW()
+                WHERE turn_id = %s
+                  AND status = 'running'
+                  AND attempt_count = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > NOW()
+                """,
+                (run_id, turn_id, max(int(claim_attempt), 0)),
+            )
+            return cursor.rowcount == 1
+
+    def turn_is_cancelled(self, turn_id: str) -> bool:
+        """运行中的 Run 用它在工具边界确认所属 Turn 是否已被权威取消。"""
+        if not turn_id:
+            return False
+        with get_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT status FROM chat_turn_jobs WHERE turn_id = %s",
+                (turn_id,),
+            )
+            row = cursor.fetchone()
+        return bool(row) and str(row["status"]) == "cancelled"
 
     def load_batch(self, turn: ChatTurnJob) -> ChatBatchInput:
         with get_connection() as conn:
@@ -310,7 +385,7 @@ class PostgresAsyncChatRepository:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT status
+                    SELECT status, attempt_count, agent_run_id
                     FROM chat_turn_jobs
                     WHERE turn_id = %s
                     FOR UPDATE
@@ -319,6 +394,12 @@ class PostgresAsyncChatRepository:
                 )
                 current = cursor.fetchone()
                 if current is None or current["status"] != "running":
+                    return None
+                # 只允许本次领取、且仍绑定本 Run 的执行完成这个 Turn。
+                # 这是 P0：旧 Worker 迟到完成不得覆盖新领取的 Run 绑定。
+                if int(current["attempt_count"]) != int(turn.attempt_count):
+                    return None
+                if str(current["agent_run_id"] or "") != str(reply.run_id or ""):
                     return None
             # 回复继承该批次自身的渠道；批次已按渠道隔离。
             source_channel = turn.channel
@@ -433,8 +514,16 @@ class PostgresAsyncChatRepository:
                         updated_at = NOW(),
                         error_code = %s
                     WHERE turn_id = %s AND status = 'running'
+                      AND attempt_count = %s AND agent_run_id = %s
                     """,
-                    (reply.run_id or None, reply_group_id, reply.error_code, turn.turn_id),
+                    (
+                        reply.run_id or None,
+                        reply_group_id,
+                        reply.error_code,
+                        turn.turn_id,
+                        turn.attempt_count,
+                        reply.run_id or "",
+                    ),
                 )
                 if cursor.rowcount != 1:
                     raise RuntimeError("Chat turn completion lost its running lease")
@@ -671,20 +760,22 @@ class PostgresAsyncChatRepository:
             )
             return cursor.rowcount == 1
 
-    def fail_turn(self, turn_id: str, error_code: str) -> bool:
+    def fail_turn(self, turn_id: str, error_code: str, claim_attempt: int) -> bool:
+        """只允许本次领取失败自己的 Turn；旧 Worker 迟到失败不得影响新领取。"""
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE chat_turn_jobs
                 SET status = 'failed', error_code = %s,
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
-                WHERE turn_id = %s AND status = 'running'
+                WHERE turn_id = %s AND status = 'running' AND attempt_count = %s
                 """,
-                (error_code[:120], turn_id),
+                (error_code[:120], turn_id, max(int(claim_attempt), 0)),
             )
             return cursor.rowcount == 1
 
-    def reschedule_turn(self, turn_id: str, delay_ms: int) -> bool:
+    def reschedule_turn(self, turn_id: str, delay_ms: int, claim_attempt: int) -> bool:
+        """只允许本次领取重新排队自己的 Turn。"""
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -693,9 +784,9 @@ class PostgresAsyncChatRepository:
                     collect_until = NOW() + (%s * INTERVAL '1 millisecond'),
                     lease_expires_at = NULL,
                     updated_at = NOW()
-                WHERE turn_id = %s AND status = 'running'
+                WHERE turn_id = %s AND status = 'running' AND attempt_count = %s
                 """,
-                (max(delay_ms, 0), turn_id),
+                (max(delay_ms, 0), turn_id, max(int(claim_attempt), 0)),
             )
             return cursor.rowcount == 1
 

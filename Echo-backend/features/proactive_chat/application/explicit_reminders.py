@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-
 _RELATIVE_MINUTES = re.compile(
     r"(?P<amount>[0-9一二两三四五六七八九十百]+)\s*分钟(?:后|之后)"
 )

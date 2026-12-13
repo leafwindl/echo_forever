@@ -11,10 +11,11 @@ class ClearChatContext:
         if not clean_user_id:
             raise ChatValidationError("Missing user_id")
 
-        deleted_messages, reset_conversations = self.context_repository.clear_context(
-            clean_user_id
+        deleted_messages, reset_conversations, cancelled_run_ids = (
+            self.context_repository.clear_context(clean_user_id)
         )
         return ChatContextClearResult(
             deleted_messages=deleted_messages,
             reset_conversations=reset_conversations,
+            cancelled_run_ids=cancelled_run_ids,
         )

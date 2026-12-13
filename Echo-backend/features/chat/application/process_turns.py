@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 
 from features.agent.domain.delivery import build_delivery_items
@@ -44,11 +45,13 @@ class ProcessPendingChatTurns:
         self.channel_delivery = channel_delivery
 
     async def run_once(self) -> bool:
-        turn = self.repository.claim_due_turn(self.lease_seconds)
+        # Run ID 在 claim 前生成，由 claim 原子写入队列行；整条链路只用一个 ID。
+        run_id = f"run_{uuid.uuid4().hex}"
+        turn = self.repository.claim_due_turn(self.lease_seconds, run_id)
         if turn is None:
             return await self._deliver_once()
         if not self.request_guard.try_acquire(turn.user_id):
-            self.repository.reschedule_turn(turn.turn_id, 250)
+            self.repository.reschedule_turn(turn.turn_id, 250, turn.attempt_count)
             return True
 
         await self._publish_app_event(
@@ -71,6 +74,14 @@ class ProcessPendingChatTurns:
                 conversation_mode="chat",
                 sticker_intent=batch.sticker_intent,
                 history_before_message_id=turn.input_first_message_id,
+                owner_ref=turn.turn_id,
+                owner_kind="chat_turn",
+                run_id=run_id,
+                claim_attempt=turn.attempt_count,
+                # 启动确认与运行期归属检查：队列行是唯一事实源。
+                owner_check=lambda: self.repository.turn_run_owner_state(
+                    turn.turn_id, run_id, turn.attempt_count
+                ),
             )
             elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             delivery_types = [
@@ -128,7 +139,7 @@ class ProcessPendingChatTurns:
             return True
         except Exception as exc:
             error_code = type(exc).__name__[:120]
-            self.repository.fail_turn(turn.turn_id, error_code)
+            self.repository.fail_turn(turn.turn_id, error_code, turn.attempt_count)
             logger.exception("Queued chat turn failed turn_id=%s", turn.turn_id)
             await self._publish_app_event(
                 turn,

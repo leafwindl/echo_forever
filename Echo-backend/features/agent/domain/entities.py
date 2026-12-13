@@ -13,8 +13,13 @@ class AgentToolStatus(StrEnum):
 
 
 class AgentRunStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+    BLOCKED = "blocked"
 
 
 class ProactiveAction(StrEnum):

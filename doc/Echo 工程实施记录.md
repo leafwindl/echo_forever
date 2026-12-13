@@ -1,0 +1,173 @@
+# Echo 工程实施记录
+
+用途：记录工程阶段的进度、已批准决策与实施偏差。**不重写冻结的架构规范**；架构依据仍以《规范 v2.1.3》《路线图 v2.1.3》《ADR v2.1.3》为准。
+
+---
+
+## 一、已批准的决策
+
+| 编号 | 内容 | 状态 |
+| --- | --- | --- |
+| T1 | 批准《Echo 后端架构与代码规范 v2.1.3》T1 表格所列 ADR 的技术架构、技术方案与安全底线 | ✅ 已批准（不包含 T2–T10） |
+| T3 | 开发顺序选择 B：可靠性与安全优先，Task 层置后 | ✅ 已批准 |
+
+**未批准、不得扩大解释**：T2、T4、T5、T6、T7、T8、T9、T10。批准 T1 不授予自主创建任务、向第三人发送消息或观察设备的产品权限。
+
+---
+
+## 二、阶段进度
+
+| 阶段 | 任务 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| A-1 | A4 Run 状态机（不含租约） | ✅ **完成（待用户验收）** | 见 `doc/A4_IMPLEMENTATION_REPORT.md` |
+| A-1 | A1 Fencing 与三字段迁移 | ⬜ 未开始 | 等待用户确认 A4 后进入 |
+| A-1 | A2 `sending` 回收与 `unknown` | ⬜ 未开始 | — |
+| A-1 | A3 投递独立调度 | ⬜ 未开始 | — |
+| A-2 | A5/A6/A7/A8 | ⬜ 未开始 | — |
+| A-3 | A10/A11/A12/A13/A9 | ⬜ 未开始 | 安全门槛 |
+
+---
+
+## 三、A4 实施记录（2026-12-13）
+
+### 3.1 范围
+
+只做 A4：Run 状态机、取消、心跳、预算、执行归属、启动收敛。未提前实施 A1/A2/A3/Task/自主入口。
+
+### 3.2 关键决策（实施中发现、需要留痕）
+
+| # | 决策 | 理由 | 影响 |
+| --- | --- | --- | --- |
+| D1 | `completed + error_code` → `completed` 且落库 `error_code=NULL` | 若判 failed 会改变 letters/proactive 依赖的 `== FAILED` 产品判断 | 降级原因只进日志；如产品需要可查询，后续加 `degraded_reason` |
+| D2 | `timed_out` / `blocked` 状态支持但不自动映射 | 规范不足以确定既有超时的产品语义；不臆造 | 现有超时仍记 `failed` |
+| D3 | `owner_ref` 只覆盖异步 `chat_turn` 路径 | 同步路径没有 turn 行，proactive job 无 run_id 关联 | 无归属 Run 用 6 小时保守阈值收敛 |
+| D4 | 取消探测直接查 DB（同步） | 与既有 `record_tool_call` 一致；DB 是事实源 | 每次工具前后一次轻量 SELECT |
+| D5 | 不给 `agent_runs` 加任何租约字段 | v2.1.3 §1.4 R1；租约归 claim 型表 | 收敛依据是所属队列状态，不是 heartbeat |
+
+### 3.3 验证记录
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| A4 专项 | `pytest tests/test_agent_run_state.py tests/test_agent_run_repository.py -q` | 24 passed |
+| agent feature | `pytest tests/test_agent_feature.py -q` | 64 passed |
+| 全量后端 | `pytest Echo-backend/tests -q` | 752 passed, 8 skipped |
+| 架构检查 | `python -B scripts/check_architecture.py` | passed |
+| ruff（忽略既有 E501） | `ruff check --ignore E501 <修改文件>` | passed |
+| 存量库迁移演练 | 隔离库旧结构 → 新 schema | 3 行保留、0 失败、CHECK 生效 |
+
+### 3.4 数据库
+
+- 只在隔离库演练：`echo_a4_test`、`echo_a4_test_legacy`；
+- 未连接生产库（`42.193.236.243`），未执行生产迁移；
+- 迁移脚本：`scripts/sql/a4_agent_run_state.sql`；
+- 迁移前备份：`backups/a4_agent_runs_backup_20261213.json`。
+
+### 3.5 未完成/风险
+
+- 真实进程 kill 测试未做（需完整服务）；
+- `owner_ref` 未覆盖同步路径；
+- 工具超时（150–340s）> Run 预算（45s）问题已报告、未修（属 Task 层承接范围）；
+- `agent_tool_calls` 存全量参数的审计问题未处理。
+
+### 3.6 独立审查修复（2026-12-13）
+
+独立审查判定 **FAIL**（F01–F12）。处理结果：
+
+| 编号 | 处理 |
+| --- | --- |
+| F01 恢复覆盖不全 | 游标分页扫完 + 60s 周期复查 + 归属比对 run_id |
+| F02 取消未接通 | `clear_context` → `cancel_runs`；进度回调后/最终补答前重检 |
+| F03 身份证据 | 租约过期返回 None；不用 heartbeat 当年龄 |
+| F04 异常逃逸 | `start` 后全段收束，含 `CancelledError` |
+| F05 值域 | 仓储拒绝非法终态/空原因 |
+| F06 降级/输家 | 降级日志；CAS 失败读回事实并放弃本地交付 |
+| F07 工具超时 | **未实施，方案待用户确认** |
+| F08 proactive 归属 | 透传 job 归属 + 探针支持 |
+| F09 收敛写入 | `mark_reaped` 保留进度与心跳；异常隔离 |
+| F10 测试 | 补双连接竞争/非法值/分页/取消链路；独立 SQL 未执行（无 psql） |
+| F11 状态语义 | 取消步数已记；timed_out/blocked 仍待确认 |
+| F12 分层 | 归属查询下移到 infrastructure，public 仅 re-export |
+
+修复后验证：A4 专项 41 passed；agent feature 71 passed；全量 **776 passed, 8 skipped**；架构检查 passed；ruff（忽略既有 E501/SIM108）passed。
+
+### 3.6.1 第二轮复核修复（2026-12-13）
+
+复核指出 F01/F02 共同根因：`chat_turn_jobs.agent_run_id` 只在 Turn 完成时写入，Run 执行期间为空，恢复探针无法区分新旧执行。
+
+**修复**：Run 创建后立即绑定 Turn（`bind_turn_run` + `AgentTurn.on_run_started`）：
+
+- 绑定成功 → `agent_run_id` 即当前 Run；新 claim 绑定新 Run 后，旧 Run 在下一轮复查被收敛；
+- 绑定失败（Turn 已取消/被回收）→ 立即 `cancel(owner_unavailable)`，零模型/工具调用；
+- 绑定回调异常 → 只记日志，不误杀。
+
+**新增复验测试（真实隔离库）**：绑定记录、新 claim 收敛旧 Run、Turn 取消收敛、租约过期不误判、`clear_context → cancel_runs` 端到端、绑定失败中止。
+
+### 3.6.2 第三轮复验修复（2026-12-13）
+
+复验 RETEST_02 仍判 FAIL，集中在绑定异常与重领时序。修复：
+
+| 项 | 修复 |
+| --- | --- |
+| F01-A 新 Run 被提前收敛 | `owner_bound_at` 可见性：未绑定 + 宽限期内保留，超窗才失效 |
+| F01-B 迟到绑定覆盖新归属 | 绑定校验 `attempt_count` + 未过期租约 |
+| F02-A 绑定异常仍执行 | 异常即 `failed/owner_binding_failed`，零模型零工具 |
+| F02-B 取消不同步 | `is_owner_cancelled` 注入 Turn 权威取消事实 |
+| F11 取消步数 | `update_cancelled_progress` 只增不减补记 |
+
+修复后：全量 **781 passed, 8 skipped**；架构 passed；ruff passed；旧库迁移演练 0 失败。
+
+**仍未做**：F10 独立 psql/旧库/失败回滚/真实进程重启（需授权实例）；工具执行中途暂停再走真实清空入口的时序用例（当前用端到端 + 单测组合覆盖）。
+
+### 3.6.3 方案 B 两阶段启动（2026-12-13）
+
+用户批准方案 B 并要求修订为可验证的两阶段启动协议。实施要点：
+
+- **绑定前置于创建**：Worker 预生成 `run_id`，claim 的单条 UPDATE 原子写入 `agent_run_id`；随后才创建 `agent_runs`；
+- **启动确认**：队列 running + 指向本 Run + 领取身份一致 + 租约有效，任一失败零模型零工具；
+- **删除时间推断**：`owner_bound_at`、60s 宽限、`reaped_orphan` 全部移除；恢复器只读队列行；
+- **Proactive 对称**：新增 `agent_run_id` 列与独立 `job_run_owner_state`，保留自己的重试语义；
+- **幂等**：`start` 用 `ON CONFLICT (run_id)` + owner 校验；不确定提交用原 ID 查回或重试；
+- **取消**：`owner_check` 四条件在循环头/工具前后/最终补答前检查，协作式停止。
+
+验证：全量 **778 passed, 8 skipped**；架构 passed；ruff passed；旧库迁移演练 0 失败；10 项必验 10/10（含挂起工具 + 真实 `clear_context`）。
+
+### 3.6.4 第五轮复验修复（2026-12-13）
+
+复验 FAIL 四项，全部处理：
+
+| 项 | 修复 |
+| --- | --- |
+| P0 旧 Worker 完成覆盖新绑定 | `complete_turn` 加锁校验 `attempt_count` + `agent_run_id`；`fail_turn`/`reschedule_turn` 同样加领取条件 |
+| P1 普通 Proactive 绕过归属 | 非 Goal 分支补齐 `run_id`/`claim_attempt`/`owner_check`；`suppress_job`/`defer_job_to` 加领取条件 |
+| P1 空库初始化顺序 | 增量 ALTER/索引移到所有 CREATE 之后；空库演练 0 失败 |
+| P2 模型超时重试 | 重试前复查归属；Run 状态读取失败保守停止 |
+| 验收 | 集成测试改为直接调用生产探针 |
+
+验证：全量 **780 passed, 8 skipped**；架构 passed；ruff passed；空库初始化 0 失败；旧库升级 0 失败。
+
+### 3.6.5 交付前自核验（2026-12-13）
+
+用户指出交付前未按审查视角自检。补做系统性重扫，发现 4 处同类遗留（`fail_job` 两分支、`persist_delivery`、`schedule_inactive`）并修复；另确认 `mark_delivery_failed`/`claim_delivery_retry_turn`/`mark_delivery_completed` 无业务调用方（未接线遗留）。
+
+验证：全量 **781 passed, 8 skipped**；ruff passed；架构 passed；空库初始化 0 失败；旧库升级 0 失败；新增 `test_old_claim_cannot_suppress_new_claim`。
+
+自核验清单已写入 A4 报告 §13.6，后续每轮执行。
+
+### 3.7 待用户确认
+
+1. **F07 预算方案**：已提交受影响清单（45s 预算下 **21 个工具**超时，最长 340s）。建议 A+D（默认 120s + 超预算工具标记 Task 承接），**未实施**；
+2. **F11 状态语义**：建议只把"确定耗尽 Run 总预算"映射 `TIMED_OUT`，`BLOCKED` 留给整 Run 门禁；需确认 letters/proactive 消费者行为；
+3. **F10 独立 PostgreSQL 验收**：需要用户授权的可写临时实例；当前只用本地隔离库。
+4. 以上确认后复验，通过才进入 A1。
+
+---
+
+## 四、下一步（等待用户确认）
+
+1. 用户验收 A4；
+2. 确认后进入 A1：Fencing 三字段迁移（先隔离库演练，双 worker/崩溃/僵尸写入测试）；
+3. A1 之前不碰生产库。
+
+---
+
+*本记录只追加进度与决策，不修改已冻结的架构文档。*

@@ -1,3 +1,4 @@
+# ruff: noqa: ARG001, ARG002, ARG005
 import asyncio
 import sys
 import unittest
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -20,11 +22,12 @@ from features.agent.domain.entities import (
     AgentToolCall,
     AgentToolResult,
     AgentToolStatus,
+    ToolSpecification,
 )
 from features.agent.domain.services import (
     AgentModelTimeoutError,
 )
-from features.agent.domain.tools import ToolExecutionContext, ToolRegistry
+from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
 from features.agent.domain.turn_policy import TurnPolicy
 from features.agent.infrastructure.container import get_chat_agent
 from features.agent.infrastructure.model import ProviderAgentConversationModel
@@ -71,10 +74,41 @@ class FakeAgentRunRepository:
     def __init__(self):
         self.tool_calls = []
         self.finishes = []
+        self.finish_statuses = []
+        self.heartbeats = []
+        self.cancelled = []
+        self.started_kwargs = {}
+        self.status = "running"
+        self.finish_returns = True
+        self.bound = False
+        self.cancelled_progress = None
+        self.fail_start = False
+        self.injected_state = None
+        self.state_unavailable = False
 
-    def start(self, user_id, objective, trigger_type, max_steps):
+    def start(
+        self,
+        run_id,
+        user_id,
+        objective,
+        trigger_type,
+        max_steps,
+        *,
+        owner_ref=None,
+        owner_kind=None,
+        budget=None,
+    ):
+        if self.fail_start:
+            raise TimeoutError("start timeout")
         self.started = (user_id, objective, trigger_type, max_steps)
-        return "run_test"
+        self.started_run_id = run_id
+        self.started_kwargs = {
+            "owner_ref": owner_ref,
+            "owner_kind": owner_kind,
+            "budget": budget,
+        }
+        self.status = "running"
+        return run_id
 
     def record_tool_call(
         self,
@@ -98,8 +132,59 @@ class FakeAgentRunRepository:
             }
         )
 
-    def finish(self, run_id, step_count, error_code=None):
+    def touch_heartbeat(self, run_id):
+        self.heartbeats.append(run_id)
+
+    def finish(
+        self,
+        run_id,
+        step_count,
+        *,
+        status=None,
+        error_code=None,
+        cancel_reason=None,
+    ):
         self.finishes.append((run_id, step_count, error_code))
+        self.finish_statuses.append(str(status) if status is not None else None)
+        self.status = str(status) if status is not None else self.status
+        return self.finish_returns
+
+    def cancel(self, run_id, reason, step_count=0):
+        self.cancelled.append((run_id, reason))
+        self.status = "cancelled"
+        return True
+
+    def mark_reaped(self, run_id, error_code):
+        self.status = "failed"
+        return True
+
+    def mark_owner_bound(self, run_id):
+        self.bound = True
+        return True
+
+    def update_cancelled_progress(self, run_id, step_count):
+        self.cancelled_progress = step_count
+        return True
+
+    def get_status(self, run_id):
+        return self.status
+
+    def get_run_state(self, run_id):
+        if self.state_unavailable:
+            return None
+        if self.injected_state is not None:
+            return self.injected_state
+        return {
+            "status": self.status,
+            "error_code": None,
+            "cancel_reason": None,
+            "step_count": 0,
+            "owner_bound_at": datetime.now(UTC),
+            "started_at": datetime.now(UTC),
+        }
+
+    def list_running(self, after_id=0, limit=200):
+        return []
 
 
 class FakeWebSearch:
@@ -588,7 +673,7 @@ class AgentOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             ("第一句。", "第二句。", "第三句。"),
         )
         self.assertEqual(len(model.calls), 1)
-        self.assertEqual(repository.finishes[0][0], "run_test")
+        self.assertEqual(repository.finishes[0][0], repository.started_run_id)
 
     async def test_daily_letter_truncation_fails_without_repeating_empty_calls(self):
         model = SequenceAgentModel(
@@ -613,7 +698,7 @@ class AgentOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, AgentRunStatus.FAILED)
         self.assertEqual(result.error_code, "llm_output_truncated")
         self.assertEqual(len(model.calls), 1)
-        self.assertEqual(repository.finishes[0], ("run_test", 1, "llm_output_truncated"))
+        self.assertEqual(repository.finishes[0][1:], (1, "llm_output_truncated"))
 
     async def test_normal_chat_and_tools_share_one_agent_runtime(self):
         model = SequenceAgentModel([AgentModelResponse(text=_delivery("今天听起来心情不错。"))])
@@ -1725,6 +1810,415 @@ class AgentOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.error_code, "agent_timeout")
         self.assertEqual(sent, [])
         self.assertEqual(repository.finishes[0][2], "agent_timeout")
+
+
+class _CancelAfterResponse(SequenceAgentModel):
+    """在模型返回后把 Run 标记为 cancelled，用于验证协作式取消。"""
+
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.repository = None
+
+    async def complete(self, messages, tools, *, structured_output=False, tool_choice="auto"):
+        response = await super().complete(
+            messages,
+            tools,
+            structured_output=structured_output,
+            tool_choice=tool_choice,
+        )
+        if self.repository is not None:
+            self.repository.status = "cancelled"
+        return response
+
+
+class _NoArgs(BaseModel):
+    pass
+
+
+def _register_cancel_tool(registry, repository):
+    async def handler(context, arguments):
+        repository.status = "cancelled"
+        return AgentToolResult(
+            call_id="cancel_self",
+            tool_name="cancel_self",
+            status=AgentToolStatus.COMPLETED,
+            data={},
+            safe_for_model="cancelled",
+        )
+
+    registry.register(
+        ToolDefinition(
+            specification=ToolSpecification(
+                name="cancel_self",
+                description="test-only cancel trigger",
+                timeout_seconds=5,
+                allowed_modes=("chat",),
+            ),
+            arguments_model=_NoArgs,
+            handler=handler,
+        )
+    )
+
+
+class AgentRunLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_run_records_owner_and_budget(self):
+        orchestrator, repository, _ = _build_orchestrator(
+            SequenceAgentModel([AgentModelResponse(text="好")])
+        )
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_abc",
+            owner_kind="chat_turn",
+        )
+        self.assertEqual(repository.started_kwargs["owner_ref"], "turn_abc")
+        self.assertEqual(repository.started_kwargs["owner_kind"], "chat_turn")
+        self.assertEqual(repository.started_kwargs["budget"]["max_steps"], 6)
+        self.assertEqual(repository.finish_statuses, ["completed"])
+        self.assertEqual(result.status, AgentRunStatus.COMPLETED)
+
+    async def test_completed_finish_has_no_error_code(self):
+        orchestrator, repository, _ = _build_orchestrator(
+            SequenceAgentModel([AgentModelResponse(text="好")])
+        )
+        await orchestrator.execute("u1", "在吗", [{"role": "user", "content": "在吗"}])
+        self.assertEqual(repository.finishes[0][2], None)
+
+    async def test_heartbeat_touched_during_execution(self):
+        orchestrator, repository, _ = _build_orchestrator(
+            SequenceAgentModel([AgentModelResponse(text="好")])
+        )
+        await orchestrator.execute("u1", "在吗", [{"role": "user", "content": "在吗"}])
+        self.assertGreaterEqual(len(repository.heartbeats), 1)
+
+    async def test_cancel_before_tool_skips_execution(self):
+        model = _CancelAfterResponse(
+            [
+                AgentModelResponse(
+                    tool_calls=(
+                        AgentToolCall(
+                            call_id="c1",
+                            tool_name="search_web",
+                            arguments={"query": "x"},
+                        ),
+                    )
+                ),
+            ]
+        )
+        orchestrator, repository, _ = _build_orchestrator(model)
+        model.repository = repository
+        result = await orchestrator.execute(
+            "u1", "查一下", [{"role": "user", "content": "查一下"}]
+        )
+        self.assertEqual(result.status, AgentRunStatus.CANCELLED)
+        self.assertEqual(result.error_code, "agent_cancelled")
+        self.assertEqual(repository.tool_calls, [])
+        self.assertEqual(repository.finish_statuses, [])
+        self.assertEqual(len(model.calls), 1)
+
+    async def test_cancel_after_tool_stops_remaining_calls(self):
+        model = SequenceAgentModel(
+            [
+                AgentModelResponse(
+                    tool_calls=(
+                        AgentToolCall(
+                            call_id="c1", tool_name="cancel_self", arguments={}
+                        ),
+                        AgentToolCall(
+                            call_id="c2",
+                            tool_name="search_web",
+                            arguments={"query": "y"},
+                        ),
+                    )
+                ),
+            ]
+        )
+        orchestrator, repository, registry = _build_orchestrator(model)
+        _register_cancel_tool(registry, repository)
+        result = await orchestrator.execute(
+            "u1", "查", [{"role": "user", "content": "查"}]
+        )
+        self.assertEqual(result.status, AgentRunStatus.CANCELLED)
+        executed = [item["tool_name"] for item in repository.tool_calls]
+        self.assertEqual(executed, ["cancel_self"])
+        self.assertEqual(repository.finish_statuses, [])
+        # F11：协作退出后把实际步数补记到已取消的 Run（步数 = 模型步 + 已执行工具调用）。
+        self.assertGreaterEqual(repository.cancelled_progress, 1)
+
+    async def test_timeout_finishes_as_failed_with_error_code(self):
+        orchestrator, repository, _ = _build_orchestrator(
+            SequenceAgentModel([TimeoutError(), TimeoutError()])
+        )
+        result = await orchestrator.execute(
+            "u1", "在吗", [{"role": "user", "content": "在吗"}]
+        )
+        self.assertEqual(result.status, AgentRunStatus.FAILED)
+        self.assertIn(result.error_code, {"agent_timeout", "llm_timeout"})
+        self.assertEqual(repository.finish_statuses, ["failed"])
+        self.assertEqual(repository.finishes[0][2], result.error_code)
+
+    async def test_message_assembly_failure_leaves_terminal_state(self):
+        """F04：start 之后的循环外异常也必须留下终态。"""
+        orchestrator, repository, _ = _build_orchestrator(
+            SequenceAgentModel([AgentModelResponse(text="不该走到这里")])
+        )
+        with (
+            patch.object(
+                orchestrator.runtime.policy,
+                "initial_messages",
+                side_effect=ValueError("assembly boom"),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            await orchestrator.execute(
+                "u1", "在吗", [{"role": "user", "content": "在吗"}]
+            )
+        self.assertEqual(repository.finish_statuses, ["failed"])
+        self.assertEqual(repository.finishes[0][2], "ValueError")
+
+    async def test_parent_cancellation_leaves_terminal_state(self):
+        """F04：父协程中断与用户取消区分，仍写中断终态后重新抛出。"""
+
+        class _CancelledModel:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, messages, tools, **kwargs):
+                self.calls += 1
+                raise asyncio.CancelledError()
+
+        orchestrator, repository, _ = _build_orchestrator(_CancelledModel())
+        with self.assertRaises(asyncio.CancelledError):
+            await orchestrator.execute(
+                "u1", "在吗", [{"role": "user", "content": "在吗"}]
+            )
+        self.assertEqual(repository.finish_statuses, ["failed"])
+        self.assertEqual(repository.finishes[0][2], "run_interrupted")
+
+    async def test_terminal_write_loser_does_not_deliver_local_content(self):
+        """F06：CAS 输给取消/恢复时，不交付本地产物，以持久化事实为准。"""
+        orchestrator, repository, _ = _build_orchestrator(
+            SequenceAgentModel([AgentModelResponse(text="本地产物")])
+        )
+        repository.finish_returns = False
+        repository.status = "failed"
+        result = await orchestrator.execute(
+            "u1", "在吗", [{"role": "user", "content": "在吗"}]
+        )
+        self.assertEqual(result.reply_text, "")
+        self.assertEqual(result.reply_segments, ())
+
+    async def test_run_create_failure_aborts_before_any_model_call(self):
+        """绑定后创建失败：零模型、零工具，返回 run_create_failed。"""
+        model = SequenceAgentModel([AgentModelResponse(text="不该走到这里")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        repository.fail_start = True
+        repository.injected_state = None
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_create_fail",
+            owner_kind="chat_turn",
+            run_id="run_create_fail",
+            claim_attempt=1,
+            owner_check=lambda: None,
+        )
+        self.assertEqual(result.error_code, "run_create_failed")
+        self.assertEqual(model.calls, [])
+
+    async def test_run_create_timeout_with_existing_row_continues(self):
+        """创建成功但响应超时：用原 run_id 查回后继续，不重复创建。"""
+        model = SequenceAgentModel([AgentModelResponse(text="好")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        repository.fail_start = True
+        repository.injected_state = {
+            "status": "running",
+            "owner_ref": "turn_timeout",
+            "owner_kind": "chat_turn",
+        }
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_timeout",
+            owner_kind="chat_turn",
+            run_id="run_create_timeout",
+            claim_attempt=1,
+            owner_check=lambda: None,
+        )
+        self.assertEqual(result.status, AgentRunStatus.COMPLETED)
+        self.assertEqual(len(model.calls), 1)
+
+    async def test_model_timeout_retry_stops_when_owner_lost(self):
+        """P2：模型超时重试前必须复查归属，不得发起第二次模型调用。"""
+        calls = {"count": 0}
+
+        def owner_check():
+            calls["count"] += 1
+            return None if calls["count"] <= 2 else "owner_reassigned"
+
+        model = SequenceAgentModel(
+            [AgentModelTimeoutError("timeout"), AgentModelResponse(text="不该走到这里")]
+        )
+        orchestrator, repository, _ = _build_orchestrator(model)
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_retry_lost",
+            owner_kind="chat_turn",
+            run_id="run_retry_lost",
+            claim_attempt=1,
+            owner_check=owner_check,
+        )
+        self.assertEqual(result.status, AgentRunStatus.CANCELLED)
+        self.assertEqual(len(model.calls), 1)
+
+    async def test_run_state_unavailable_stops_loop(self):
+        """Run 状态读取失败时保守停止，不继续模型调用。"""
+        model = SequenceAgentModel([AgentModelResponse(text="不该走到这里")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        repository.state_unavailable = True
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_state_unavailable",
+            owner_kind="chat_turn",
+            run_id="run_state_unavailable",
+            claim_attempt=1,
+            owner_check=lambda: None,
+        )
+        self.assertEqual(result.status, AgentRunStatus.CANCELLED)
+        self.assertEqual(model.calls, [])
+
+    async def test_startup_check_failure_aborts_before_any_model_call(self):
+        """启动确认失败：零模型、零工具，Run 立即收敛。"""
+        model = SequenceAgentModel([AgentModelResponse(text="不该走到这里")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_gone",
+            owner_kind="chat_turn",
+            run_id="run_startup_fail",
+            claim_attempt=1,
+            owner_check=lambda: "owner_not_running",
+        )
+        self.assertEqual(result.status, AgentRunStatus.FAILED)
+        self.assertEqual(result.error_code, "startup_aborted_owner_not_running")
+        self.assertEqual(model.calls, [])
+        self.assertEqual(repository.finish_statuses, ["failed"])
+
+    async def test_startup_check_exception_aborts_before_any_model_call(self):
+        """启动确认抛异常：同样中止，不记为 completed。"""
+
+        def boom():
+            raise TimeoutError("owner check timeout")
+
+        model = SequenceAgentModel([AgentModelResponse(text="不该走到这里")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_check_fail",
+            owner_kind="chat_turn",
+            run_id="run_check_exc",
+            claim_attempt=1,
+            owner_check=boom,
+        )
+        self.assertEqual(result.status, AgentRunStatus.FAILED)
+        self.assertEqual(result.error_code, "startup_aborted_owner_check_failed")
+        self.assertEqual(model.calls, [])
+        self.assertEqual(repository.finish_statuses, ["failed"])
+
+    async def test_owner_lost_during_loop_stops_before_next_tool(self):
+        """运行期归属失效：循环头停止，不再发起模型/工具调用。"""
+        calls = {"count": 0}
+
+        def owner_check():
+            calls["count"] += 1
+            # 启动确认（第 1 次）通过，循环内第 2 次开始失效。
+            return None if calls["count"] <= 2 else "owner_reassigned"
+
+        model = SequenceAgentModel(
+            [
+                AgentModelResponse(
+                    tool_calls=(
+                        AgentToolCall(
+                            call_id="c1",
+                            tool_name="search_web",
+                            arguments={"query": "x"},
+                        ),
+                    )
+                ),
+            ]
+        )
+        orchestrator, repository, _ = _build_orchestrator(model)
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_lost",
+            owner_kind="chat_turn",
+            run_id="run_owner_lost",
+            claim_attempt=1,
+            owner_check=owner_check,
+        )
+        self.assertEqual(result.status, AgentRunStatus.CANCELLED)
+        self.assertEqual(repository.tool_calls, [])
+
+    async def test_startup_check_success_allows_execution(self):
+        model = SequenceAgentModel([AgentModelResponse(text="好")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_ok",
+            owner_kind="chat_turn",
+            run_id="run_startup_ok",
+            claim_attempt=1,
+            owner_check=lambda: None,
+        )
+        self.assertEqual(result.status, AgentRunStatus.COMPLETED)
+        self.assertEqual(repository.started_run_id, "run_startup_ok")
+        self.assertEqual(len(model.calls), 1)
+
+
+class ClearContextCancellationTests(unittest.TestCase):
+    def test_clear_context_cancels_linked_runs(self):
+        from features.chat import public as chat_public
+        from features.chat.domain.entities import ChatContextClearResult
+
+        fake_result = ChatContextClearResult(1, 1, ("run_x", "run_y"))
+        with patch.object(
+            chat_public, "get_clear_chat_context_use_case"
+        ) as use_case_getter:
+            use_case_getter.return_value.execute.return_value = fake_result
+            with patch(
+                "features.agent.public.cancel_runs", return_value=2
+            ) as cancel_runs:
+                result = chat_public.clear_chat_context("u1")
+        cancel_runs.assert_called_once_with(("run_x", "run_y"), "conversation_cleared")
+        self.assertEqual(result.cancelled_run_ids, ("run_x", "run_y"))
+
+    def test_clear_context_without_runs_skips_cancel(self):
+        from features.chat import public as chat_public
+        from features.chat.domain.entities import ChatContextClearResult
+
+        fake_result = ChatContextClearResult(1, 1, ())
+        with patch.object(
+            chat_public, "get_clear_chat_context_use_case"
+        ) as use_case_getter:
+            use_case_getter.return_value.execute.return_value = fake_result
+            with patch("features.agent.public.cancel_runs") as cancel_runs:
+                chat_public.clear_chat_context("u1")
+        cancel_runs.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -551,7 +551,36 @@ def list_recent_user_messages(
     return tuple((int(row["id"]), str(row["content"])) for row in rows)
 
 
-def clear_context(user_id: str) -> tuple[int, int]:
+def get_turn_owner_state(turn_id: str) -> tuple[str, bool, str] | None:
+    """只读：turn 状态、租约是否过期、当前绑定的 run_id。
+
+    供 agent 启动/周期收敛判断 Run 的执行归属是否仍然有效。
+    """
+    if not turn_id:
+        return None
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT status,
+                   (lease_expires_at IS NOT NULL AND lease_expires_at < NOW())
+                       AS lease_expired,
+                   agent_run_id
+            FROM chat_turn_jobs
+            WHERE turn_id = %s
+            """,
+            (turn_id,),
+        )
+        row = cursor.fetchone()
+    if row is None:
+        return None
+    return (
+        str(row["status"]),
+        bool(row["lease_expired"]),
+        str(row["agent_run_id"] or ""),
+    )
+
+
+def clear_context(user_id: str) -> tuple[int, int, tuple[str, ...]]:
     with transaction() as conn, conn.cursor() as cursor:
         cursor.execute(
             """
@@ -561,8 +590,14 @@ def clear_context(user_id: str) -> tuple[int, int]:
                 error_code = 'conversation_cleared'
             WHERE user_id = %s
               AND status IN ('collecting', 'queued', 'running')
+            RETURNING agent_run_id
             """,
             (user_id,),
+        )
+        cancelled_run_ids = tuple(
+            str(row["agent_run_id"]).strip()
+            for row in cursor.fetchall()
+            if str(row["agent_run_id"] or "").strip()
         )
         cursor.execute(
             """
@@ -589,7 +624,7 @@ def clear_context(user_id: str) -> tuple[int, int]:
         )
         reset_conversations = max(cursor.rowcount, 0)
 
-    return deleted_messages, reset_conversations
+    return deleted_messages, reset_conversations, cancelled_run_ids
 
 
 def get_history(

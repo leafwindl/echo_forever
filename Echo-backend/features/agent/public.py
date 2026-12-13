@@ -41,6 +41,11 @@ async def run_chat_agent(
     on_progress_text: Callable[[str], Awaitable[None]] | None = None,
     tools_enabled: bool | None = None,
     tool_scope: tuple[str, ...] | None = None,
+    owner_ref: str | None = None,
+    owner_kind: str | None = None,
+    run_id: str | None = None,
+    claim_attempt: int | None = None,
+    owner_check: Callable[[], str | None] | None = None,
 ) -> AgentTurnResult:
     agent = get_call_agent() if conversation_mode == "call" else get_chat_agent()
     allowed_tool_names: tuple[str, ...] | None = None
@@ -148,6 +153,11 @@ async def run_chat_agent(
         tool_call_limit=tool_call_limit,
         call_route_instruction=call_route_instruction,
         require_tool=require_tool,
+        owner_ref=owner_ref,
+        owner_kind=owner_kind,
+        run_id=run_id,
+        claim_attempt=claim_attempt,
+        owner_check=owner_check,
     )
     if action_mode is not ChatActionMode.NONE:
         logger.info(
@@ -171,6 +181,29 @@ async def run_daily_letter_agent(
         conversation_mode="daily_letter",
         tools_enabled=False,
     )
+
+
+def cancel_runs(run_ids: object, reason: str) -> int:
+    """把仍在 running 的 Run 标记为取消；返回实际取消数量。
+
+    供既有用户操作（清空上下文）把取消事实传到 Run；不做 asyncio 硬杀。
+    """
+    from features.agent.infrastructure.postgres_repository import (
+        PostgresAgentRunRepository,
+    )
+
+    repository = PostgresAgentRunRepository()
+    cancelled = 0
+    for run_id in run_ids or ():
+        run_id = str(run_id or "").strip()
+        if not run_id:
+            continue
+        try:
+            if repository.cancel(run_id, reason):
+                cancelled += 1
+        except Exception:
+            logger.warning("Cancel agent run failed run_id=%s", run_id, exc_info=True)
+    return cancelled
 
 
 async def plan_proactive_message(

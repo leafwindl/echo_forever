@@ -42,6 +42,7 @@ from features.agent.domain.entities import (
     SourceReference,
 )
 from features.agent.domain.repositories import AgentRunRepository
+from features.agent.domain.run_outcome import CANCELLED_ERROR_CODE
 from features.agent.domain.services import (
     AgentConversationModel,
     AgentModelTimeoutError,
@@ -112,6 +113,7 @@ class ModelToolLoop:
         require_tool: bool = False,
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_progress_text: Callable[[str], Awaitable[None]] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> LoopOutcome:
         agent_messages = [dict(item) for item in messages]
         tool_results: list[AgentToolResult] = []
@@ -134,8 +136,43 @@ class ModelToolLoop:
         )
         maximum_tool_calls = profile.max_tool_calls
         final_error: str | None = None
+
+        def _cancelled() -> bool:
+            if is_cancelled is None:
+                return False
+            try:
+                return bool(is_cancelled())
+            except Exception:
+                logger.warning(
+                    "Agent run cancel probe failed run_id=%s", run_id, exc_info=True
+                )
+                return False
+
+        def _cancelled_outcome() -> LoopOutcome:
+            logger.info(
+                "Agent run cancelled cooperatively run_id=%s steps=%s tool_calls=%s",
+                run_id,
+                model_steps,
+                tool_call_count,
+            )
+            return LoopOutcome(
+                completed=False,
+                text="",
+                segments=(),
+                content_parts=(),
+                sources=tuple(sources),
+                tool_results=tuple(tool_results),
+                sticker_placement=sticker_placement,
+                model_steps=model_steps,
+                tool_calls=tool_call_count,
+                error_code=CANCELLED_ERROR_CODE,
+                context_notes=tuple(context_notes),
+            )
+
         try:
             while model_steps < profile.max_steps:
+                if _cancelled():
+                    return _cancelled_outcome()
                 model_steps += 1
                 tool_choice = (
                     "required" if require_tool and not tool_results else "auto"
@@ -152,7 +189,11 @@ class ModelToolLoop:
                     run_id=run_id,
                     timeout_retries_remaining=llm_timeout_retries_remaining,
                     on_text_delta=on_text_delta,
+                    is_cancelled=_cancelled,
                 )
+                if response is None:
+                    return _cancelled_outcome()
+                self._touch_heartbeat(run_id)
                 if require_tool and not tool_results and not response.tool_calls:
                     logger.warning(
                         "Agent required tool call was not returned; falling back to auto "
@@ -202,6 +243,8 @@ class ModelToolLoop:
                         self._assistant_tool_call_message(response.text, normalized_calls)
                     )
                     for call in normalized_calls:
+                        if _cancelled():
+                            return _cancelled_outcome()
                         definition = self.registry.get(call.tool_name)
                         if (
                             not progress_reported
@@ -219,6 +262,10 @@ class ModelToolLoop:
                                 if progress_text:
                                     await on_progress_text(progress_text)
                                     progress_reported = True
+                                    # 回调是可挂起点：返回后必须重新确认取消，
+                                    # 否则已取消的 Run 仍会进入下面的工具执行。
+                                    if _cancelled():
+                                        return _cancelled_outcome()
                         if call.tool_name not in step_tool_names:
                             route_error = (
                                 "tool_not_allowed_in_mode"
@@ -278,6 +325,10 @@ class ModelToolLoop:
                         self._collect_notes(tool_result, context_notes)
                         if tool_result.published_segments:
                             emitted_beats = tool_result.published_segments
+                        self._touch_heartbeat(run_id)
+                        if _cancelled():
+                            # 工具副作用已发生且结果已记录；此处不再发起新的工具调用。
+                            return _cancelled_outcome()
                         next_scope = self.policy.next_tool_scope(
                             conversation_mode=conversation_mode,
                             tool_name=call.tool_name,
@@ -506,12 +557,16 @@ class ModelToolLoop:
                 )
             if final_error is None:
                 final_error = "agent_step_limit"
+                if _cancelled():
+                    # 步数用尽后的补答也是一次模型调用，环节点必须尊重取消。
+                    return _cancelled_outcome()
                 fallback, _ = await self._try_final_response(
                     agent_messages,
                     deadline,
                     run_id,
                     llm_timeout_retries_remaining,
                     profile,
+                    is_cancelled=_cancelled,
                 )
                 model_steps += 1
                 if fallback:
@@ -641,6 +696,7 @@ class ModelToolLoop:
         run_id: str,
         timeout_retries_remaining: int,
         profile: TurnProfile,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[str, int]:
         try:
             response, timeout_retries_remaining = await self._complete_model(
@@ -656,10 +712,13 @@ class ModelToolLoop:
                 deadline=deadline,
                 run_id=run_id,
                 timeout_retries_remaining=timeout_retries_remaining,
+                is_cancelled=is_cancelled,
             )
         except AgentModelTimeoutError:
             raise
         except Exception:
+            return "", timeout_retries_remaining
+        if response is None:
             return "", timeout_retries_remaining
         return (
             response.text.strip() if not response.tool_calls else "",
@@ -676,7 +735,8 @@ class ModelToolLoop:
         timeout_retries_remaining: int,
         tool_choice: str | dict[str, Any] = "auto",
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
-    ) -> tuple[AgentModelResponse, int]:
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[AgentModelResponse | None, int]:
         retried = False
         while True:
             try:
@@ -722,6 +782,12 @@ class ModelToolLoop:
                 )
                 if not can_retry:
                     raise
+                if is_cancelled is not None and is_cancelled():
+                    # 归属已失效：不得在重试里再发起模型调用。
+                    logger.info(
+                        "Unified Agent cancelled before timeout retry run_id=%s", run_id
+                    )
+                    return None, timeout_retries_remaining
                 timeout_retries_remaining -= 1
                 retried = True
             except TimeoutError as exc:
@@ -816,6 +882,13 @@ class ModelToolLoop:
     @staticmethod
     def _remaining_timeout(deadline: float) -> float:
         return max(deadline - asyncio.get_running_loop().time(), 0.001)
+
+    def _touch_heartbeat(self, run_id: str) -> None:
+        """记录执行仍在进行；失败不影响主流程，也不作为 reclaim 依据。"""
+        try:
+            self.repository.touch_heartbeat(run_id)
+        except Exception:
+            logger.warning("Agent run heartbeat update failed run_id=%s", run_id, exc_info=True)
 
     def _record_tool_result(
         self,
