@@ -4,7 +4,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from db.postgres_schema import init_db
+from db.postgres_schema import SchemaStartupError, init_db
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
@@ -222,7 +222,14 @@ async def lifespan(_app: FastAPI):
     # Uvicorn installs its handlers after importing the app, so attach the filter again here.
     install_sensitive_data_filter()
     logger.info("Echo Backend 启动中...")
-    init_db()
+    try:
+        init_db()
+    except SchemaStartupError as exc:
+        logger.error(
+            "Database schema is not ready for startup; refusing to start: %s",
+            exc,
+        )
+        raise
     logger.info("Database provider: PostgreSQL + pgvector")
     logger.info("Prompt version: %s", settings.prompt_version)
     try:

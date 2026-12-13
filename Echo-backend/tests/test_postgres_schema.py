@@ -1,10 +1,38 @@
+import re
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from db.postgres_schema import build_postgres_schema_sql, build_postgres_schema_text
+from db.postgres_schema import (
+    A1_CLAIM_TABLES,
+    A1_MIGRATION_IN_PROGRESS,
+    A1_MIGRATION_VERSION,
+    build_postgres_schema_sql,
+    build_postgres_schema_text,
+)
+
+A1_FENCING_COLUMNS = (
+    "lease_generation BIGINT NOT NULL DEFAULT 0",
+    "recovery_count INTEGER NOT NULL DEFAULT 0",
+    "max_recoveries INTEGER NOT NULL DEFAULT 5",
+    "legacy_status VARCHAR(24)",
+    "legacy_claim_count INTEGER NOT NULL DEFAULT 0",
+    "counter_migration_version SMALLINT NOT NULL DEFAULT 0",
+    "attempt_count_known BOOLEAN NOT NULL DEFAULT FALSE",
+)
+
+
+def _table_block(schema_text: str, table: str) -> str:
+    match = re.search(
+        rf"CREATE TABLE IF NOT EXISTS {table} \((.*?)\n        \)",
+        schema_text,
+        re.S,
+    )
+    if match is None:
+        raise AssertionError(f"missing CREATE TABLE for {table}")
+    return match.group(1)
 
 
 class PostgresSchemaTests(unittest.TestCase):
@@ -90,6 +118,41 @@ class PostgresSchemaTests(unittest.TestCase):
         self.assertIn("CREATE TABLE IF NOT EXISTS firmware_releases", schema_text)
         self.assertIn("UNIQUE(board_type, board_variant, version)", schema_text)
         self.assertIn("idx_firmware_releases_latest", schema_text)
+
+    def test_a1_claim_tables_have_fencing_columns(self):
+        schema_text = build_postgres_schema_text(vector_dimension=1024)
+
+        for table in A1_CLAIM_TABLES:
+            block = _table_block(schema_text, table)
+            for column in A1_FENCING_COLUMNS:
+                self.assertIn(column, block, f"{table} missing {column}")
+
+    def test_a1_alembic_style_incremental_alters_exist(self):
+        statements = build_postgres_schema_sql(vector_dimension=1024)
+
+        for table in A1_CLAIM_TABLES:
+            for column in A1_FENCING_COLUMNS:
+                expected = f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column.split(' ')[0]}"
+                self.assertTrue(
+                    any(statement.startswith(expected) for statement in statements),
+                    f"missing incremental alter: {expected}",
+                )
+
+    def test_outbound_deliveries_allows_unknown_status(self):
+        block = _table_block(
+            build_postgres_schema_text(vector_dimension=1024),
+            "outbound_deliveries",
+        )
+
+        self.assertIn("'delivered', 'unknown', 'retry'", block)
+
+    def test_schema_contains_a1_migration_registry(self):
+        schema_text = build_postgres_schema_text(vector_dimension=1024)
+
+        self.assertIn("CREATE TABLE IF NOT EXISTS schema_migrations", schema_text)
+        self.assertIn("version TEXT PRIMARY KEY", schema_text)
+        self.assertEqual(A1_MIGRATION_VERSION, "a1_fencing_counters_v1")
+        self.assertEqual(A1_MIGRATION_IN_PROGRESS, "a1_fencing_counters_v1_in_progress")
 
 
 if __name__ == "__main__":

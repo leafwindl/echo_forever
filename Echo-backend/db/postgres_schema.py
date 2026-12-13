@@ -4,14 +4,215 @@ from shared.config import settings
 
 from db.postgres_connection import transaction
 
+A1_MIGRATION_VERSION = "a1_fencing_counters_v1"
+A1_MIGRATION_IN_PROGRESS = "a1_fencing_counters_v1_in_progress"
+A1_CLAIM_TABLES = ("chat_turn_jobs", "proactive_chat_jobs", "outbound_deliveries")
+A1_REQUIRED_COLUMNS = (
+    "lease_generation",
+    "recovery_count",
+    "max_recoveries",
+    "legacy_status",
+    "legacy_claim_count",
+    "counter_migration_version",
+    "attempt_count_known",
+)
+A1_COLUMN_TYPES = {
+    "lease_generation": "bigint",
+    "recovery_count": "integer",
+    "max_recoveries": "integer",
+    "legacy_status": "character varying",
+    "legacy_claim_count": "integer",
+    "counter_migration_version": "smallint",
+    "attempt_count_known": "boolean",
+}
+# 新库初始化只允许发生在完全空白库上：出现任意 Echo 业务表即视为旧库。
+ECHO_BUSINESS_TABLES = ("users", "conversations", "chat_messages", "agent_runs")
+
+
+class SchemaStartupError(RuntimeError):
+    """数据库 schema 状态不允许当前代码启动。"""
+
+
+class MigrationInProgressError(SchemaStartupError):
+    """A1 迁移窗口未结束，必须禁止应用/Worker 启动。"""
+
+
+class MigrationRequiredError(SchemaStartupError):
+    """旧库尚未完成 A1 迁移，禁止靠启动期 DDL 绕过迁移与备份。"""
+
+
+class SchemaStructureMismatchError(SchemaStartupError):
+    """完成标记存在，但三张 claim 表的结构与该标记不符。"""
+
+
+def _relation_exists(cursor, name: str) -> bool:
+    cursor.execute("SELECT to_regclass(%s) IS NOT NULL AS present", (name,))
+    row = cursor.fetchone()
+    if row is None:
+        return False
+    return bool(row["present"] if isinstance(row, dict) else row[0])
+
+
+def _column_types(cursor, table: str) -> dict[str, str]:
+    cursor.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = %s",
+        (table,),
+    )
+    result: dict[str, str] = {}
+    for row in cursor.fetchall():
+        name = row["column_name"] if isinstance(row, dict) else row[0]
+        data_type = row["data_type"] if isinstance(row, dict) else row[1]
+        result[str(name)] = str(data_type)
+    return result
+
+
+def _outbound_status_check_definitions(cursor) -> list[str]:
+    cursor.execute(
+        """
+        SELECT pg_get_constraintdef(c.oid) AS definition
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'outbound_deliveries'
+          AND c.contype = 'c'
+          AND position('status' in pg_get_constraintdef(c.oid)) > 0
+        """
+    )
+    return [
+        str(row["definition"] if isinstance(row, dict) else row[0])
+        for row in cursor.fetchall()
+    ]
+
+
+def _validate_migrated_structure(cursor) -> None:
+    """完成标记存在时只读校验结构；不执行任何 DDL。"""
+    for table in A1_CLAIM_TABLES:
+        if not _relation_exists(cursor, table):
+            raise SchemaStructureMismatchError(
+                f"A1 完成标记存在，但缺少 claim 表 {table}；"
+                "拒绝启动，请核对迁移产物与登记标记。"
+            )
+        actual_types = _column_types(cursor, table)
+        missing = [
+            column for column in A1_REQUIRED_COLUMNS if column not in actual_types
+        ]
+        if missing:
+            raise SchemaStructureMismatchError(
+                f"A1 完成标记存在，但 {table} 缺少列 {missing}；拒绝启动。"
+            )
+        mismatched = [
+            f"{column}({actual_types[column]} != {expected})"
+            for column, expected in A1_COLUMN_TYPES.items()
+            if actual_types.get(column) != expected
+        ]
+        if mismatched:
+            raise SchemaStructureMismatchError(
+                f"A1 完成标记存在，但 {table} 列类型不符：{mismatched}；拒绝启动。"
+            )
+
+    definitions = _outbound_status_check_definitions(cursor)
+    if not definitions:
+        raise SchemaStructureMismatchError(
+            "A1 完成标记存在，但 outbound_deliveries 缺少 status CHECK；拒绝启动。"
+        )
+    if any("'unknown'" not in definition for definition in definitions):
+        raise SchemaStructureMismatchError(
+            "A1 完成标记存在，但 outbound_deliveries 的 status CHECK 未允许 'unknown'；"
+            "拒绝启动，请先完成迁移中的 CHECK 扩展。"
+        )
+
+
+def prepare_schema_startup(cursor) -> str:
+    """启动前只读预检，返回 ``new_database`` 或 ``migrated``。
+
+    规则（A1 迁移纪律）：
+    - 三张 claim 表都不存在、且没有任何 Echo 业务表 → 全新库，允许初始化并写 A1 标记；
+    - 三张 claim 表都不存在、但存在任意 Echo 业务表 → 旧库，拒绝（不得按新库初始化）；
+    - 旧库（claim 表存在）但没有 schema_migrations → 拒绝，必须先跑迁移；
+    - 存在 ``_in_progress`` → 拒绝（迁移窗口未结束）；
+    - 无 A1 完成标记 → 拒绝；
+    - 有完成标记 → 先只读校验三表、七列类型与 outbound status CHECK；
+      结构不符抛 ``SchemaStructureMismatchError``，通过后才允许启动。
+    """
+    claim_tables = {name: _relation_exists(cursor, name) for name in A1_CLAIM_TABLES}
+    registry_exists = _relation_exists(cursor, "schema_migrations")
+
+    if not any(claim_tables.values()):
+        business_tables = [
+            name for name in ECHO_BUSINESS_TABLES if _relation_exists(cursor, name)
+        ]
+        if business_tables:
+            raise MigrationRequiredError(
+                "检测到 Echo 业务表但没有 claim 型表："
+                f"{business_tables}；拒绝按新库自动初始化，请先停服核对并执行迁移。"
+            )
+        if registry_exists:
+            cursor.execute("SELECT count(*) AS total FROM schema_migrations")
+            row = cursor.fetchone()
+            total = int(row["total"] if isinstance(row, dict) else row[0])
+            if total > 0:
+                raise MigrationRequiredError(
+                    "schema_migrations 已有记录但 claim 型表不存在；拒绝自动初始化，请核对数据库。"
+                )
+        return "new_database"
+
+    if not registry_exists:
+        raise MigrationRequiredError(
+            "检测到旧数据库结构但没有 schema_migrations；请先停服并执行 A1 迁移脚本，"
+            "禁止用应用启动期 DDL 绕过迁移与备份流程。"
+        )
+
+    cursor.execute(
+        "SELECT version FROM schema_migrations WHERE version IN (%s, %s)",
+        (A1_MIGRATION_VERSION, A1_MIGRATION_IN_PROGRESS),
+    )
+    versions = {
+        str(row["version"] if isinstance(row, dict) else row[0])
+        for row in cursor.fetchall()
+    }
+    if A1_MIGRATION_IN_PROGRESS in versions:
+        raise MigrationInProgressError(
+            "A1 迁移正在进行（a1_fencing_counters_v1_in_progress）；"
+            "禁止启动应用或 Worker。"
+        )
+    if A1_MIGRATION_VERSION in versions:
+        _validate_migrated_structure(cursor)
+        return "migrated"
+    raise MigrationRequiredError(
+        "未找到 A1 完成标记 a1_fencing_counters_v1；请先执行迁移脚本，禁止启动 Worker。"
+    )
+
+
 def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
     """Build PostgreSQL + pgvector schema statements for the migration target."""
     dimension = vector_dimension or settings.embedding_vector_dimension
     if dimension <= 0:
         raise ValueError("Embedding vector dimension must be positive")
 
+    # A1 fencing：三张 claim 型表的租约代次、恢复计数与迁移辅助列。
+    # CREATE TABLE 已含这些列；已迁移旧库靠这里幂等补列（仅完成标记存在时才会执行）。
+    a1_fencing_statements = [
+        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column}"
+        for table in A1_CLAIM_TABLES
+        for column in (
+            "lease_generation BIGINT NOT NULL DEFAULT 0",
+            "recovery_count INTEGER NOT NULL DEFAULT 0",
+            "max_recoveries INTEGER NOT NULL DEFAULT 5",
+            "legacy_status VARCHAR(24)",
+            "legacy_claim_count INTEGER NOT NULL DEFAULT 0",
+            "counter_migration_version SMALLINT NOT NULL DEFAULT 0",
+            "attempt_count_known BOOLEAN NOT NULL DEFAULT FALSE",
+        )
+    ]
+
     return [
         "CREATE EXTENSION IF NOT EXISTS vector",
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
         """
         CREATE TABLE IF NOT EXISTS users (
             id BIGSERIAL PRIMARY KEY,
@@ -687,9 +888,16 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
             channel VARCHAR(24) NOT NULL,
             reply_group_id TEXT NOT NULL,
             status VARCHAR(16) NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending', 'sending', 'delivered', 'retry', 'failed')),
+                CHECK (status IN ('pending', 'sending', 'delivered', 'unknown', 'retry', 'failed')),
             attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
             max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+            lease_generation BIGINT NOT NULL DEFAULT 0,
+            recovery_count INTEGER NOT NULL DEFAULT 0,
+            max_recoveries INTEGER NOT NULL DEFAULT 5 CHECK (max_recoveries > 0),
+            legacy_status VARCHAR(24),
+            legacy_claim_count INTEGER NOT NULL DEFAULT 0,
+            counter_migration_version SMALLINT NOT NULL DEFAULT 0,
+            attempt_count_known BOOLEAN NOT NULL DEFAULT FALSE,
             next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             lease_expires_at TIMESTAMPTZ,
             last_error TEXT,
@@ -724,6 +932,13 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
             collect_deadline TIMESTAMPTZ NOT NULL,
             attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
             max_attempts INTEGER NOT NULL DEFAULT 2 CHECK (max_attempts > 0),
+            lease_generation BIGINT NOT NULL DEFAULT 0,
+            recovery_count INTEGER NOT NULL DEFAULT 0,
+            max_recoveries INTEGER NOT NULL DEFAULT 5 CHECK (max_recoveries > 0),
+            legacy_status VARCHAR(24),
+            legacy_claim_count INTEGER NOT NULL DEFAULT 0,
+            counter_migration_version SMALLINT NOT NULL DEFAULT 0,
+            attempt_count_known BOOLEAN NOT NULL DEFAULT FALSE,
             agent_run_id TEXT,
             reply_group_id TEXT,
             error_code TEXT,
@@ -796,6 +1011,13 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
                 CHECK (status IN ('pending', 'running', 'succeeded', 'retry_wait', 'failed', 'suppressed', 'missed')),
             attempt_count INTEGER NOT NULL DEFAULT 0,
             max_attempts INTEGER NOT NULL DEFAULT 2,
+            lease_generation BIGINT NOT NULL DEFAULT 0,
+            recovery_count INTEGER NOT NULL DEFAULT 0,
+            max_recoveries INTEGER NOT NULL DEFAULT 5,
+            legacy_status VARCHAR(24),
+            legacy_claim_count INTEGER NOT NULL DEFAULT 0,
+            counter_migration_version SMALLINT NOT NULL DEFAULT 0,
+            attempt_count_known BOOLEAN NOT NULL DEFAULT FALSE,
             lease_expires_at TIMESTAMPTZ,
             error_code TEXT,
             message_id TEXT,
@@ -1421,6 +1643,7 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
             "CREATE INDEX IF NOT EXISTS idx_proactive_chat_jobs_run "
             "ON proactive_chat_jobs(agent_run_id)"
         ),
+        *a1_fencing_statements,
     ]
 
 
@@ -1431,8 +1654,23 @@ def build_postgres_schema_text(vector_dimension: int | None = None) -> str:
     )
 
 
-def init_db() -> None:
-    """Initialize the PostgreSQL + pgvector schema."""
-    with transaction() as conn, conn.cursor() as cursor:
-        for statement in build_postgres_schema_sql():
+def init_db(
+    database_url: str | None = None,
+    vector_dimension: int | None = None,
+) -> None:
+    """Initialize the PostgreSQL + pgvector schema.
+
+    A1 门禁：全新库直接初始化并写完成标记；旧库必须先完成迁移，
+    否则抛 ``MigrationRequiredError``；迁移窗口内抛 ``MigrationInProgressError``。
+    预检发生在任何 DDL 之前，旧库不会因进程启动而被自动改表。
+    """
+    with transaction(database_url) as conn, conn.cursor() as cursor:
+        mode = prepare_schema_startup(cursor)
+        for statement in build_postgres_schema_sql(vector_dimension):
             cursor.execute(statement)
+        if mode == "new_database":
+            cursor.execute(
+                "INSERT INTO schema_migrations (version) VALUES (%s) "
+                "ON CONFLICT (version) DO NOTHING",
+                (A1_MIGRATION_VERSION,),
+            )

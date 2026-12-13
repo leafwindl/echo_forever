@@ -170,4 +170,41 @@
 
 ---
 
+## 五、A1 实施
+
+### 5.1 A1-1 Schema 与启动门禁（2026-12-13）
+
+用户批准 A1 并追加 P0：新代码启动必须确认迁移完成标记；旧库不得被启动期自动 DDL 绕过迁移与备份。
+
+| 项 | 实施 |
+| --- | --- |
+| 三张 claim 表 | 各 +7 列：`lease_generation`、`recovery_count`、`max_recoveries`、`legacy_status`、`legacy_claim_count`、`counter_migration_version`、`attempt_count_known`；`attempt_count` 语义变更（本轮仅结构） |
+| `outbound_deliveries` | 建表 CHECK 允许 `unknown`（为迁移收敛 `sending→unknown` 铺路） |
+| 迁移登记 | `schema_migrations(version, applied_at)`；常量 `a1_fencing_counters_v1` / `a1_fencing_counters_v1_in_progress` |
+| 启动预检 | 全新库 → 初始化并写完成标记；旧库无登记 → `MigrationRequiredError`；`_in_progress` → `MigrationInProgressError`；已迁移 → 幂等放行。预检先于任何 DDL |
+| 旧库保护 | 旧库未迁移时启动不会补列、不会创建登记表；`init_db` 拒绝 |
+| 新库路径 | `init_db()` 直接建新结构并写标记；`scripts/init_postgres_schema.py` 改走同一门禁，只用于全新库 |
+| 启动失败 | `main.lifespan` 捕获 `SchemaStartupError`，记录可读错误后拒绝启动 |
+
+验证：`test_postgres_schema.py` 12 项、`test_a1_schema_startup.py` 7 项（临时隔离库）全过；A4 集成 35 项通过；chat/proactive/agent 相关 127 项通过；架构检查 passed。
+
+**未做**：迁移脚本与演练（A1-2）；仓储/Worker 的 generation/租约改造（A1-3 起）。
+
+### 5.2 A1-1 审查修复（2026-12-13）
+
+独立审查判 FAIL，两条 P1 均为启动门禁误判：
+
+| 项 | 误判 | 修复 |
+| --- | --- | --- |
+| P1-A | 三张 claim 表都不存在时只查登记表记录；已有 `users` 数据、尚未引入 claim 表的历史库被判为 `new_database`，会执行初始化 DDL 并写 A1 标记 | 新库初始化仅允许在完全空白库：无 claim 表且无 `users`/`conversations`/`chat_messages`/`agent_runs`；有业务表 → `MigrationRequiredError` |
+| P1-B | 存在完成标记即返回 `migrated`，不校验结构；缺表、缺列或旧 5 态投递约束仍会启动并执行 DDL | `migrated` 分支只读校验：三表存在、七列类型匹配、`outbound_deliveries` 的 status CHECK 允许 `unknown`；不符抛 `SchemaStructureMismatchError` |
+
+新增测试：`test_a1_schema_startup.py` 由 7 项增至 12 项（业务表旧库拒绝、缺表、缺列、列类型错、旧 CHECK 五种结构不符均拒绝）。定点复验覆盖审查者的两条复现路径。
+
+验证：Schema/门禁 24 项、A4 集成 35 项、相关 8 文件合计 231 项通过；架构 passed；ruff 新增行通过。
+
+**未做**：迁移脚本与演练（A1-2）。
+
+---
+
 *本记录只追加进度与决策，不修改已冻结的架构文档。*

@@ -1,5 +1,5 @@
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Iterator
 
 from shared.config import settings
 
@@ -14,17 +14,20 @@ def get_database_url() -> str:
 
 
 @contextmanager
-def get_connection() -> Iterator:
+def get_connection(database_url: str | None = None) -> Iterator:
     import psycopg
     from psycopg.rows import dict_row
 
-    with psycopg.connect(get_database_url(), row_factory=dict_row) as conn:
+    with psycopg.connect(
+        database_url or get_database_url(),
+        row_factory=dict_row,
+    ) as conn:
         yield conn
 
 
 @contextmanager
-def transaction() -> Iterator:
-    with get_connection() as conn:
+def transaction(database_url: str | None = None) -> Iterator:
+    with get_connection(database_url) as conn:
         try:
             yield conn
             conn.commit()
