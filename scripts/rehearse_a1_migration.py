@@ -32,7 +32,10 @@ from db.a1_fencing_counters import (  # noqa: E402
     run_rollback,
     verify,
 )
-from db.postgres_schema import A1_MIGRATION_VERSION  # noqa: E402
+from db.postgres_schema import (  # noqa: E402
+    A1_MIGRATION_VERSION,
+    SchemaStructureMismatchError,
+)
 
 ALLOWED_DBNAME_PREFIXES = ("a1_test", "echo_a1_test")
 
@@ -217,6 +220,7 @@ class Rehearsal:
         self._record("rollback_after_converge", self._scenario_rollback_after_converge)
         self._record("duplicate_schedule", self._scenario_duplicate_schedule)
         self._record("new_code_rollback_gate", self._scenario_new_code_rollback_gate)
+        self._record("row_count_drift", self._scenario_row_count_drift)
         self._record("valid_lease", self._scenario_valid_lease)
         self._record("new_code_gate", self._scenario_new_code_gate)
         return {
@@ -430,6 +434,46 @@ class Rehearsal:
                 assert tuple(row) == (2, 0), row
                 return {"blocked": True, "new_code_row_unchanged": list(row)}
             raise AssertionError("new-code rows did not block rollback")
+        finally:
+            self._drop(url)
+
+    def _scenario_row_count_drift(self) -> dict:
+        url = self._prepare()
+        try:
+            try:
+                self._migrate(url, stop_after="converge")
+            except MigrationStopped:
+                stopped = True
+            else:
+                stopped = False
+            if not stopped:
+                raise AssertionError("converge did not stop")
+            baseline = self._fetch(
+                url,
+                "SELECT state_value FROM a1_migration_state "
+                "WHERE state_key = 'a1_fencing_counters_v1_row_baseline'",
+            )
+            assert baseline, "persisted row baseline missing"
+            with psycopg.connect(url) as conn:
+                conn.execute(
+                    "DELETE FROM chat_turn_jobs WHERE turn_id = 'turn_failed'"
+                )
+            outcomes = []
+            for _ in range(2):
+                try:
+                    self._migrate(url)
+                except SchemaStructureMismatchError:
+                    outcomes.append("rejected")
+                else:
+                    outcomes.append("accepted")
+            versions = self._versions(url)
+            assert outcomes == ["rejected", "rejected"], outcomes
+            assert A1_MIGRATION_VERSION not in versions, versions
+            return {
+                "persisted_baseline": baseline[0][0],
+                "outcomes": outcomes,
+                "completion_marker": sorted(versions),
+            }
         finally:
             self._drop(url)
 

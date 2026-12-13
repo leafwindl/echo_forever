@@ -16,16 +16,16 @@ import os
 import threading
 import unittest
 import uuid
+from unittest import mock
 
 import psycopg
+from db import a1_fencing_counters as migration_module
 from db.a1_fencing_counters import (
     MIGRATION_LOCK_KEY,
     MigrationBlocked,
     MigrationDrainTimeout,
     MigrationError,
-    MigrationStats,
     MigrationStopped,
-    _stage_verify_and_mark,
     migration_in_progress,
     run_migration,
     run_rollback,
@@ -383,6 +383,9 @@ class RollbackTests(_MigrationTestCase):
         self.assertIsNotNone(lease)
         self.assertFalse(migration_in_progress(self.url))
         self.assertEqual(self._versions(), set())
+        self.assertEqual(
+            self._fetch_one("SELECT count(*) FROM a1_migration_state")[0], 0
+        )
 
         # 回滚后可重新完整迁移。
         self._migrate()
@@ -541,24 +544,45 @@ class PreflightTests(_MigrationTestCase):
         self.assertNotEqual(rows[0][2], rows[1][2])
         self.assertTrue(verify(self.url)["ok"])
 
-    def test_verify_rejects_row_count_drift_before_mark(self):
+    def test_row_count_drift_within_first_run_is_rejected(self):
+        original = migration_module._stage_converge
+
+        def converge_and_delete(url, stats):
+            original(url, stats)
+            with psycopg.connect(url) as conn:
+                conn.execute(
+                    "DELETE FROM chat_turn_jobs WHERE turn_id = 'turn_failed'"
+                )
+
+        with (
+            mock.patch.object(
+                migration_module, "_stage_converge", converge_and_delete
+            ),
+            self.assertRaises(SchemaStructureMismatchError),
+        ):
+            self._migrate()
+
+        self.assertNotIn(A1_MIGRATION_VERSION, self._versions())
+        self.assertTrue(migration_in_progress(self.url))
+
+    def test_row_count_drift_blocks_marker_on_first_run_and_retry(self):
         with self.assertRaises(MigrationStopped):
             self._migrate(stop_after="converge")
+
+        baseline = self._fetch_one(
+            "SELECT state_value FROM a1_migration_state "
+            "WHERE state_key = 'a1_fencing_counters_v1_row_baseline'"
+        )
+        self.assertIsNotNone(baseline)
 
         with psycopg.connect(self.url) as conn:
             conn.execute("DELETE FROM chat_turn_jobs WHERE turn_id = 'turn_failed'")
 
-        stats = MigrationStats(
-            row_counts={
-                "chat_turn_jobs": len(CHAT_ROWS),
-                "proactive_chat_jobs": len(PROACTIVE_ROWS),
-                "outbound_deliveries": len(OUTBOUND_ROWS),
-            }
-        )
-        with self.assertRaises(SchemaStructureMismatchError):
-            _stage_verify_and_mark(self.url, stats)
-
-        self.assertNotIn(A1_MIGRATION_VERSION, self._versions())
+        for _ in range(2):
+            with self.assertRaises(SchemaStructureMismatchError):
+                self._migrate()
+            self.assertNotIn(A1_MIGRATION_VERSION, self._versions())
+            self.assertTrue(migration_in_progress(self.url))
 
 
 if __name__ == "__main__":

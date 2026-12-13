@@ -1,6 +1,6 @@
 # A1 迁移隔离演练证据
 
-- 生成时间：2026-12-13T13:02:40.546824+00:00
+- 生成时间：2026-12-13T13:16:38.275027+00:00
 - 隔离实例：`user=echo password=*** dbname=echo_a1_test host=127.0.0.1 port=55433`
 - 总体结果：PASS
 
@@ -15,6 +15,7 @@
 | rollback_after_converge | PASS | {"restored": {"chat_turn_jobs": ["running", true, true], "proactive_chat_jobs": ["running", true, true]}} |
 | duplicate_schedule | PASS | {"statuses": ["retry_wait", "retry_wait"], "scheduled_for_distinct": true} |
 | new_code_rollback_gate | PASS | {"blocked": true, "new_code_row_unchanged": [2, 0]} |
+| row_count_drift | PASS | {"persisted_baseline": {"chat_turn_jobs": 5, "outbound_deliveries": 4, "proactive_chat_jobs": 4}, "outcomes": ["rejected", "rejected"], "completion_marker": ["a1_fencing_counters_v1_in_progress"]} |
 | valid_lease | PASS | {"blocked": true, "attempt_count_unchanged": 3, "in_progress_marker": true} |
 | new_code_gate | PASS | {"blocked": true, "reason": "new-code rows present"} |
 

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -46,6 +47,9 @@ REHEARSAL_DATABASE_PREFIXES = ("a1_test", "echo_a1_test")
 DRAIN_POLL_SECONDS = 2.0
 # 会话级 advisory lock：迁移与回滚互斥，防止 verify 与 mark_done 之间被回滚插入。
 MIGRATION_LOCK_KEY = 0x41314645
+# 迁移工具内部状态：首次进入窗口时持久化行数基线，续跑复用，防止重跑洗掉缺行。
+MIGRATION_STATE_TABLE = "a1_migration_state"
+ROW_BASELINE_KEY = "a1_fencing_counters_v1_row_baseline"
 
 A1_COLUMN_DDL = (
     "lease_generation BIGINT NOT NULL DEFAULT 0",
@@ -158,7 +162,7 @@ def _table_count(cursor, table: str) -> int:
     return int(row[0]) if row else 0
 
 
-def _ensure_registry(database_url: str) -> None:
+def _ensure_registry_and_state(database_url: str) -> None:
     with _connect(database_url) as conn, conn.cursor() as cursor:
         cursor.execute(
             """
@@ -168,6 +172,46 @@ def _ensure_registry(database_url: str) -> None:
             )
             """
         )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS a1_migration_state (
+                state_key TEXT PRIMARY KEY,
+                state_value JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+
+
+def _load_row_baseline(cursor) -> dict[str, int] | None:
+    cursor.execute(
+        "SELECT state_value FROM a1_migration_state WHERE state_key = %s",
+        (ROW_BASELINE_KEY,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    value = row["state_value"] if isinstance(row, dict) else row[0]
+    if isinstance(value, str):
+        value = json.loads(value)
+    return {str(key): int(count) for key, count in dict(value).items()}
+
+
+def _save_row_baseline(cursor, counts: dict[str, int]) -> None:
+    cursor.execute(
+        "INSERT INTO a1_migration_state (state_key, state_value, updated_at) "
+        "VALUES (%s, %s::jsonb, NOW()) "
+        "ON CONFLICT (state_key) DO UPDATE "
+        "SET state_value = EXCLUDED.state_value, updated_at = NOW()",
+        (ROW_BASELINE_KEY, json.dumps(counts, ensure_ascii=False)),
+    )
+
+
+def _delete_row_baseline(cursor) -> None:
+    cursor.execute(
+        "DELETE FROM a1_migration_state WHERE state_key = %s",
+        (ROW_BASELINE_KEY,),
+    )
 
 
 def _in_flight_counts(database_url: str) -> tuple[int, int]:
@@ -238,7 +282,7 @@ def _preflight(
             "迁移要求先停止整个后端服务（API + worker），"
             "并显式传入 --confirm-service-stopped。"
         )
-    _ensure_registry(database_url)
+    _ensure_registry_and_state(database_url)
     with _connect(database_url) as conn, conn.cursor() as cursor:
         for table in A1_CLAIM_TABLES:
             if not _table_exists(cursor, table):
@@ -249,12 +293,23 @@ def _preflight(
             stats.mode = "already_migrated"
             stats.drained = True
             return True
-        if not _has_version(cursor, A1_MIGRATION_IN_PROGRESS):
+        if _has_version(cursor, A1_MIGRATION_IN_PROGRESS):
+            baseline = _load_row_baseline(cursor)
+            if baseline is None:
+                raise MigrationError(
+                    "迁移窗口已存在但缺少持久化行数基线；拒绝续跑，请人工核对数据。"
+                )
+            stats.row_counts = baseline
+        else:
+            baseline = {
+                table: _table_count(cursor, table) for table in A1_CLAIM_TABLES
+            }
             cursor.execute(
                 "INSERT INTO schema_migrations (version) VALUES (%s)",
                 (A1_MIGRATION_IN_PROGRESS,),
             )
-        stats.row_counts = {table: _table_count(cursor, table) for table in A1_CLAIM_TABLES}
+            _save_row_baseline(cursor, baseline)
+            stats.row_counts = baseline
     return False
 
 
@@ -519,6 +574,7 @@ def _stage_verify_and_mark(
             "DELETE FROM schema_migrations WHERE version = %s",
             (A1_MIGRATION_IN_PROGRESS,),
         )
+        _delete_row_baseline(cursor)
         cursor.execute(
             "INSERT INTO schema_migrations (version) VALUES (%s) "
             "ON CONFLICT (version) DO NOTHING",
@@ -680,6 +736,8 @@ def run_rollback(
             "DELETE FROM schema_migrations WHERE version = %s",
             (A1_MIGRATION_IN_PROGRESS,),
         )
+        if _table_exists(cursor, MIGRATION_STATE_TABLE):
+            _delete_row_baseline(cursor)
     return stats
 
 
