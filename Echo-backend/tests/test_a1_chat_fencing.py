@@ -358,6 +358,82 @@ class LockWaitLeaseTests(_FencingTestCase):
             holder.close()
 
 
+class SingleUpdateLockWaitTests(_FencingTestCase):
+    """单条回写也必须先锁行再校验：锁等待跨过租约到期点后必须拒绝。"""
+
+    def _run_with_held_lock(self, lock_sql, lock_params, action) -> object:
+        holder = psycopg.connect(self.url)
+        try:
+            with holder.cursor() as cursor:
+                cursor.execute(lock_sql, lock_params)
+            result: dict = {}
+
+            def worker() -> None:
+                result["value"] = action()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            time.sleep(1.2)
+            holder.commit()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            return result.get("value")
+        finally:
+            holder.close()
+
+    def test_fail_turn_rejects_when_lease_expires_during_lock_wait(self):
+        self._insert_turn("turn_fail_lock")
+        turn = self.repo.claim_due_turn(1, "run_fail_lock")
+        self.assertIsNotNone(turn)
+
+        value = self._run_with_held_lock(
+            "SELECT 1 FROM chat_turn_jobs WHERE turn_id = %s FOR UPDATE",
+            ("turn_fail_lock",),
+            lambda: self.repo.fail_turn(
+                "turn_fail_lock", "late", turn.lease_generation
+            ),
+        )
+
+        self.assertFalse(value)
+        row = self._row("turn_fail_lock")
+        self.assertEqual(row["status"], "running")
+        self.assertEqual(row["attempt_count"], 0)
+
+    def test_reschedule_turn_rejects_when_lease_expires_during_lock_wait(self):
+        self._insert_turn("turn_resched_lock")
+        turn = self.repo.claim_due_turn(1, "run_resched_lock")
+        self.assertIsNotNone(turn)
+
+        value = self._run_with_held_lock(
+            "SELECT 1 FROM chat_turn_jobs WHERE turn_id = %s FOR UPDATE",
+            ("turn_resched_lock",),
+            lambda: self.repo.reschedule_turn(
+                "turn_resched_lock", 250, turn.lease_generation
+            ),
+        )
+
+        self.assertFalse(value)
+        self.assertEqual(self._row("turn_resched_lock")["status"], "running")
+
+    def test_delivery_delivered_rejects_when_lease_expires_during_lock_wait(self):
+        self._insert_delivery("dlv_lock", turn_id="turn_dlv_lock")
+        delivery = self.repo.claim_delivery(1)
+        self.assertIsNotNone(delivery)
+
+        value = self._run_with_held_lock(
+            "SELECT 1 FROM outbound_deliveries WHERE delivery_id = %s FOR UPDATE",
+            ("dlv_lock",),
+            lambda: self.repo.mark_delivery_delivered(
+                "dlv_lock", int(delivery["lease_generation"])
+            ),
+        )
+
+        self.assertFalse(value)
+        row = self._delivery_row("dlv_lock")
+        self.assertEqual(row["status"], "sending")
+        self.assertEqual(row["attempt_count"], 0)
+
+
 class OutboxMigrationContractTests(_FencingTestCase):
     def test_completed_wechat_turn_inserts_migrated_outbound_row(self):
         self._insert_turn("turn_outbox", channel="wechat")

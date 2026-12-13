@@ -27,6 +27,14 @@ from features.chat.domain.entities import (
 from features.chat.infrastructure import postgres_repositories
 
 
+def _lease_is_live(row) -> bool:
+    """行锁已持有后的租约复核：数据库时钟与进程时钟都不得过期。"""
+    if not bool(row["lease_valid"]):
+        return False
+    lease_expires_at = row["lease_expires_at"]
+    return lease_expires_at is not None and lease_expires_at > datetime.now(UTC)
+
+
 class PostgresAsyncChatRepository:
     def accept_message(
         self,
@@ -301,15 +309,30 @@ class PostgresAsyncChatRepository:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM chat_turn_jobs
+                WHERE turn_id = %s
+                FOR UPDATE
+                """,
+                (turn_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "running"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
+            cursor.execute(
+                """
                 UPDATE chat_turn_jobs
                 SET agent_run_id = %s, updated_at = NOW()
                 WHERE turn_id = %s
-                  AND status = 'running'
-                  AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL
-                  AND lease_expires_at > clock_timestamp()
                 """,
-                (run_id, turn_id, max(int(lease_generation), 0)),
+                (run_id, turn_id),
             )
             return cursor.rowcount == 1
 
@@ -645,17 +668,34 @@ class PostgresAsyncChatRepository:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM outbound_deliveries
+                WHERE delivery_id = %s
+                FOR UPDATE
+                """,
+                (delivery_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "sending"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
+            cursor.execute(
+                """
                 UPDATE outbound_deliveries
                 SET status = 'delivered',
                     attempt_count = attempt_count + 1,
                     attempt_count_known = TRUE,
                     delivered_at = NOW(),
                     lease_expires_at = NULL, last_error = NULL, updated_at = NOW()
-                WHERE delivery_id = %s AND status = 'sending'
-                  AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
+                WHERE delivery_id = %s
                 """,
-                (delivery_id, max(int(lease_generation), 0)),
+                (delivery_id,),
             )
             return cursor.rowcount == 1
 
@@ -669,6 +709,25 @@ class PostgresAsyncChatRepository:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM outbound_deliveries
+                WHERE delivery_id = %s
+                FOR UPDATE
+                """,
+                (delivery_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "sending"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
+            cursor.execute(
+                """
                 UPDATE outbound_deliveries
                 SET attempt_count = attempt_count + 1,
                     attempt_count_known = TRUE,
@@ -678,22 +737,15 @@ class PostgresAsyncChatRepository:
                     END,
                     next_attempt_at = CASE
                         WHEN attempt_count + 1 < max_attempts
-                        THEN NOW() + (%s * INTERVAL '1 second')
+                        THEN clock_timestamp() + (%s * INTERVAL '1 second')
                         ELSE next_attempt_at
                     END,
                     lease_expires_at = NULL,
                     last_error = %s,
                     updated_at = NOW()
-                WHERE delivery_id = %s AND status = 'sending'
-                  AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
+                WHERE delivery_id = %s
                 """,
-                (
-                    delay_seconds,
-                    error_code[:200],
-                    delivery_id,
-                    max(int(lease_generation), 0),
-                ),
+                (delay_seconds, error_code[:200], delivery_id),
             )
             return cursor.rowcount == 1
 
@@ -749,24 +801,38 @@ class PostgresAsyncChatRepository:
         """回复已落库但渠道投递失败：保留内容，等后续重试投递。
 
         completed 行没有有效租约，接受 generation 校验即可；running 行仍要求
-        租约有效，避免过期未重领的旧 owner 写入。
+        租约有效。先锁行再校验，避免锁等待绕过租约约束。
         """
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM chat_turn_jobs
+                WHERE turn_id = %s
+                FOR UPDATE
+                """,
+                (turn_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+            ):
+                return False
+            if current["status"] == "running":
+                if not _lease_is_live(current):
+                    return False
+            elif current["status"] != "completed":
+                return False
+            cursor.execute(
+                """
                 UPDATE chat_turn_jobs
                 SET status = 'delivery_failed', error_code = %s, updated_at = NOW()
-                WHERE turn_id = %s AND lease_generation = %s
-                  AND (
-                    status = 'completed'
-                    OR (
-                      status = 'running'
-                      AND lease_expires_at IS NOT NULL
-                      AND lease_expires_at > clock_timestamp()
-                    )
-                  )
+                WHERE turn_id = %s
                 """,
-                (error_code[:120], turn_id, max(int(lease_generation), 0)),
+                (error_code[:120], turn_id),
             )
             return cursor.rowcount == 1
 
@@ -840,20 +906,59 @@ class PostgresAsyncChatRepository:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM chat_turn_jobs
+                WHERE turn_id = %s
+                FOR UPDATE
+                """,
+                (turn_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "running"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
+            cursor.execute(
+                """
                 UPDATE chat_turn_jobs
                 SET status = 'completed', error_code = NULL,
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
-                WHERE turn_id = %s AND status = 'running'
-                  AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
+                WHERE turn_id = %s
                 """,
-                (turn_id, max(int(lease_generation), 0)),
+                (turn_id,),
             )
             return cursor.rowcount == 1
 
     def fail_turn(self, turn_id: str, error_code: str, lease_generation: int) -> bool:
-        """只允许本次领取失败自己的 Turn；旧 Worker 迟到失败不得影响新领取。"""
+        """只允许本次领取失败自己的 Turn；旧 Worker 迟到失败不得影响新领取。
+
+        先锁行再校验，避免单条 UPDATE 在等行锁期间租约过期后仍提交。
+        """
         with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM chat_turn_jobs
+                WHERE turn_id = %s
+                FOR UPDATE
+                """,
+                (turn_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "running"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
             cursor.execute(
                 """
                 UPDATE chat_turn_jobs
@@ -861,11 +966,9 @@ class PostgresAsyncChatRepository:
                     attempt_count = attempt_count + 1,
                     attempt_count_known = TRUE,
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
-                WHERE turn_id = %s AND status = 'running'
-                  AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
+                WHERE turn_id = %s
                 """,
-                (error_code[:120], turn_id, max(int(lease_generation), 0)),
+                (error_code[:120], turn_id),
             )
             return cursor.rowcount == 1
 
@@ -874,16 +977,33 @@ class PostgresAsyncChatRepository:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM chat_turn_jobs
+                WHERE turn_id = %s
+                FOR UPDATE
+                """,
+                (turn_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "running"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
+            cursor.execute(
+                """
                 UPDATE chat_turn_jobs
                 SET status = 'queued',
                     collect_until = NOW() + (%s * INTERVAL '1 millisecond'),
                     lease_expires_at = NULL,
                     updated_at = NOW()
-                WHERE turn_id = %s AND status = 'running'
-                  AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
+                WHERE turn_id = %s
                 """,
-                (max(delay_ms, 0), turn_id, max(int(lease_generation), 0)),
+                (max(delay_ms, 0), turn_id),
             )
             return cursor.rowcount == 1
 

@@ -280,6 +280,20 @@
 
 **未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
 
+### 5.8 A1-3 二次审查修复（2026-12-13）
+
+复验 BLOCK：`fail_turn` / `reschedule_turn` / `mark_delivery_delivered` 的单条 UPDATE 在等行锁期间租约过期后仍提交；把谓词换成 `clock_timestamp()` 也不能保证在取得行锁后求值。
+
+| 项 | 修复 |
+| --- | --- |
+| 锁顺序 | 上述三个方法及同类 `bind_turn_run`、`mark_delivery_retry`、`mark_delivery_completed`、`mark_delivery_failed` 全部改为 `SELECT ... FOR UPDATE` → 校验状态/generation/租约 → `UPDATE`；UPDATE 只按主键写，不再依赖租约谓词 |
+| 租约复核 | 行锁取得后同时校验数据库 `clock_timestamp()` 与进程实际时钟；失败返回 False，原状态/计数不变 |
+| 复验测试 | 新增 3 项：持锁跨过租约到期点后 `fail_turn` / `reschedule_turn` / `mark_delivery_delivered` 均拒绝且计数不变；有效租约正常写入由既有用例覆盖 |
+
+验证：10 个相关测试文件 **269 项 passed**；架构 passed；ruff 新增行 passed。
+
+**未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*
