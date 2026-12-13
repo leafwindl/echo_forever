@@ -351,7 +351,8 @@ class ChatClaimBindingTests(_DatabaseTestCase):
         state = get_turn_owner_state(self.turn_id)
         self.assertEqual(state[0], "running")
         self.assertEqual(state[2], run_id)
-        self.assertEqual(claimed.attempt_count, 1)
+        self.assertEqual(claimed.lease_generation, 1)
+        self.assertEqual(claimed.attempt_count, 0)
 
     def test_reclaimed_turn_keeps_old_run_until_reaped(self):
         old_run = self._start(f"run_a4c_old_{uuid.uuid4().hex[:8]}")
@@ -367,7 +368,8 @@ class ChatClaimBindingTests(_DatabaseTestCase):
         new_run = f"run_a4c_new_{uuid.uuid4().hex[:8]}"
         claimed = self._claim(new_run)
         self.assertIsNotNone(claimed)
-        self.assertEqual(claimed.attempt_count, 2)
+        self.assertEqual(claimed.lease_generation, 2)
+        self.assertEqual(claimed.attempt_count, 0)
         self._start(new_run)
 
         self._reap()
@@ -492,7 +494,7 @@ class ChatClaimBindingTests(_DatabaseTestCase):
         new_run = f"run_a4c_newf_{uuid.uuid4().hex[:8]}"
         self._claim(new_run)
         self.assertFalse(
-            self.chat.fail_turn(self.turn_id, "old_worker", old_turn.attempt_count)
+            self.chat.fail_turn(self.turn_id, "old_worker", old_turn.lease_generation)
         )
         self.assertEqual(get_turn_owner_state(self.turn_id)[0], "running")
 
@@ -512,14 +514,18 @@ class ChatClaimBindingTests(_DatabaseTestCase):
         run_id = self._start(f"run_a4c_probe_{uuid.uuid4().hex[:8]}")
         claimed = self._claim(run_id)
         self.assertIsNone(
-            self.chat.turn_run_owner_state(self.turn_id, run_id, claimed.attempt_count)
+            self.chat.turn_run_owner_state(self.turn_id, run_id, claimed.lease_generation)
         )
         self.assertEqual(
-            self.chat.turn_run_owner_state(self.turn_id, "run_other", claimed.attempt_count),
+            self.chat.turn_run_owner_state(
+                self.turn_id, "run_other", claimed.lease_generation
+            ),
             "owner_reassigned",
         )
         self.assertEqual(
-            self.chat.turn_run_owner_state(self.turn_id, run_id, claimed.attempt_count + 1),
+            self.chat.turn_run_owner_state(
+                self.turn_id, run_id, claimed.lease_generation + 1
+            ),
             "owner_reassigned",
         )
 
@@ -720,10 +726,10 @@ class HangingToolCancellationTests(unittest.IsolatedAsyncioTestCase):
                     turn_id, user_id, conversation_id, channel, status,
                     input_first_message_id, input_last_message_id,
                     collect_until, collect_deadline, attempt_count,
-                    agent_run_id, lease_expires_at
+                    lease_generation, agent_run_id, lease_expires_at
                 ) VALUES (
                     %s, %s, 'conv_a4hang', 'app_chat', 'running', 1, 1,
-                    NOW(), NOW() + INTERVAL '10 seconds', 1, %s,
+                    NOW(), NOW() + INTERVAL '10 seconds', 1, 1, %s,
                     NOW() + INTERVAL '5 minutes'
                 )
                 """,

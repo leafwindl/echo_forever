@@ -249,6 +249,21 @@
 
 **未做**：Chat/Proactive/Outbound 仓储与 Worker 的 generation/租约回写改造（A1-3 起）；生产迁移。
 
+### 5.6 A1-3 Chat 全链路 Fencing（2026-12-13）
+
+| 项 | 实施 |
+| --- | --- |
+| claim | `claim_due_turn` 只 +`lease_generation`，不再 +`attempt_count`；领取条件加 `attempt_count<max_attempts AND recovery_count<max_recoveries`；先收敛耗尽 queued 行 |
+| 回收 | 租约过期只 +`recovery_count`（崩溃不消耗业务预算）；达 `max_recoveries` 落 `failed/recovery_exhausted` |
+| 回写 | `complete_turn` / `fail_turn` / `reschedule_turn` / `bind_turn_run` / `turn_run_owner_state` 全部改为 generation + 租约有效性 CAS；complete/fail +`attempt_count` 且 `attempt_count_known=TRUE`；让位不计数 |
+| 投递 | `claim_delivery` 只 +generation；delivered/retry/failed/completed 全部 +generation +租约 CAS；delivered/retry 在尝试结束时 +`attempt_count` |
+| worker | `process_turns` 传递 `turn.lease_generation` / `delivery["lease_generation"]`；A4 `claim_attempt` 参数名暂留、值改为 generation（A1-5 统一收口） |
+| 测试 | 新增 `test_a1_chat_fencing.py` 11 项（claim/owner/旧 generation/过期租约/崩溃恢复/恢复上限/业务失败/让位/投递）；A4 集成断言同步 |
+
+验证：10 个相关测试文件 **261 项 passed**；架构 passed；ruff 新增行 passed。
+
+**未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*

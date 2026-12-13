@@ -355,7 +355,7 @@ class FakeTurnRepository:
         turn, self.turn = self.turn, None
         return turn
 
-    def turn_run_owner_state(self, _turn_id, _run_id, _claim_attempt):
+    def turn_run_owner_state(self, _turn_id, _run_id, _lease_generation):
         return None
 
     def load_batch(self, _turn):
@@ -382,12 +382,14 @@ class FakeTurnRepository:
         queue = getattr(self, "delivery_queue", [])
         return queue.pop(0) if queue else None
 
-    def mark_delivery_delivered(self, delivery_id):
+    def mark_delivery_delivered(self, delivery_id, lease_generation):
         self.delivery_delivered_calls = getattr(self, "delivery_delivered_calls", [])
         self.delivery_delivered_calls.append(delivery_id)
         return True
 
-    def mark_delivery_retry(self, delivery_id, error_code, delay_seconds):
+    def mark_delivery_retry(
+        self, delivery_id, error_code, delay_seconds, lease_generation
+    ):
         self.delivery_retry_calls = getattr(self, "delivery_retry_calls", [])
         self.delivery_retry_calls.append((delivery_id, error_code, delay_seconds))
         return True
@@ -396,7 +398,7 @@ class FakeTurnRepository:
         del user_id, reply_group_id
         return getattr(self, "reply_group", None)
 
-    def mark_delivery_failed(self, turn_id, error_code):
+    def mark_delivery_failed(self, turn_id, error_code, lease_generation):
         self.delivery_failed_calls = getattr(self, "delivery_failed_calls", [])
         self.delivery_failed_calls.append((turn_id, error_code))
         return True
@@ -407,16 +409,16 @@ class FakeTurnRepository:
     def load_reply_group(self, _turn):
         return None
 
-    def mark_delivery_completed(self, turn_id):
+    def mark_delivery_completed(self, turn_id, lease_generation):
         self.delivery_completed_calls = getattr(self, "delivery_completed_calls", [])
         self.delivery_completed_calls.append(turn_id)
         return True
 
-    def fail_turn(self, turn_id, error_code, claim_attempt=None):
+    def fail_turn(self, turn_id, error_code, lease_generation=None):
         self.failed.append((turn_id, error_code))
         return True
 
-    def reschedule_turn(self, turn_id, delay_ms, claim_attempt=None):
+    def reschedule_turn(self, turn_id, delay_ms, lease_generation=None):
         self.rescheduled.append((turn_id, delay_ms))
         return True
 
@@ -469,6 +471,7 @@ def _turn_fixture(channel: str = "app_chat") -> ChatTurnJob:
         character_count=10,
         attempt_count=1,
         max_attempts=2,
+        lease_generation=1,
     )
 
 
@@ -584,6 +587,7 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
                 "status": "sending",
                 "attempt_count": 1,
                 "max_attempts": 5,
+                "lease_generation": 1,
             }
         ]
         repository.reply_group = repository.complete_turn(
@@ -649,7 +653,12 @@ class ChatStickerPersistenceTests(unittest.TestCase):
                 cursor = MagicMock()
                 cursor.__enter__.return_value = cursor
                 cursor.fetchone.side_effect = [
-                    {"status": "running", "attempt_count": 1, "agent_run_id": ""},
+                    {
+                        "status": "running",
+                        "lease_generation": 1,
+                        "agent_run_id": "",
+                        "lease_valid": True,
+                    },
                     *[{"created_at": datetime.now(UTC)} for _ in range(3)],
                 ]
                 cursor.rowcount = 1

@@ -51,7 +51,7 @@ class ProcessPendingChatTurns:
         if turn is None:
             return await self._deliver_once()
         if not self.request_guard.try_acquire(turn.user_id):
-            self.repository.reschedule_turn(turn.turn_id, 250, turn.attempt_count)
+            self.repository.reschedule_turn(turn.turn_id, 250, turn.lease_generation)
             return True
 
         await self._publish_app_event(
@@ -77,10 +77,10 @@ class ProcessPendingChatTurns:
                 owner_ref=turn.turn_id,
                 owner_kind="chat_turn",
                 run_id=run_id,
-                claim_attempt=turn.attempt_count,
+                claim_attempt=turn.lease_generation,
                 # 启动确认与运行期归属检查：队列行是唯一事实源。
                 owner_check=lambda: self.repository.turn_run_owner_state(
-                    turn.turn_id, run_id, turn.attempt_count
+                    turn.turn_id, run_id, turn.lease_generation
                 ),
             )
             elapsed_ms = int((time.perf_counter() - started_at) * 1000)
@@ -139,7 +139,7 @@ class ProcessPendingChatTurns:
             return True
         except Exception as exc:
             error_code = type(exc).__name__[:120]
-            self.repository.fail_turn(turn.turn_id, error_code, turn.attempt_count)
+            self.repository.fail_turn(turn.turn_id, error_code, turn.lease_generation)
             logger.exception("Queued chat turn failed turn_id=%s", turn.turn_id)
             await self._publish_app_event(
                 turn,
@@ -211,12 +211,15 @@ class ProcessPendingChatTurns:
         if delivery is None:
             return False
         delivery_id = str(delivery["delivery_id"])
+        lease_generation = int(delivery["lease_generation"])
         group = self.repository.load_reply_group_by_id(
             str(delivery["user_id"]),
             str(delivery["reply_group_id"]),
         )
         if group is None:
-            self.repository.mark_delivery_retry(delivery_id, "reply_group_missing", 30)
+            self.repository.mark_delivery_retry(
+                delivery_id, "reply_group_missing", 30, lease_generation
+            )
             logger.warning("Delivery reply group missing delivery_id=%s", delivery_id)
             return True
         ok = False
@@ -233,11 +236,11 @@ class ProcessPendingChatTurns:
             except Exception:
                 logger.warning("Delivery raised delivery_id=%s", delivery_id, exc_info=True)
         if ok:
-            self.repository.mark_delivery_delivered(delivery_id)
+            self.repository.mark_delivery_delivered(delivery_id, lease_generation)
             logger.info("Delivery succeeded delivery_id=%s", delivery_id)
         else:
             self.repository.mark_delivery_retry(
-                delivery_id, "channel_delivery_failed", 30
+                delivery_id, "channel_delivery_failed", 30, lease_generation
             )
             logger.warning("Delivery retry scheduled delivery_id=%s", delivery_id)
         return True

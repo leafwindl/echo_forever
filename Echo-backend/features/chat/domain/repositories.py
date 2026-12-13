@@ -91,7 +91,7 @@ class ChatTurnRepository(Protocol):
         self,
         turn_id: str,
         run_id: str,
-        claim_attempt: int,
+        lease_generation: int,
     ) -> str | None:
         """启动确认与运行期归属检查；None 表示仍有效。"""
         ...
@@ -109,27 +109,41 @@ class ChatTurnRepository(Protocol):
 
     def claim_delivery(self, lease_seconds: int) -> dict[str, object] | None: ...
 
-    def mark_delivery_delivered(self, delivery_id: str) -> bool: ...
+    def mark_delivery_delivered(
+        self, delivery_id: str, lease_generation: int
+    ) -> bool: ...
 
     def mark_delivery_retry(
-        self, delivery_id: str, error_code: str, delay_seconds: int
+        self,
+        delivery_id: str,
+        error_code: str,
+        delay_seconds: int,
+        lease_generation: int,
     ) -> bool: ...
 
     def load_reply_group_by_id(
         self, user_id: str, reply_group_id: str
     ) -> ChatReplyGroup | None: ...
 
-    def mark_delivery_failed(self, turn_id: str, error_code: str) -> bool: ...
+    def mark_delivery_failed(
+        self, turn_id: str, error_code: str, lease_generation: int
+    ) -> bool: ...
 
     def claim_delivery_retry_turn(self, lease_seconds: int) -> ChatTurnJob | None: ...
 
     def load_reply_group(self, turn: ChatTurnJob) -> ChatReplyGroup | None: ...
 
-    def mark_delivery_completed(self, turn_id: str) -> bool: ...
+    def mark_delivery_completed(
+        self, turn_id: str, lease_generation: int
+    ) -> bool: ...
 
-    def fail_turn(self, turn_id: str, error_code: str, claim_attempt: int) -> bool: ...
+    def fail_turn(
+        self, turn_id: str, error_code: str, lease_generation: int
+    ) -> bool: ...
 
-    def reschedule_turn(self, turn_id: str, delay_ms: int, claim_attempt: int) -> bool: ...
+    def reschedule_turn(
+        self, turn_id: str, delay_ms: int, lease_generation: int
+    ) -> bool: ...
 
     def has_running_turn(self, user_id: str, conversation_id: str) -> bool: ...
 

@@ -170,23 +170,43 @@ class PostgresAsyncChatRepository:
             )
 
     def claim_due_turn(self, lease_seconds: int, run_id: str) -> ChatTurnJob | None:
-        """原子领取：同一条 UPDATE 写入领取身份与 Run 归属。
+        """原子领取：同一条 UPDATE 写入租约代次与 Run 归属。
 
-        `run_id` 由 Worker 在 claim 前预生成；写入后，恢复器只凭队列行即可
-        判断"当前领取属于哪个 Run"，不需要任何绑定标记或时间窗。
+        A1：claim 只递增 ``lease_generation``，不再消耗业务 ``attempt_count``；
+        崩溃恢复由 ``recovery_count`` 单独预算，旧 Worker 的迟到回写由
+        generation + 租约有效性双重 CAS 拒绝。
         """
         with transaction() as conn, conn.cursor() as cursor:
+            # 1) 已耗尽但仍在可领取态的僵尸行收敛（防止永久 queued）。
+            cursor.execute(
+                """
+                UPDATE chat_turn_jobs
+                SET status = 'failed',
+                    error_code = CASE
+                        WHEN recovery_count >= max_recoveries THEN 'recovery_exhausted'
+                        ELSE 'attempt_exhausted'
+                    END,
+                    lease_expires_at = NULL,
+                    updated_at = NOW()
+                WHERE status = 'queued'
+                  AND (attempt_count >= max_attempts OR recovery_count >= max_recoveries)
+                """
+            )
+            # 2) 租约过期回收：崩溃不消耗业务尝试次数。
             cursor.execute(
                 """
                 UPDATE chat_turn_jobs
                 SET status = CASE
-                        WHEN attempt_count < max_attempts THEN 'queued'
-                        ELSE 'failed'
+                        WHEN recovery_count + 1 >= max_recoveries
+                          OR attempt_count >= max_attempts THEN 'failed'
+                        ELSE 'queued'
                     END,
                     error_code = CASE
-                        WHEN attempt_count < max_attempts THEN NULL
+                        WHEN recovery_count + 1 >= max_recoveries THEN 'recovery_exhausted'
+                        WHEN attempt_count >= max_attempts THEN 'attempt_exhausted'
                         ELSE 'worker_lease_expired'
                     END,
+                    recovery_count = recovery_count + 1,
                     lease_expires_at = NULL,
                     updated_at = NOW()
                 WHERE status = 'running'
@@ -194,12 +214,15 @@ class PostgresAsyncChatRepository:
                   AND lease_expires_at < NOW()
                 """
             )
+            # 3) 选行：同样的预算条件保证耗尽行不再被领取。
             cursor.execute(
                 """
                 SELECT job.*
                 FROM chat_turn_jobs job
                 WHERE job.status IN ('collecting', 'queued')
                   AND (job.status = 'queued' OR job.collect_until <= NOW())
+                  AND job.attempt_count < job.max_attempts
+                  AND job.recovery_count < job.max_recoveries
                   AND NOT EXISTS (
                       SELECT 1
                       FROM chat_turn_jobs active
@@ -218,7 +241,7 @@ class PostgresAsyncChatRepository:
                 """
                 UPDATE chat_turn_jobs
                 SET status = 'running',
-                    attempt_count = attempt_count + 1,
+                    lease_generation = lease_generation + 1,
                     started_at = NOW(),
                     lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
                     agent_run_id = %s,
@@ -236,7 +259,7 @@ class PostgresAsyncChatRepository:
         self,
         turn_id: str,
         run_id: str,
-        claim_attempt: int,
+        lease_generation: int,
     ) -> str | None:
         """运行期/启动确认：返回 None 表示归属仍有效，否则返回失效原因。"""
         if not turn_id:
@@ -244,7 +267,7 @@ class PostgresAsyncChatRepository:
         with get_connection() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT status, attempt_count, agent_run_id,
+                SELECT status, lease_generation, agent_run_id,
                        (lease_expires_at IS NULL OR lease_expires_at <= NOW())
                            AS lease_expired
                 FROM chat_turn_jobs WHERE turn_id = %s
@@ -256,7 +279,7 @@ class PostgresAsyncChatRepository:
             return "owner_missing"
         if str(row["status"]) != "running":
             return "owner_not_running"
-        if int(row["attempt_count"]) != int(claim_attempt):
+        if int(row["lease_generation"]) != int(lease_generation):
             return "owner_reassigned"
         if str(row["agent_run_id"] or "") != run_id:
             return "owner_reassigned"
@@ -264,12 +287,12 @@ class PostgresAsyncChatRepository:
             return "owner_lease_expired"
         return None
 
-    def bind_turn_run(self, turn_id: str, run_id: str, claim_attempt: int) -> bool:
+    def bind_turn_run(self, turn_id: str, run_id: str, lease_generation: int) -> bool:
         """Run 创建后立即绑定到 Turn，且只接受仍有效的本次领取。
 
-        条件包含本次 claim 的 `attempt_count` 与未过期租约：
+        条件包含本次 claim 的 ``lease_generation`` 与未过期租约：
         - Turn 已回到 queued/collecting 或已终态 → 拒绝；
-        - Turn 已被重领（attempt_count 变化）→ 旧执行的迟到绑定被拒绝；
+        - Turn 已被重领（generation 变化）→ 旧执行的迟到绑定被拒绝；
         - 租约已过期 → 拒绝。
         """
         if not turn_id or not run_id:
@@ -281,11 +304,11 @@ class PostgresAsyncChatRepository:
                 SET agent_run_id = %s, updated_at = NOW()
                 WHERE turn_id = %s
                   AND status = 'running'
-                  AND attempt_count = %s
+                  AND lease_generation = %s
                   AND lease_expires_at IS NOT NULL
                   AND lease_expires_at > NOW()
                 """,
-                (run_id, turn_id, max(int(claim_attempt), 0)),
+                (run_id, turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -385,7 +408,9 @@ class PostgresAsyncChatRepository:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT status, attempt_count, agent_run_id
+                    SELECT status, lease_generation, agent_run_id,
+                           (lease_expires_at IS NOT NULL AND lease_expires_at > NOW())
+                               AS lease_valid
                     FROM chat_turn_jobs
                     WHERE turn_id = %s
                     FOR UPDATE
@@ -396,8 +421,10 @@ class PostgresAsyncChatRepository:
                 if current is None or current["status"] != "running":
                     return None
                 # 只允许本次领取、且仍绑定本 Run 的执行完成这个 Turn。
-                # 这是 P0：旧 Worker 迟到完成不得覆盖新领取的 Run 绑定。
-                if int(current["attempt_count"]) != int(turn.attempt_count):
+                # generation 回答"谁持有"，租约回答"持有是否仍有效"。
+                if int(current["lease_generation"]) != int(turn.lease_generation):
+                    return None
+                if not bool(current["lease_valid"]):
                     return None
                 if str(current["agent_run_id"] or "") != str(reply.run_id or ""):
                     return None
@@ -507,6 +534,8 @@ class PostgresAsyncChatRepository:
                     """
                     UPDATE chat_turn_jobs
                     SET status = 'completed',
+                        attempt_count = attempt_count + 1,
+                        attempt_count_known = TRUE,
                         agent_run_id = %s,
                         reply_group_id = %s,
                         lease_expires_at = NULL,
@@ -514,14 +543,15 @@ class PostgresAsyncChatRepository:
                         updated_at = NOW(),
                         error_code = %s
                     WHERE turn_id = %s AND status = 'running'
-                      AND attempt_count = %s AND agent_run_id = %s
+                      AND lease_generation = %s AND agent_run_id = %s
+                      AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
                     """,
                     (
                         reply.run_id or None,
                         reply_group_id,
                         reply.error_code,
                         turn.turn_id,
-                        turn.attempt_count,
+                        turn.lease_generation,
                         reply.run_id or "",
                     ),
                 )
@@ -564,13 +594,13 @@ class PostgresAsyncChatRepository:
 
 
     def claim_delivery(self, lease_seconds: int) -> dict[str, object] | None:
-        """独立领取一条待投递记录；与生成队列状态互不影响。"""
+        """独立领取一条待投递记录；claim 只递增 lease_generation。"""
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE outbound_deliveries d
                 SET status = 'sending',
-                    attempt_count = attempt_count + 1,
+                    lease_generation = lease_generation + 1,
                     lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
                     updated_at = NOW()
                 WHERE d.delivery_id = (
@@ -578,47 +608,75 @@ class PostgresAsyncChatRepository:
                     WHERE status IN ('pending', 'retry')
                       AND next_attempt_at <= NOW()
                       AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+                      AND attempt_count < max_attempts
+                      AND recovery_count < max_recoveries
                     ORDER BY next_attempt_at ASC, created_at ASC
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                 )
                 RETURNING delivery_id, turn_id, user_id, channel, reply_group_id,
-                          status, attempt_count, max_attempts
+                          status, attempt_count, max_attempts, lease_generation
                 """,
                 (lease_seconds,),
             )
             row = cursor.fetchone()
         return dict(row) if row is not None else None
 
-    def mark_delivery_delivered(self, delivery_id: str) -> bool:
+    def mark_delivery_delivered(
+        self, delivery_id: str, lease_generation: int
+    ) -> bool:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE outbound_deliveries
-                SET status = 'delivered', delivered_at = NOW(),
+                SET status = 'delivered',
+                    attempt_count = attempt_count + 1,
+                    attempt_count_known = TRUE,
+                    delivered_at = NOW(),
                     lease_expires_at = NULL, last_error = NULL, updated_at = NOW()
                 WHERE delivery_id = %s AND status = 'sending'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
                 """,
-                (delivery_id,),
+                (delivery_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
-    def mark_delivery_retry(self, delivery_id: str, error_code: str, delay_seconds: int) -> bool:
+    def mark_delivery_retry(
+        self,
+        delivery_id: str,
+        error_code: str,
+        delay_seconds: int,
+        lease_generation: int,
+    ) -> bool:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE outbound_deliveries
-                SET status = CASE
-                        WHEN attempt_count < max_attempts THEN 'retry'
+                SET attempt_count = attempt_count + 1,
+                    attempt_count_known = TRUE,
+                    status = CASE
+                        WHEN attempt_count + 1 < max_attempts THEN 'retry'
                         ELSE 'failed'
                     END,
-                    next_attempt_at = NOW() + (%s * INTERVAL '1 second'),
+                    next_attempt_at = CASE
+                        WHEN attempt_count + 1 < max_attempts
+                        THEN NOW() + (%s * INTERVAL '1 second')
+                        ELSE next_attempt_at
+                    END,
                     lease_expires_at = NULL,
                     last_error = %s,
                     updated_at = NOW()
                 WHERE delivery_id = %s AND status = 'sending'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
                 """,
-                (delay_seconds, error_code[:200], delivery_id),
+                (
+                    delay_seconds,
+                    error_code[:200],
+                    delivery_id,
+                    max(int(lease_generation), 0),
+                ),
             )
             return cursor.rowcount == 1
 
@@ -668,16 +726,22 @@ class PostgresAsyncChatRepository:
             ),
         )
 
-    def mark_delivery_failed(self, turn_id: str, error_code: str) -> bool:
-        """回复已落库但渠道投递失败：保留内容，等后续重试投递。"""
+    def mark_delivery_failed(
+        self, turn_id: str, error_code: str, lease_generation: int
+    ) -> bool:
+        """回复已落库但渠道投递失败：保留内容，等后续重试投递。
+
+        completed 行没有有效租约，因此这里只 CAS generation（旧 owner 仍会被拒）。
+        """
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE chat_turn_jobs
                 SET status = 'delivery_failed', error_code = %s, updated_at = NOW()
                 WHERE turn_id = %s AND status IN ('completed', 'running')
+                  AND lease_generation = %s
                 """,
-                (error_code[:120], turn_id),
+                (error_code[:120], turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -687,7 +751,7 @@ class PostgresAsyncChatRepository:
                 """
                 UPDATE chat_turn_jobs
                 SET status = 'running',
-                    attempt_count = attempt_count + 1,
+                    lease_generation = lease_generation + 1,
                     lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
                     updated_at = NOW()
                 WHERE turn_id = (
@@ -747,7 +811,7 @@ class PostgresAsyncChatRepository:
             ),
         )
 
-    def mark_delivery_completed(self, turn_id: str) -> bool:
+    def mark_delivery_completed(self, turn_id: str, lease_generation: int) -> bool:
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -755,27 +819,33 @@ class PostgresAsyncChatRepository:
                 SET status = 'completed', error_code = NULL,
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
                 WHERE turn_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
                 """,
-                (turn_id,),
+                (turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
-    def fail_turn(self, turn_id: str, error_code: str, claim_attempt: int) -> bool:
+    def fail_turn(self, turn_id: str, error_code: str, lease_generation: int) -> bool:
         """只允许本次领取失败自己的 Turn；旧 Worker 迟到失败不得影响新领取。"""
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE chat_turn_jobs
                 SET status = 'failed', error_code = %s,
+                    attempt_count = attempt_count + 1,
+                    attempt_count_known = TRUE,
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
-                WHERE turn_id = %s AND status = 'running' AND attempt_count = %s
+                WHERE turn_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
                 """,
-                (error_code[:120], turn_id, max(int(claim_attempt), 0)),
+                (error_code[:120], turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
-    def reschedule_turn(self, turn_id: str, delay_ms: int, claim_attempt: int) -> bool:
-        """只允许本次领取重新排队自己的 Turn。"""
+    def reschedule_turn(self, turn_id: str, delay_ms: int, lease_generation: int) -> bool:
+        """只允许本次领取重新排队自己的 Turn；让位不消耗业务尝试次数。"""
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -784,9 +854,11 @@ class PostgresAsyncChatRepository:
                     collect_until = NOW() + (%s * INTERVAL '1 millisecond'),
                     lease_expires_at = NULL,
                     updated_at = NOW()
-                WHERE turn_id = %s AND status = 'running' AND attempt_count = %s
+                WHERE turn_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
                 """,
-                (max(delay_ms, 0), turn_id, max(int(claim_attempt), 0)),
+                (max(delay_ms, 0), turn_id, max(int(lease_generation), 0)),
             )
             return cursor.rowcount == 1
 
@@ -882,11 +954,13 @@ class PostgresAsyncChatRepository:
                 INSERT INTO chat_turn_jobs (
                     turn_id, user_id, conversation_id, channel, status,
                     input_first_message_id, input_last_message_id,
-                    message_count, character_count, collect_until, collect_deadline
+                    message_count, character_count, collect_until, collect_deadline,
+                    attempt_count_known, counter_migration_version
                 ) VALUES (
                     %s, %s, %s, %s, 'collecting', %s, %s, 1, %s,
                     NOW() + (%s * INTERVAL '1 millisecond'),
-                    NOW() + (%s * INTERVAL '1 millisecond')
+                    NOW() + (%s * INTERVAL '1 millisecond'),
+                    TRUE, 3
                 )
                 """,
                 (
@@ -987,4 +1061,5 @@ class PostgresAsyncChatRepository:
             attempt_count=int(row["attempt_count"]),
             max_attempts=int(row["max_attempts"]),
             started_at=row["started_at"],
+            lease_generation=int(row["lease_generation"]),
         )

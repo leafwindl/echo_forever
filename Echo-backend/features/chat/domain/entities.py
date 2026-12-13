@@ -190,6 +190,7 @@ class ChatTurnJob:
     started_at: datetime | None = None
     channel: str = "app_chat"
     reply_group_id: str = ""
+    lease_generation: int = 0
 
 
 @dataclass(frozen=True)
