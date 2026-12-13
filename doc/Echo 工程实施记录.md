@@ -219,6 +219,21 @@
 
 **未做**：Chat/Proactive/Outbound 仓储与 Worker 的 generation/租约回写改造（A1-3 起）；生产迁移。
 
+### 5.4 A1-2 审查修复（2026-12-13）
+
+独立审查 FAIL（1 P0 + 3 P1），全部修复：
+
+| 项 | 问题 | 修复 |
+| --- | --- | --- |
+| P0 | `--rollback` 按 `counter_migration_version>0` 更新，会清零新代码行（version=3、legacy_status NULL）的计数 | 回滚前检测新代码行并拒绝；只处理 `legacy_status IS NOT NULL` 的历史行；CLI 回滚同样要求 `--confirm-service-stopped` |
+| P1 | 收敛后回滚恢复 `running` 但租约仍为 NULL，旧 Worker 无法回收，任务卡死 | 回滚恢复 `running` 时写入已过期租约（`NOW()-1s`）；补"收敛后回滚"测试 |
+| P1 | 同 schedule 的两条过期任务收敛时 `scheduled_for=NOW()` 撞唯一约束，迁移停在 version=2 | 收敛保留原 `scheduled_for`（已到期即可被领取），不再统一改时间 |
+| P1 | verify 与 mark_done 之间可插入回滚；行数漂移不会被发现 | 迁移/回滚共用 `pg_advisory_lock` 串行；verify 与完成标记同一事务；verify 逐表对比 preflight 行数基线 |
+
+验证：迁移测试 **17 项**通过；隔离演练 **11/11 PASS**（新增收敛后回滚、双 schedule、新代码行回滚门禁）；架构 passed；ruff passed。
+
+**未做**：Chat/Proactive/Outbound 仓储与 Worker 的 generation/租约回写改造（A1-3 起）；生产迁移。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*

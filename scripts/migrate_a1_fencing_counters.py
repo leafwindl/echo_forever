@@ -109,7 +109,13 @@ def main() -> int:
             _print(result)
             return 0 if result["ok"] else 2
         if args.rollback:
-            _print(run_rollback(args.database_url, rehearsal=args.rehearsal))
+            _print(
+                run_rollback(
+                    args.database_url,
+                    rehearsal=args.rehearsal,
+                    service_stopped=args.confirm_service_stopped,
+                )
+            )
             return 0
         result = run_migration(
             args.database_url,

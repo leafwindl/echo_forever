@@ -13,14 +13,18 @@
 from __future__ import annotations
 
 import os
+import threading
 import unittest
 import uuid
 
 import psycopg
 from db.a1_fencing_counters import (
+    MIGRATION_LOCK_KEY,
     MigrationBlocked,
     MigrationDrainTimeout,
+    MigrationStats,
     MigrationStopped,
+    _stage_verify_and_mark,
     migration_in_progress,
     run_migration,
     run_rollback,
@@ -29,6 +33,7 @@ from db.a1_fencing_counters import (
 from db.postgres_schema import (
     A1_MIGRATION_VERSION,
     MigrationInProgressError,
+    SchemaStructureMismatchError,
     prepare_schema_startup,
 )
 
@@ -57,6 +62,7 @@ LEGACY_SCHEMA_SQL = (
     CREATE TABLE proactive_chat_jobs (
         id BIGSERIAL PRIMARY KEY,
         job_id TEXT NOT NULL UNIQUE,
+        schedule_id TEXT,
         user_id TEXT NOT NULL,
         conversation_id TEXT,
         scheduled_for TIMESTAMPTZ NOT NULL,
@@ -65,7 +71,8 @@ LEGACY_SCHEMA_SQL = (
         max_attempts INTEGER NOT NULL DEFAULT 2,
         lease_expires_at TIMESTAMPTZ,
         error_code TEXT,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE(schedule_id, scheduled_for)
     )
     """,
     """
@@ -358,7 +365,7 @@ class RollbackTests(_MigrationTestCase):
         with self.assertRaises(MigrationStopped):
             self._migrate(stop_after="backfill")
 
-        stats = run_rollback(self.url, rehearsal=True)
+        stats = run_rollback(self.url, rehearsal=True, service_stopped=True)
 
         self.assertEqual(stats["mode"], "rollback")
         running = self._chat("turn_running")
@@ -369,6 +376,10 @@ class RollbackTests(_MigrationTestCase):
         self.assertEqual(running["recovery_count"], 0)
         self.assertIsNone(running["legacy_status"])
         self.assertEqual(running["counter_migration_version"], 0)
+        lease = self._fetch_one(
+            "SELECT lease_expires_at FROM chat_turn_jobs WHERE turn_id = 'turn_running'"
+        )[0]
+        self.assertIsNotNone(lease)
         self.assertFalse(migration_in_progress(self.url))
         self.assertEqual(self._versions(), set())
 
@@ -379,7 +390,71 @@ class RollbackTests(_MigrationTestCase):
     def test_rollback_is_refused_after_completion_marker(self):
         self._migrate()
         with self.assertRaises(MigrationBlocked):
-            run_rollback(self.url, rehearsal=True)
+            run_rollback(self.url, rehearsal=True, service_stopped=True)
+
+    def test_rollback_refuses_new_code_rows(self):
+        with self.assertRaises(MigrationStopped):
+            self._migrate(stop_after="add_columns")
+
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                "INSERT INTO chat_turn_jobs (turn_id, user_id, conversation_id, channel, "
+                "status, attempt_count, counter_migration_version, attempt_count_known) "
+                "VALUES ('turn_new_code', 'u_a1', 'conv_a1', 'app_chat', 'queued', 2, 3, TRUE)"
+            )
+
+        with self.assertRaises(MigrationBlocked):
+            run_rollback(self.url, rehearsal=True, service_stopped=True)
+
+        state = self._fetch_one(
+            "SELECT attempt_count, lease_generation FROM chat_turn_jobs "
+            "WHERE turn_id = 'turn_new_code'"
+        )
+        self.assertEqual(tuple(state), (2, 0))
+
+    def test_rollback_after_converge_restores_recoverable_lease(self):
+        with self.assertRaises(MigrationStopped):
+            self._migrate(stop_after="converge")
+
+        run_rollback(self.url, rehearsal=True, service_stopped=True)
+
+        for table, where in (
+            ("chat_turn_jobs", "turn_id = 'turn_running'"),
+            ("proactive_chat_jobs", "job_id = 'job_running'"),
+        ):
+            row = self._fetch_one(
+                f"SELECT status, lease_expires_at IS NOT NULL, "
+                f"lease_expires_at < NOW() FROM {table} WHERE {where}"
+            )
+            self.assertEqual(row[0], "running", table)
+            self.assertTrue(row[1], f"{table}: lease must exist")
+            self.assertTrue(row[2], f"{table}: lease must be expired")
+
+    def test_rollback_waits_for_migration_lock(self):
+        with self.assertRaises(MigrationStopped):
+            self._migrate(stop_after="backfill")
+
+        lock_conn = psycopg.connect(self.url, autocommit=True)
+        lock_conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+        outcome: dict[str, object] = {}
+
+        def worker() -> None:
+            try:
+                run_rollback(self.url, rehearsal=True, service_stopped=True)
+                outcome["ok"] = True
+            except Exception as exc:  # noqa: BLE001
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(0.5)
+        self.assertTrue(thread.is_alive(), "rollback must wait for migration lock")
+
+        lock_conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+        lock_conn.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("error", outcome)
 
 
 class PreflightTests(_MigrationTestCase):
@@ -434,6 +509,51 @@ class PreflightTests(_MigrationTestCase):
         self._migrate()
         with psycopg.connect(self.url) as conn, conn.cursor() as cursor:
             self.assertEqual(prepare_schema_startup(cursor), "migrated")
+
+    def test_migration_keeps_duplicate_schedule_times_unique(self):
+        with psycopg.connect(self.url, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO proactive_chat_jobs (job_id, schedule_id, user_id, "
+                "scheduled_for, status, attempt_count, lease_expires_at) VALUES "
+                "('job_dup_a', 'sched_dup', 'u_a1', NOW() - INTERVAL '2 minutes', "
+                "'running', 1, NOW() - INTERVAL '1 minute')"
+            )
+            conn.execute(
+                "INSERT INTO proactive_chat_jobs (job_id, schedule_id, user_id, "
+                "scheduled_for, status, attempt_count, lease_expires_at) VALUES "
+                "('job_dup_b', 'sched_dup', 'u_a1', NOW() - INTERVAL '1 minute', "
+                "'running', 1, NOW() - INTERVAL '1 minute')"
+            )
+
+        result = self._migrate()
+
+        self.assertIn("converge", result["stages"])
+        rows = self._fetch(
+            "SELECT job_id, status, scheduled_for FROM proactive_chat_jobs "
+            "WHERE schedule_id = 'sched_dup' ORDER BY job_id"
+        )
+        self.assertEqual([row[1] for row in rows], ["retry_wait", "retry_wait"])
+        self.assertNotEqual(rows[0][2], rows[1][2])
+        self.assertTrue(verify(self.url)["ok"])
+
+    def test_verify_rejects_row_count_drift_before_mark(self):
+        with self.assertRaises(MigrationStopped):
+            self._migrate(stop_after="converge")
+
+        with psycopg.connect(self.url) as conn:
+            conn.execute("DELETE FROM chat_turn_jobs WHERE turn_id = 'turn_failed'")
+
+        stats = MigrationStats(
+            row_counts={
+                "chat_turn_jobs": len(CHAT_ROWS),
+                "proactive_chat_jobs": len(PROACTIVE_ROWS),
+                "outbound_deliveries": len(OUTBOUND_ROWS),
+            }
+        )
+        with self.assertRaises(SchemaStructureMismatchError):
+            _stage_verify_and_mark(self.url, stats)
+
+        self.assertNotIn(A1_MIGRATION_VERSION, self._versions())
 
 
 if __name__ == "__main__":

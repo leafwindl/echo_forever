@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,6 +44,8 @@ MIGRATION_STAGES = (
 
 REHEARSAL_DATABASE_PREFIXES = ("a1_test", "echo_a1_test")
 DRAIN_POLL_SECONDS = 2.0
+# 会话级 advisory lock：迁移与回滚互斥，防止 verify 与 mark_done 之间被回滚插入。
+MIGRATION_LOCK_KEY = 0x41314645
 
 A1_COLUMN_DDL = (
     "lease_generation BIGINT NOT NULL DEFAULT 0",
@@ -110,6 +113,19 @@ def _connect(database_url: str) -> psycopg.Connection:
 
 def _database_name(database_url: str) -> str:
     return str(psycopg.conninfo.conninfo_to_dict(database_url).get("dbname") or "")
+
+
+@contextmanager
+def _migration_lock(database_url: str):
+    """串行化迁移与回滚；连接关闭时自动释放会话级 advisory lock。"""
+    lock_conn = psycopg.connect(database_url, autocommit=True)
+    try:
+        lock_conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+        yield
+    finally:
+        with suppress(psycopg.Error):
+            lock_conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+        lock_conn.close()
 
 
 def assert_rehearsal_target(database_url: str) -> None:
@@ -370,9 +386,8 @@ def _stage_converge(database_url: str, stats: MigrationStats) -> None:
         stats.converged["chat_turn_jobs"] = max(cursor.rowcount, 0)
         cursor.execute(
             "UPDATE proactive_chat_jobs "
-            "SET status = 'retry_wait', scheduled_for = NOW(), "
-            "    lease_expires_at = NULL, updated_at = NOW(), "
-            "    counter_migration_version = 3 "
+            "SET status = 'retry_wait', lease_expires_at = NULL, "
+            "    updated_at = NOW(), counter_migration_version = 3 "
             "WHERE counter_migration_version = 2 AND status = 'running'"
         )
         stats.converged["proactive_chat_jobs"] = max(cursor.rowcount, 0)
@@ -405,60 +420,72 @@ def _table_checks(cursor, table: str) -> dict[str, Any]:
     return {"rows": total, "null_columns": nulls, "pending_rows": pending}
 
 
-def verify(database_url: str) -> dict[str, Any]:
-    """只读校验；返回 ``ok`` 与逐表结果。"""
+def _verify_with_cursor(cursor, expected_rows: dict[str, int] | None = None) -> dict[str, Any]:
+    """在给定游标上只读校验；``expected_rows`` 用于对比迁移前行数。"""
     checks: dict[str, Any] = {"ok": True, "tables": {}, "problems": []}
-    with _connect(database_url) as conn, conn.cursor() as cursor:
-        for table in A1_CLAIM_TABLES:
-            table_check = _table_checks(cursor, table)
-            checks["tables"][table] = table_check
-            if table_check["null_columns"]:
-                checks["problems"].append(
-                    f"{table}: {table_check['null_columns']} 行有 NULL 新字段"
-                )
-            if table_check["pending_rows"]:
-                checks["problems"].append(
-                    f"{table}: {table_check['pending_rows']} 行未到 version=3"
-                )
-
-        cursor.execute(
-            "SELECT count(*) FROM chat_turn_jobs WHERE status = 'running'"
-        )
-        checks["chat_running"] = int(cursor.fetchone()[0])
-        cursor.execute(
-            "SELECT count(*) FROM proactive_chat_jobs WHERE status = 'running'"
-        )
-        checks["proactive_running"] = int(cursor.fetchone()[0])
-        cursor.execute(
-            "SELECT count(*) FROM outbound_deliveries WHERE status = 'sending'"
-        )
-        checks["outbound_sending"] = int(cursor.fetchone()[0])
-        for key in ("chat_running", "proactive_running", "outbound_sending"):
-            if checks[key]:
-                checks["problems"].append(f"{key}={checks[key]}")
-
-        mixed = 0
-        for table in A1_CLAIM_TABLES:
-            cursor.execute(
-                f"SELECT count(*) FROM {table} "
-                "WHERE counter_migration_version = 3 "
-                "  AND legacy_claim_count > 0 AND attempt_count > 0"
-            )
-            mixed += int(cursor.fetchone()[0])
-        checks["legacy_and_new_counts"] = mixed
-        if mixed:
+    for table in A1_CLAIM_TABLES:
+        table_check = _table_checks(cursor, table)
+        checks["tables"][table] = table_check
+        if table_check["null_columns"]:
             checks["problems"].append(
-                f"{mixed} 行同时有 legacy_claim_count>0 与 attempt_count>0"
+                f"{table}: {table_check['null_columns']} 行有 NULL 新字段"
             )
+        if table_check["pending_rows"]:
+            checks["problems"].append(
+                f"{table}: {table_check['pending_rows']} 行未到 version=3"
+            )
+        if expected_rows is not None:
+            expected = expected_rows.get(table)
+            table_check["expected_rows"] = expected
+            if expected is not None and table_check["rows"] != expected:
+                checks["problems"].append(
+                    f"{table}: 行数 {table_check['rows']} != 迁移前 {expected}"
+                )
 
-        definitions = _status_check_definitions(cursor)
-        checks["outbound_status_checks"] = definitions
-        if not definitions or any("'unknown'" not in item for item in definitions):
-            checks["problems"].append("outbound_deliveries status CHECK 未全部允许 unknown")
+    cursor.execute(
+        "SELECT count(*) FROM chat_turn_jobs WHERE status = 'running'"
+    )
+    checks["chat_running"] = int(cursor.fetchone()[0])
+    cursor.execute(
+        "SELECT count(*) FROM proactive_chat_jobs WHERE status = 'running'"
+    )
+    checks["proactive_running"] = int(cursor.fetchone()[0])
+    cursor.execute(
+        "SELECT count(*) FROM outbound_deliveries WHERE status = 'sending'"
+    )
+    checks["outbound_sending"] = int(cursor.fetchone()[0])
+    for key in ("chat_running", "proactive_running", "outbound_sending"):
+        if checks[key]:
+            checks["problems"].append(f"{key}={checks[key]}")
 
-        _validate_migrated_structure(cursor)
+    mixed = 0
+    for table in A1_CLAIM_TABLES:
+        cursor.execute(
+            f"SELECT count(*) FROM {table} "
+            "WHERE counter_migration_version = 3 "
+            "  AND legacy_claim_count > 0 AND attempt_count > 0"
+        )
+        mixed += int(cursor.fetchone()[0])
+    checks["legacy_and_new_counts"] = mixed
+    if mixed:
+        checks["problems"].append(
+            f"{mixed} 行同时有 legacy_claim_count>0 与 attempt_count>0"
+        )
+
+    definitions = _status_check_definitions(cursor)
+    checks["outbound_status_checks"] = definitions
+    if not definitions or any("'unknown'" not in item for item in definitions):
+        checks["problems"].append("outbound_deliveries status CHECK 未全部允许 unknown")
+
+    _validate_migrated_structure(cursor)
     checks["ok"] = not checks["problems"]
     return checks
+
+
+def verify(database_url: str) -> dict[str, Any]:
+    """只读校验；返回 ``ok`` 与逐表结果。"""
+    with _connect(database_url) as conn, conn.cursor() as cursor:
+        return _verify_with_cursor(cursor)
 
 
 def _stage_verify(database_url: str, stats: MigrationStats) -> None:
@@ -470,8 +497,24 @@ def _stage_verify(database_url: str, stats: MigrationStats) -> None:
         )
 
 
-def _stage_mark_done(database_url: str) -> None:
+def _stage_verify_and_mark(
+    database_url: str,
+    stats: MigrationStats,
+    *,
+    stop_before_mark: bool = False,
+) -> None:
+    """最终校验与完成标记在同一事务内；advisory lock 防插入回滚。"""
     with _connect(database_url) as conn, conn.cursor() as cursor:
+        checks = _verify_with_cursor(cursor, stats.row_counts)
+        stats.checks = checks
+        if not checks["ok"]:
+            raise SchemaStructureMismatchError(
+                "A1 迁移校验失败：" + "；".join(checks["problems"])
+            )
+        if stop_before_mark:
+            raise MigrationStopped(
+                "已在阶段 verify 后停止（--stop-after=verify）；可再次执行继续。"
+            )
         cursor.execute(
             "DELETE FROM schema_migrations WHERE version = %s",
             (A1_MIGRATION_IN_PROGRESS,),
@@ -507,98 +550,132 @@ def run_migration(
         assert_rehearsal_target(database_url)
 
     stats = MigrationStats()
-    already = _stage_preflight(
-        database_url,
-        stats,
-        service_stopped=service_stopped,
-        max_drain_wait=max_drain_wait,
-        wait_for_drain=wait_for_drain,
-    )
-    if already:
+    with _migration_lock(database_url):
+        already = _stage_preflight(
+            database_url,
+            stats,
+            service_stopped=service_stopped,
+            max_drain_wait=max_drain_wait,
+            wait_for_drain=wait_for_drain,
+        )
+        if already:
+            stats.stages.append("preflight")
+            _stage_verify(database_url, stats)
+            stats.stages.append("verify")
+            return stats.as_dict()
         stats.stages.append("preflight")
-        _stage_verify(database_url, stats)
+        _stop_if_requested(stop_after, "preflight")
+
+        _stage_add_columns(database_url)
+        stats.stages.append("add_columns")
+        _stop_if_requested(stop_after, "add_columns")
+
+        _stage_gate(database_url)
+        stats.stages.append("gate")
+        _stop_if_requested(stop_after, "gate")
+
+        _stage_snapshot(database_url, stats)
+        stats.stages.append("snapshot")
+        _stop_if_requested(stop_after, "snapshot")
+
+        _stage_backfill(database_url, stats)
+        stats.stages.append("backfill")
+        _stop_if_requested(stop_after, "backfill")
+
+        _stage_converge(database_url, stats)
+        stats.stages.append("converge")
+        _stop_if_requested(stop_after, "converge")
+
+        _stage_verify_and_mark(
+            database_url,
+            stats,
+            stop_before_mark=stop_after == "verify",
+        )
         stats.stages.append("verify")
+        stats.stages.append("mark_done")
         return stats.as_dict()
-    stats.stages.append("preflight")
-    _stop_if_requested(stop_after, "preflight")
-
-    _stage_add_columns(database_url)
-    stats.stages.append("add_columns")
-    _stop_if_requested(stop_after, "add_columns")
-
-    _stage_gate(database_url)
-    stats.stages.append("gate")
-    _stop_if_requested(stop_after, "gate")
-
-    _stage_snapshot(database_url, stats)
-    stats.stages.append("snapshot")
-    _stop_if_requested(stop_after, "snapshot")
-
-    _stage_backfill(database_url, stats)
-    stats.stages.append("backfill")
-    _stop_if_requested(stop_after, "backfill")
-
-    _stage_converge(database_url, stats)
-    stats.stages.append("converge")
-    _stop_if_requested(stop_after, "converge")
-
-    _stage_verify(database_url, stats)
-    stats.stages.append("verify")
-    _stop_if_requested(stop_after, "verify")
-
-    _stage_mark_done(database_url)
-    stats.stages.append("mark_done")
-    return stats.as_dict()
 
 
-def run_rollback(database_url: str, *, rehearsal: bool = False) -> dict[str, Any]:
-    """回滚已回填但未写完成标记的迁移。"""
+def run_rollback(
+    database_url: str,
+    *,
+    rehearsal: bool = False,
+    service_stopped: bool = False,
+) -> dict[str, Any]:
+    """回滚已回填但未写完成标记的迁移。
+
+    只处理有迁移快照的历史行（``legacy_status IS NOT NULL``）；已由新代码
+    写入的行会阻止回滚，避免清掉新语义计数。恢复 ``running`` 时写入已过期
+    租约，让旧 Worker 的回收逻辑仍能接管。
+    """
     if rehearsal:
         assert_rehearsal_target(database_url)
-    with _connect(database_url) as conn, conn.cursor() as cursor:
+    if not service_stopped:
+        raise MigrationError(
+            "回滚同样要求先停止整个后端服务（API + worker），"
+            "并显式传入 --confirm-service-stopped。"
+        )
+    with (
+        _migration_lock(database_url),
+        _connect(database_url) as conn,
+        conn.cursor() as cursor,
+    ):
         if not _table_exists(cursor, "schema_migrations"):
             raise MigrationError("schema_migrations 不存在，没有可回滚的迁移。")
         if _has_version(cursor, A1_MIGRATION_VERSION):
             raise MigrationBlocked(
                 "A1 完成标记已写入：新代码可能已运行，禁止盲目回滚；请前滚修复。"
             )
-        stats = {"mode": "rollback", "restored": {}, "cleared": {}}
+        new_code_rows = 0
         for table in A1_CLAIM_TABLES:
-            if table == "chat_turn_jobs":
-                cursor.execute(
-                    "UPDATE chat_turn_jobs "
-                    "SET status = 'running', updated_at = NOW() "
-                    "WHERE legacy_status = 'running' AND status = 'queued' "
-                    "  AND counter_migration_version > 0"
-                )
-            elif table == "proactive_chat_jobs":
-                cursor.execute(
-                    "UPDATE proactive_chat_jobs "
-                    "SET status = 'running', updated_at = NOW() "
-                    "WHERE legacy_status = 'running' AND status = 'retry_wait' "
-                    "  AND counter_migration_version > 0"
-                )
-            else:
-                cursor.execute(
-                    "UPDATE outbound_deliveries "
-                    "SET status = 'sending', updated_at = NOW() "
-                    "WHERE legacy_status = 'sending' AND status = 'unknown' "
-                    "  AND counter_migration_version > 0"
-                )
-            stats["restored"][table] = max(cursor.rowcount, 0)
+            cursor.execute(
+                f"SELECT count(*) FROM {table} "
+                "WHERE counter_migration_version = 3 AND legacy_status IS NULL"
+            )
+            new_code_rows += int(cursor.fetchone()[0])
+        if new_code_rows:
+            raise MigrationBlocked(
+                f"检测到 {new_code_rows} 行已由新代码写入；回滚会清掉新语义计数，"
+                "拒绝执行。请核对后前滚修复。"
+            )
+
+        stats: dict[str, Any] = {
+            "mode": "rollback",
+            "restored": {},
+            "cleared": {},
+        }
+        history = "counter_migration_version > 0 AND legacy_status IS NOT NULL"
+        for table, legacy, current, target in (
+            ("chat_turn_jobs", "running", "queued", "running"),
+            ("proactive_chat_jobs", "running", "retry_wait", "running"),
+            ("outbound_deliveries", "sending", "unknown", "sending"),
+        ):
             cursor.execute(
                 f"UPDATE {table} "
-                "SET attempt_count = legacy_claim_count "
-                "WHERE counter_migration_version > 0"
+                "SET status = %s, "
+                "    lease_expires_at = NOW() - INTERVAL '1 second', "
+                "    updated_at = NOW() "
+                f"WHERE legacy_status = %s AND status = %s AND {history}",
+                (target, legacy, current),
+            )
+            stats["restored"][table] = max(cursor.rowcount, 0)
+
+        for table in A1_CLAIM_TABLES:
+            cursor.execute(
+                f"UPDATE {table} SET attempt_count = legacy_claim_count "
+                f"WHERE {history}"
             )
             stats["cleared"][table] = max(cursor.rowcount, 0)
+
+        for table in A1_CLAIM_TABLES:
             cursor.execute(
                 f"UPDATE {table} "
                 "SET lease_generation = 0, recovery_count = 0, "
                 "    attempt_count_known = FALSE, counter_migration_version = 0, "
                 "    legacy_status = NULL, legacy_claim_count = 0 "
-                "WHERE counter_migration_version > 0 OR legacy_status IS NOT NULL"
+                f"WHERE {history}"
             )
+
         cursor.execute(
             "DELETE FROM schema_migrations WHERE version = %s",
             (A1_MIGRATION_IN_PROGRESS,),
@@ -623,6 +700,7 @@ def assert_startup_allowed(database_url: str) -> None:
 
 
 __all__ = [
+    "MIGRATION_LOCK_KEY",
     "MIGRATION_STAGES",
     "MigrationBlocked",
     "MigrationDrainTimeout",

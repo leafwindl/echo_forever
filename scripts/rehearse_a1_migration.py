@@ -58,6 +58,7 @@ LEGACY_SCHEMA_SQL = (
     CREATE TABLE proactive_chat_jobs (
         id BIGSERIAL PRIMARY KEY,
         job_id TEXT NOT NULL UNIQUE,
+        schedule_id TEXT,
         user_id TEXT NOT NULL,
         conversation_id TEXT,
         scheduled_for TIMESTAMPTZ NOT NULL,
@@ -66,7 +67,8 @@ LEGACY_SCHEMA_SQL = (
         max_attempts INTEGER NOT NULL DEFAULT 2,
         lease_expires_at TIMESTAMPTZ,
         error_code TEXT,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE(schedule_id, scheduled_for)
     )
     """,
     """
@@ -212,6 +214,9 @@ class Rehearsal:
         self._record("interrupt_backfill", self._scenario_interrupt, "backfill")
         self._record("interrupt_converge", self._scenario_interrupt, "converge")
         self._record("rollback", self._scenario_rollback)
+        self._record("rollback_after_converge", self._scenario_rollback_after_converge)
+        self._record("duplicate_schedule", self._scenario_duplicate_schedule)
+        self._record("new_code_rollback_gate", self._scenario_new_code_rollback_gate)
         self._record("valid_lease", self._scenario_valid_lease)
         self._record("new_code_gate", self._scenario_new_code_gate)
         return {
@@ -314,7 +319,7 @@ class Rehearsal:
                 stopped = False
             if not stopped:
                 raise AssertionError("backfill did not stop")
-            stats = run_rollback(url, rehearsal=True)
+            stats = run_rollback(url, rehearsal=True, service_stopped=True)
             restored = self._fetch(
                 url,
                 "SELECT status, attempt_count, counter_migration_version, lease_generation, "
@@ -331,6 +336,100 @@ class Rehearsal:
                 "in_progress_after_rollback": migration_in_progress(url),
                 "remigrate_verify_ok": True,
             }
+        finally:
+            self._drop(url)
+
+    def _scenario_rollback_after_converge(self) -> dict:
+        url = self._prepare()
+        try:
+            try:
+                self._migrate(url, stop_after="converge")
+            except MigrationStopped:
+                stopped = True
+            else:
+                stopped = False
+            if not stopped:
+                raise AssertionError("converge did not stop")
+            run_rollback(url, rehearsal=True, service_stopped=True)
+            rows = {}
+            for table, where in (
+                ("chat_turn_jobs", "turn_id = 'turn_running'"),
+                ("proactive_chat_jobs", "job_id = 'job_running'"),
+            ):
+                rows[table] = self._fetch(
+                    url,
+                    f"SELECT status, lease_expires_at IS NOT NULL, "
+                    f"lease_expires_at < NOW() FROM {table} WHERE {where}",
+                )[0]
+            assert rows["chat_turn_jobs"][0] == "running", rows
+            assert rows["proactive_chat_jobs"][0] == "running", rows
+            assert rows["chat_turn_jobs"][1] and rows["chat_turn_jobs"][2], rows
+            assert rows["proactive_chat_jobs"][1] and rows["proactive_chat_jobs"][2], rows
+            return {"restored": {key: list(value) for key, value in rows.items()}}
+        finally:
+            self._drop(url)
+
+    def _scenario_duplicate_schedule(self) -> dict:
+        url = self._prepare()
+        try:
+            with psycopg.connect(url, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO proactive_chat_jobs (job_id, schedule_id, user_id, "
+                    "scheduled_for, status, attempt_count, lease_expires_at) VALUES "
+                    "('job_dup_a', 'sched_dup', 'u_rehearsal', NOW() - INTERVAL '2 minutes', "
+                    "'running', 1, NOW() - INTERVAL '1 minute')"
+                )
+                conn.execute(
+                    "INSERT INTO proactive_chat_jobs (job_id, schedule_id, user_id, "
+                    "scheduled_for, status, attempt_count, lease_expires_at) VALUES "
+                    "('job_dup_b', 'sched_dup', 'u_rehearsal', NOW() - INTERVAL '1 minute', "
+                    "'running', 1, NOW() - INTERVAL '1 minute')"
+                )
+            self._migrate(url)
+            rows = self._fetch(
+                url,
+                "SELECT job_id, status, scheduled_for FROM proactive_chat_jobs "
+                "WHERE schedule_id = 'sched_dup' ORDER BY job_id",
+            )
+            assert [row[1] for row in rows] == ["retry_wait", "retry_wait"], rows
+            assert rows[0][2] != rows[1][2], rows
+            assert verify(url)["ok"]
+            return {
+                "statuses": [row[1] for row in rows],
+                "scheduled_for_distinct": True,
+            }
+        finally:
+            self._drop(url)
+
+    def _scenario_new_code_rollback_gate(self) -> dict:
+        url = self._prepare()
+        try:
+            try:
+                self._migrate(url, stop_after="add_columns")
+            except MigrationStopped:
+                stopped = True
+            else:
+                stopped = False
+            if not stopped:
+                raise AssertionError("add_columns did not stop")
+            with psycopg.connect(url) as conn:
+                conn.execute(
+                    "INSERT INTO chat_turn_jobs (turn_id, user_id, conversation_id, channel, "
+                    "status, attempt_count, counter_migration_version, attempt_count_known) "
+                    "VALUES ('turn_new_code', 'u_rehearsal', 'conv_rehearsal', 'app_chat', "
+                    "'queued', 2, 3, TRUE)"
+                )
+            try:
+                run_rollback(url, rehearsal=True, service_stopped=True)
+            except MigrationBlocked:
+                row = self._fetch(
+                    url,
+                    "SELECT attempt_count, lease_generation FROM chat_turn_jobs "
+                    "WHERE turn_id = 'turn_new_code'",
+                )[0]
+                assert tuple(row) == (2, 0), row
+                return {"blocked": True, "new_code_row_unchanged": list(row)}
+            raise AssertionError("new-code rows did not block rollback")
         finally:
             self._drop(url)
 

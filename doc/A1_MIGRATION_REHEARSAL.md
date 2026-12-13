@@ -1,6 +1,6 @@
 # A1 迁移隔离演练证据
 
-- 生成时间：2026-12-13T12:47:27.451706+00:00
+- 生成时间：2026-12-13T13:02:40.546824+00:00
 - 隔离实例：`user=echo password=*** dbname=echo_a1_test host=127.0.0.1 port=55433`
 - 总体结果：PASS
 
@@ -12,6 +12,9 @@
 | interrupt_backfill | PASS | {"stage": "backfill", "row_version_after_stop": 2, "in_progress_after_stop": true, "final_versions": ["a1_fencing_counters_v1"]} |
 | interrupt_converge | PASS | {"stage": "converge", "row_version_after_stop": 3, "in_progress_after_stop": true, "final_versions": ["a1_fencing_counters_v1"]} |
 | rollback | PASS | {"restored_row": ["running", 3, 0, 0, 0, null, false], "restored_counts": {"chat_turn_jobs": 0, "proactive_chat_jobs": 0, "outbound_deliveries": 0}, "in_progress_after_rollback": false, "remigrate_verify_ok": true} |
+| rollback_after_converge | PASS | {"restored": {"chat_turn_jobs": ["running", true, true], "proactive_chat_jobs": ["running", true, true]}} |
+| duplicate_schedule | PASS | {"statuses": ["retry_wait", "retry_wait"], "scheduled_for_distinct": true} |
+| new_code_rollback_gate | PASS | {"blocked": true, "new_code_row_unchanged": [2, 0]} |
 | valid_lease | PASS | {"blocked": true, "attempt_count_unchanged": 3, "in_progress_marker": true} |
 | new_code_gate | PASS | {"blocked": true, "reason": "new-code rows present"} |
 
