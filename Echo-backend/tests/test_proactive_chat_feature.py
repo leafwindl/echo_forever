@@ -553,13 +553,15 @@ class _GoalRepository:
             action_intent="",
             plan="",
         )
-        self.marked_reported = []
-        self.marked_failed = []
         self.suppressed = []
         self.failed = []
         self.persisted = False
         self.enabled = True
         self.suppress_accepted = True
+        self.goal_settle_accepted = True
+        self.goal_reports: list[tuple[str, str]] = []
+        self.goal_suppressed: list[tuple[str, str]] = []
+        self.goal_failures: list[tuple[str, str]] = []
         self.messages = [
             {
                 "message_id": "msg_goal",
@@ -597,22 +599,34 @@ class _GoalRepository:
 
     def persist_delivery(self, **_kwargs):
         self.persisted = True
+        if _kwargs.get("goal_result_status") is not None:
+            if not self.goal_settle_accepted:
+                return []
+            self.goal_reports.append(
+                (_kwargs["job"].goal_id, _kwargs["goal_result_status"])
+            )
         return self.messages
 
-    def mark_goal_reported(
+    def complete_goal_job(
         self,
-        goal_id,
+        job,
         *,
-        job_id,
-        lease_generation,
         result_status="success",
         result_summary="",
     ):
-        self.marked_reported.append((goal_id, job_id, lease_generation))
+        if not self.goal_settle_accepted:
+            return False
+        self.goal_reports.append((job.goal_id, result_status))
         return True
 
-    def mark_goal_failed(self, goal_id, *, job_id, lease_generation, result_summary=""):
-        self.marked_failed.append((goal_id, job_id, lease_generation))
+    def fail_goal_job(self, job, *, goal_id, error_code, result_summary=""):
+        self.goal_failures.append((goal_id, error_code))
+        return self.goal_settle_accepted
+
+    def suppress_goal_job(self, job, *, goal_id, reason, result_summary=""):
+        if not self.suppress_accepted:
+            return False
+        self.goal_suppressed.append((goal_id, reason))
         return True
 
     def suppress_job(self, job_id, reason, lease_generation=None):
@@ -690,7 +704,7 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(processed)
         self.assertTrue(repository.persisted)
         self.assertEqual(reply_generator.prepare.await_args.kwargs["claim_attempt"], 1)
-        self.assertEqual(repository.marked_reported, [("goal_1", "job_goal", 1)])
+        self.assertEqual(repository.goal_reports, [("goal_1", "success")])
 
     def test_action_entry_keeps_claim_attempt_parameter(self):
         parameters = inspect.signature(
@@ -711,14 +725,14 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
         processed = await worker.run_once()
 
         self.assertTrue(processed)
-        self.assertEqual(repository.suppressed, [("job_goal", "proactive_disabled")])
-        self.assertEqual(repository.marked_failed, [])
+        self.assertEqual(repository.goal_suppressed, [])
+        self.assertEqual(repository.goal_failures, [])
         self.assertFalse(repository.persisted)
 
     async def test_rejected_goal_report_blocks_external_delivery(self):
         repository = _GoalRepository(job=_goal_job(goal_id="goal_action"))
         repository.goal.action_intent = "查天气"
-        repository.mark_goal_reported = Mock(return_value=False)
+        repository.complete_goal_job = Mock(return_value=False)
         reply_generator = _signature_generator(
             PreparedChatReply(reply="x", reply_segments=("x",))
         )
@@ -740,7 +754,7 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
             processed = await worker.run_once()
 
         self.assertTrue(processed)
-        repository.mark_goal_reported.assert_called_once()
+        repository.complete_goal_job.assert_called_once()
         wechat.assert_not_awaited()
         history.assert_not_awaited()
 

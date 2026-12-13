@@ -107,22 +107,24 @@ class _FencingTestCase(unittest.TestCase):
         max_recoveries: int = 5,
         lease_seconds: int | None = None,
         schedule_id: str | None = None,
+        goal_id: str | None = None,
     ) -> None:
         with psycopg.connect(self.url) as conn:
             conn.execute(
                 """
                 INSERT INTO proactive_chat_jobs (
-                    job_id, schedule_id, user_id, conversation_id, scheduled_for,
+                    job_id, schedule_id, goal_id, user_id, conversation_id, scheduled_for,
                     status, attempt_count, max_attempts, max_recoveries,
                     attempt_count_known, counter_migration_version
                 ) VALUES (
-                    %s, %s, 'u_a1', 'conv_a1', NOW() - INTERVAL '1 second',
+                    %s, %s, %s, 'u_a1', 'conv_a1', NOW() - INTERVAL '1 second',
                     %s, %s, %s, %s, TRUE, 3
                 )
                 """,
                 (
                     job_id,
                     schedule_id,
+                    goal_id,
                     status,
                     attempt_count,
                     max_attempts,
@@ -267,50 +269,84 @@ class StaleGenerationWriteTests(_FencingTestCase):
 
     def test_stale_generation_cannot_write_goal_terminal_state(self):
         self._insert_goal("goal_stale")
-        self._insert_job("job_goal_stale")
+        self._insert_job("job_goal_stale", goal_id="goal_stale")
         old_job = self.repo.claim_due_job(300, "run_old")
         self._expire_lease("job_goal_stale")
         new_job = self.repo.claim_due_job(300, "run_new")
 
         self.assertFalse(
-            self.repo.mark_goal_reported(
-                "goal_stale",
-                job_id="job_goal_stale",
-                lease_generation=old_job.lease_generation,
+            self.repo.complete_goal_job(
+                old_job, goal_id="goal_stale", result_status="success"
             )
         )
         self.assertFalse(
-            self.repo.mark_goal_failed(
-                "goal_stale",
-                job_id="job_goal_stale",
-                lease_generation=old_job.lease_generation,
+            self.repo.fail_goal_job(
+                old_job, goal_id="goal_stale", error_code="late"
+            )
+        )
+        self.assertFalse(
+            self.repo.suppress_goal_job(
+                old_job, goal_id="goal_stale", reason="late"
             )
         )
         self.assertEqual(self._goal_status("goal_stale"), "pending")
 
         self.assertTrue(
-            self.repo.mark_goal_reported(
-                "goal_stale",
-                job_id="job_goal_stale",
-                lease_generation=new_job.lease_generation,
+            self.repo.complete_goal_job(
+                new_job, goal_id="goal_stale", result_status="success"
             )
         )
         self.assertEqual(self._goal_status("goal_stale"), "reported")
+        self.assertEqual(self._row("job_goal_stale")["status"], "succeeded")
 
     def test_expired_lease_rejects_goal_write_before_reclaim(self):
         self._insert_goal("goal_lease")
-        self._insert_job("job_goal_lease")
+        self._insert_job("job_goal_lease", goal_id="goal_lease")
         job = self.repo.claim_due_job(300, "run_lease")
         self._expire_lease("job_goal_lease")
 
         self.assertFalse(
-            self.repo.mark_goal_reported(
-                "goal_lease",
-                job_id="job_goal_lease",
-                lease_generation=job.lease_generation,
+            self.repo.complete_goal_job(
+                job, goal_id="goal_lease", result_status="success"
+            )
+        )
+        self.assertFalse(
+            self.repo.fail_goal_job(job, goal_id="goal_lease", error_code="late")
+        )
+        self.assertFalse(
+            self.repo.suppress_goal_job(
+                job, goal_id="goal_lease", reason="late"
             )
         )
         self.assertEqual(self._goal_status("goal_lease"), "pending")
+
+    def test_recovered_but_unclaimed_goal_job_cannot_settle_goal(self):
+        self._insert_goal("goal_recovered")
+        self._insert_job("job_goal_recovered", goal_id="goal_recovered")
+        old_job = self.repo.claim_due_job(300, "run_old")
+        self.assertTrue(
+            self.repo.defer_job_to(
+                "job_goal_recovered",
+                datetime.now(UTC) + timedelta(seconds=30),
+                "quiet_hours",
+                old_job.lease_generation,
+            )
+        )
+
+        self.assertFalse(
+            self.repo.complete_goal_job(
+                old_job, goal_id="goal_recovered", result_status="success"
+            )
+        )
+        self.assertFalse(
+            self.repo.fail_goal_job(
+                old_job, goal_id="goal_recovered", error_code="late"
+            )
+        )
+        self.assertEqual(self._goal_status("goal_recovered"), "pending")
+        self.assertEqual(
+            self._row("job_goal_recovered")["status"], "pending"
+        )
 
 
 class RecoveryAndBudgetTests(_FencingTestCase):
@@ -431,6 +467,46 @@ class PersistDeliveryTests(_FencingTestCase):
 
         self.assertEqual(messages, [])
         self.assertEqual(self._messages(), before)
+
+    def test_stale_generation_cannot_persist_goal_delivery(self):
+        self._insert_goal("goal_persist_stale")
+        self._insert_job("job_persist_goal", goal_id="goal_persist_stale")
+        old_job = self.repo.claim_due_job(300, "run_old")
+        self._expire_lease("job_persist_goal")
+        self.repo.claim_due_job(300, "run_new")
+        before = self._messages()
+
+        messages = self.repo.persist_delivery(
+            job=old_job,
+            preference=_preferences("u_a1"),
+            schedule=None,
+            conversation_id="conv_a1",
+            reply_segments=("late",),
+            content_parts=(),
+            sticker_placement="after_text",
+            agent_turn_id="run_old",
+            goal_result_status="success",
+        )
+
+        self.assertEqual(messages, [])
+        self.assertEqual(self._messages(), before)
+        self.assertEqual(self._goal_status("goal_persist_stale"), "pending")
+
+    def test_goal_failure_consumes_one_attempt(self):
+        self._insert_goal("goal_fail")
+        self._insert_job("job_goal_fail", goal_id="goal_fail", max_attempts=2)
+        job = self.repo.claim_due_job(300, "run_fail")
+
+        self.assertTrue(
+            self.repo.fail_goal_job(
+                job, goal_id="goal_fail", error_code="provider_timeout"
+            )
+        )
+
+        row = self._row("job_goal_fail")
+        self.assertEqual(row["status"], "retry_wait")
+        self.assertEqual(row["attempt_count"], 1)
+        self.assertEqual(self._goal_status("goal_fail"), "failed")
 
     def test_expired_lease_cannot_persist_delivery(self):
         self._insert_job("job_persist_lease")

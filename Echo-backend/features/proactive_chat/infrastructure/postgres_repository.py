@@ -682,18 +682,20 @@ class PostgresProactiveChatRepository:
             row = cursor.fetchone()
         return int(row["goal_count"]) if row is not None else 0
 
-    def _goal_job_generation_is_current(
+    def _lock_goal_job_claim(
         self, cursor, job_id: str, lease_generation: int
-    ) -> bool:
-        """Goal 终态只能由当前领取代次写入。
+    ) -> dict[str, object] | None:
+        """锁定 Goal job 的当前领取。
 
-        running 状态下租约还必须有效；succeeded/suppressed/failed/retry_wait
-        等终态允许同代次收尾（业务失败或放弃后仍要记账）。旧 Worker 的
-        generation 已被回收递增，因此这里会拒绝其写入。
+        只认 ``running``、代次匹配、且租约由 PostgreSQL 时钟判定有效的行：
+        已过期、已回收为 retry_wait、已被新代次领取的旧 Worker 一律拿不到锁。
         """
         cursor.execute(
             """
-            SELECT status, lease_generation, lease_expires_at
+            SELECT status, lease_generation, lease_expires_at,
+                   attempt_count, max_attempts,
+                   (lease_expires_at IS NOT NULL
+                    AND lease_expires_at > clock_timestamp()) AS lease_valid
             FROM proactive_chat_jobs
             WHERE job_id = %s
             FOR UPDATE
@@ -702,57 +704,159 @@ class PostgresProactiveChatRepository:
         )
         current = cursor.fetchone()
         if current is None:
-            return False
+            return None
+        if str(current["status"]) != "running":
+            return None
         if int(current["lease_generation"]) != max(int(lease_generation), 0):
-            return False
-        if current["status"] == "running":
-            return (
-                current["lease_expires_at"] is not None
-                and current["lease_expires_at"] > datetime.now(UTC)
-            )
-        return True
+            return None
+        if not bool(current["lease_valid"]):
+            return None
+        return dict(current)
 
-    def mark_goal_reported(
+    def _lock_pending_goal(self, cursor, goal_id: str) -> bool:
+        cursor.execute(
+            "SELECT status FROM proactive_goals WHERE goal_id = %s FOR UPDATE",
+            (goal_id,),
+        )
+        row = cursor.fetchone()
+        return row is not None and str(row["status"]) == "pending"
+
+    def complete_goal_job(
         self,
-        goal_id: str,
+        job: ProactiveChatJob,
         *,
-        job_id: str,
-        lease_generation: int,
-        result_status: str = "success",
+        goal_id: str,
+        result_status: str,
         result_summary: str = "",
     ) -> bool:
+        """动作 Goal 的终态提交：同一事务内完成 Job succeeded 与 Goal reported。
+
+        提交成功后调用方才允许接触外部交付渠道；旧 Worker 在这里被拒绝。
+        """
+        if job.goal_id is None or str(job.goal_id) != str(goal_id):
+            return False
         with transaction() as conn, conn.cursor() as cursor:
-            if not self._goal_job_generation_is_current(cursor, job_id, lease_generation):
+            if self._lock_goal_job_claim(cursor, job.job_id, job.lease_generation) is None:
+                return False
+            if not self._lock_pending_goal(cursor, goal_id):
+                return False
+            cursor.execute(
+                """
+                UPDATE proactive_chat_jobs
+                SET status = 'succeeded', attempt_count = attempt_count + 1,
+                    attempt_count_known = TRUE, lease_expires_at = NULL,
+                    error_code = NULL, updated_at = clock_timestamp()
+                WHERE job_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                """,
+                (job.job_id, max(int(job.lease_generation), 0)),
+            )
+            if cursor.rowcount != 1:
                 return False
             cursor.execute(
                 """
                 UPDATE proactive_goals
-                SET status = 'reported', reported_at = NOW(),
+                SET status = 'reported', reported_at = clock_timestamp(),
                     result_status = %s, result_summary = %s
-                WHERE goal_id = %s
+                WHERE goal_id = %s AND status = 'pending'
                 """,
                 (result_status, result_summary[:2000], goal_id),
             )
             return cursor.rowcount == 1
 
-    def mark_goal_failed(
+    def fail_goal_job(
         self,
-        goal_id: str,
+        job: ProactiveChatJob,
         *,
-        job_id: str,
-        lease_generation: int,
+        goal_id: str,
+        error_code: str,
         result_summary: str = "",
     ) -> bool:
+        """业务失败的受保护收尾：Job 按预算重试或终止，Goal 记 failed。"""
+        if job.goal_id is None or str(job.goal_id) != str(goal_id):
+            return False
         with transaction() as conn, conn.cursor() as cursor:
-            if not self._goal_job_generation_is_current(cursor, job_id, lease_generation):
+            current = self._lock_goal_job_claim(
+                cursor, job.job_id, job.lease_generation
+            )
+            if current is None:
+                return False
+            if not self._lock_pending_goal(cursor, goal_id):
+                return False
+            new_attempt = int(current["attempt_count"]) + 1
+            ended = new_attempt >= int(current["max_attempts"])
+            cursor.execute(
+                """
+                UPDATE proactive_chat_jobs
+                SET attempt_count = %s, status = %s, error_code = %s,
+                    attempt_count_known = TRUE, lease_expires_at = NULL,
+                    updated_at = clock_timestamp()
+                WHERE job_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                """,
+                (
+                    new_attempt,
+                    "failed" if ended else "retry_wait",
+                    error_code[:120],
+                    job.job_id,
+                    max(int(job.lease_generation), 0),
+                ),
+            )
+            if cursor.rowcount != 1:
                 return False
             cursor.execute(
                 """
                 UPDATE proactive_goals
                 SET status = 'failed', result_status = 'failed', result_summary = %s
-                WHERE goal_id = %s
+                WHERE goal_id = %s AND status = 'pending'
                 """,
                 (result_summary[:2000], goal_id),
+            )
+            return cursor.rowcount == 1
+
+    def suppress_goal_job(
+        self,
+        job: ProactiveChatJob,
+        *,
+        goal_id: str,
+        reason: str,
+        result_summary: str = "",
+    ) -> bool:
+        """业务放弃的受保护收尾：Job suppressed 与 Goal failed 原子提交。"""
+        if job.goal_id is None or str(job.goal_id) != str(goal_id):
+            return False
+        with transaction() as conn, conn.cursor() as cursor:
+            if self._lock_goal_job_claim(cursor, job.job_id, job.lease_generation) is None:
+                return False
+            if not self._lock_pending_goal(cursor, goal_id):
+                return False
+            cursor.execute(
+                """
+                UPDATE proactive_chat_jobs
+                SET status = 'suppressed', error_code = %s,
+                    attempt_count = attempt_count + 1,
+                    attempt_count_known = TRUE, lease_expires_at = NULL,
+                    updated_at = clock_timestamp()
+                WHERE job_id = %s AND status = 'running'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                """,
+                (reason[:120], job.job_id, max(int(job.lease_generation), 0)),
+            )
+            if cursor.rowcount != 1:
+                return False
+            cursor.execute(
+                """
+                UPDATE proactive_goals
+                SET status = 'failed', result_status = 'failed', result_summary = %s
+                WHERE goal_id = %s AND status = 'pending'
+                """,
+                ((result_summary or reason)[:2000], goal_id),
             )
             return cursor.rowcount == 1
 
@@ -1127,6 +1231,8 @@ class PostgresProactiveChatRepository:
         content_parts: tuple[ContentPart, ...],
         sticker_placement: str,
         agent_turn_id: str,
+        goal_result_status: str | None = None,
+        goal_result_summary: str = "",
     ) -> list[dict[str, object]]:
         now = datetime.now(UTC)
         group_id = f"proactive_{job.job_id}"
@@ -1161,6 +1267,20 @@ class PostgresProactiveChatRepository:
                     job.job_id,
                 )
                 return []
+            if job.goal_id is not None and goal_result_status is not None:
+                if not self._lock_pending_goal(cursor, job.goal_id):
+                    raise RuntimeError("Proactive goal already finished")
+                cursor.execute(
+                    """
+                    UPDATE proactive_goals
+                    SET status = 'reported', reported_at = clock_timestamp(),
+                        result_status = %s, result_summary = %s
+                    WHERE goal_id = %s AND status = 'pending'
+                    """,
+                    (goal_result_status, goal_result_summary[:2000], job.goal_id),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("Proactive goal lost its pending state")
             if schedule is not None:
                 cursor.execute(
                     """
