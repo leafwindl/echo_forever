@@ -205,6 +205,20 @@
 
 **未做**：迁移脚本与演练（A1-2）。
 
+### 5.3 A1-2 迁移工具（2026-12-13）
+
+| 项 | 实施 |
+| --- | --- |
+| 迁移核心 | `db/a1_fencing_counters.py`：`preflight → add_columns → gate → snapshot → backfill → converge → verify → mark_done`；`_in_progress` 窗口标记；有效租约 drain 等待；行级 `counter_migration_version` 断点续跑；`verify` 只读校验；`rollback` 恢复旧计数与旧状态 |
+| 模块路径 | `db/migrations` 是架构脚本禁止恢复的历史兼容目录，迁移模块落在 `db/a1_fencing_counters.py`（架构检查通过） |
+| CLI | `scripts/migrate_a1_fencing_counters.py`：停服确认、隔离白名单、`--stop-after`、`--rollback`、`--verify-only`、`--no-wait-for-drain`、`--dry-run`；退出码区分 stopped/drain-timeout/blocked/error |
+| 隔离演练 | `scripts/rehearse_a1_migration.py`：正常迁移、重复执行、snapshot/backfill/converge 三种中断续跑、回滚、有效租约阻断、新代码行门禁，共 8 个场景；证据写入 `doc/A1_MIGRATION_REHEARSAL.md` |
+| 测试 | `tests/test_a1_migration.py` 12 项：映射、幂等、三种中断、回滚、租约阻断、过期租约、新代码门禁、`_in_progress` 启动阻断、`unknown` CHECK |
+
+验证：迁移测试 12 项、相关 9 文件 **243 项**通过；隔离演练 **8/8 PASS**；架构 passed；ruff 新增文件 passed。
+
+**未做**：Chat/Proactive/Outbound 仓储与 Worker 的 generation/租约回写改造（A1-3 起）；生产迁移。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*
