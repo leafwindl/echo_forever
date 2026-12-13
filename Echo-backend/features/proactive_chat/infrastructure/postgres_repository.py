@@ -774,7 +774,11 @@ class PostgresProactiveChatRepository:
         error_code: str,
         result_summary: str = "",
     ) -> bool:
-        """业务失败的受保护收尾：Job 按预算重试或终止，Goal 记 failed。"""
+        """业务失败的受保护收尾：Job 按预算重试或终止。
+
+        Job 还有业务预算时进入 retry_wait，Goal 保持 pending，下一次领取继续执行；
+        预算耗尽时 Job 与 Goal 一起进入终态 failed。
+        """
         if job.goal_id is None or str(job.goal_id) != str(goal_id):
             return False
         with transaction() as conn, conn.cursor() as cursor:
@@ -808,6 +812,8 @@ class PostgresProactiveChatRepository:
             )
             if cursor.rowcount != 1:
                 return False
+            if not ended:
+                return True
             cursor.execute(
                 """
                 UPDATE proactive_goals

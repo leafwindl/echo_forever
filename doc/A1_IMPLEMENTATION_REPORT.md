@@ -15,24 +15,24 @@
 
 | 写入点 | 位置 | SQL 关键条件 | 调用者 |
 | --- | --- | --- | --- |
-| claim | `features/chat/infrastructure/async_postgres_repository.py:181 claim_due_turn` | `status IN ('pending','retry_wait')` 且租约过期或为空；`lease_generation = lease_generation + 1` | `ChatWorker` / `process_turns` 轮询 |
-| lease renewal | 同上 `renew_turn_lease`（内部 UPDATE，`:251` 一带） | `status='running' AND lease_generation=%s AND lease_expires_at > clock_timestamp()` | Worker 心跳 |
-| lease recovery | `claim_due_turn` 的过期分支（`:207` 一带） | `status='running' AND lease_expires_at <= clock_timestamp()`，不消耗业务重试 | 下一次 claim |
-| complete | `:428 complete_turn` | `status='running' AND lease_generation=%s`；置 succeeded | `process_turns` |
-| fail | `:963 fail_turn` | `status='running' AND lease_generation=%s`；置 failed | `process_turns` 异常收尾 |
-| retry / retry_wait | `:1004 reschedule_turn` | `status='running' AND lease_generation=%s`；置 retry_wait + `scheduled_for` | 业务重试决策 |
+| claim | `features/chat/infrastructure/async_postgres_repository.py:181 claim_due_turn` | 先收敛耗尽 `queued` 行、回收过期 `running`（`recovery_count+1`），再选 `status IN ('collecting','queued')` 且预算未耗尽、同会话无 running；UPDATE running + `lease_generation = lease_generation + 1` | `ChatWorker` / `process_turns` 轮询 |
+| lease renewal | 无独立入口 | 本 feature 没有 `renew_*` 方法；租约只在 claim 时设置，由 `lease_seconds` 覆盖执行窗口 | — |
+| lease recovery | `claim_due_turn` 第 2 步（`:207` 一带） | `status='running' AND lease_expires_at < clock_timestamp()`，`recovery_count+1`，不消耗 `attempt_count` | 下一次 claim |
+| complete | `:428 complete_turn` | 锁行后校验 `status='running'`、`lease_generation` 一致、租约有效、`agent_run_id` 一致；事务内写消息并置 succeeded | `process_turns` |
+| fail | `:963 fail_turn` | `status='running' AND lease_generation=%s` 且租约有效；`attempt_count+1` 置 failed | `process_turns` 异常收尾 |
+| retry / 重排 | `:1004 reschedule_turn` | 同一 generation/租约校验；置 `queued` + `collect_until`，不消耗 attempt | 延迟/让位决策 |
 | reschedule（投递重试 Turn） | `:862 claim_delivery_retry_turn` | 只领取 `delivery_retry` 关联 Turn；带 generation | 投递 Worker |
-| mark completed | `:928 mark_delivery_completed` | 终态 CAS，带 generation | 投递 Worker |
+| mark completed | `:928 mark_delivery_completed` | `status='running' AND lease_generation=%s` 且租约有效 | 投递 Worker |
 | bind run | `:299 bind_turn_run` | 只绑定 owner，不改状态；带 generation | `GenerateChatReply.prepare` |
 | 取消/清理 | `features/chat/infrastructure/postgres_repositories.py:587`（clear_context） | 置 cancelled，RETURNING `agent_run_id` | `clear_context` |
-| 创建 | `:1057 _append_or_create_turn` | INSERT pending | `accept_message` |
+| 创建 | `:1057 _append_or_create_turn` | INSERT `collecting`/`queued` | `accept_message` |
 | 迁移 | `db/a1_fencing_counters.py:436` | 迁移期状态回填/收敛 | 迁移 CLI |
 
 ### 1.2 `proactive_chat_jobs`
 
 | 写入点 | 位置 | SQL 关键条件 | 调用者 |
 | --- | --- | --- | --- |
-| claim | `features/proactive_chat/infrastructure/postgres_repository.py:482 claim_due_job` | `status='running' AND lease_generation=%s AND lease_expires_at > clock_timestamp()`；`lease_generation+1` | `ProcessProactiveChatJobs` |
+| claim | `features/proactive_chat/infrastructure/postgres_repository.py:482 claim_due_job` | 领取 SELECT 为 `status IN ('pending','retry_wait')` 且预算未耗尽；UPDATE running + `lease_generation+1`（回写另校验 `status='running' AND lease_generation=%s AND lease 有效`） | `ProcessProactiveChatJobs` |
 | lease recovery（同一 claim） | 同上，`:468` 一带 | 过期 running：`recovery_count+1`，转 `retry_wait` 或 `failed` | 下一次 claim |
 | 耗尽僵尸收敛（同一 claim） | 同上，`:429/439` 一带 | pending/retry_wait 且 attempt 已耗尽 → failed | 下一次 claim |
 | complete（动作 Goal） | `:724 complete_goal_job` | 锁 Job：`status='running' AND lease_generation=%s AND lease 有效`；同事务锁 Goal `status='pending'`；Job→succeeded、Goal→reported | `_deliver_goal_job` |
@@ -41,7 +41,7 @@
 | suppress（文本 Job） | `:1078 suppress_job` | `status='running' AND lease_generation=%s` | 门禁分支 |
 | defer | `:1120 defer_job_to` | `status='running' AND lease_generation=%s`；转 retry_wait | 任务重排 |
 | fail | `:1161 fail_job` | 同一 generation 条件；消耗一次 attempt | 文本分支异常 |
-| delivery 持久化 | `:1223 persist_delivery` | 先校验 Job running + generation；同事务可写 Goal reported；再写 outbound_deliveries + 推进 schedule | 文本交付 |
+| delivery 持久化 | `:1223 persist_delivery` | 先校验 Job running + generation；同事务可写 Goal reported；再写 `chat_messages` + `notification_outbox` + 推进 schedule | 文本交付 |
 | 创建 | `:1443 _insert_job` | INSERT pending | 调度/Goal 创建 |
 | 迁移 | `db/a1_fencing_counters.py:443` | 迁移期回填/收敛 | 迁移 CLI |
 
@@ -107,7 +107,7 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 ### 2.4 事务内外部副作用
 
 - 动作 Goal：`complete_goal_job` 在**同一事务**内把 Job 置 succeeded、Goal 置 reported；返回 False 时 Worker 直接跳过交付。
-- 文本 Goal：`persist_delivery` 在同一事务内写 Goal reported + outbound_deliveries + 推进 schedule；返回空列表时不发布任何渠道事件。
+- 文本 Goal：`persist_delivery` 在同一事务内写 Goal reported + `chat_messages` + `notification_outbox` + 推进 schedule；返回空列表时不发布任何渠道事件。该路径不写 `outbound_deliveries`。
 - 门禁分支（proactive_disabled/paused/daily_budget/agent_output_rejected/empty_goal）：`suppress_goal_job` / `settle_goal_suppressed` 先提交终态，再返回。
 
 ---
@@ -119,11 +119,11 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 1. **preflight**：校验连接、版本、表存在、锁可用。
 2. **停写排空**：迁移锁 + 等待在途 Worker；失败即停止。
 3. **备份**：记录三表行数与基线快照。
-4. **加列**：`lease_generation`、`recovery_count`、`attempt_count_known`、`legacy_claim_count`、`legacy_status`、`legacy_attempt_count`（幂等 `ADD COLUMN IF NOT EXISTS`）。
+4. **加列**：`lease_generation`、`recovery_count`、`attempt_count_known`、`legacy_claim_count`、`legacy_status`（幂等 `ADD COLUMN IF NOT EXISTS`）。
 5. **扩展 CHECK**：`outbound_deliveries` 状态值域用 DO 块 NOT VALID → VALIDATE。
 6. **快照 legacy_status**：保存迁移前状态。
-7. **保存原始计数**：`legacy_claim_count`、`legacy_attempt_count`。
-8. **按快照回填**：`lease_generation = COALESCE(legacy_claim_count, 0)`；`recovery_count = 0`；`attempt_count = 0`（历史尝试不可精确还原）。
+7. **保存原始计数**：`legacy_claim_count = attempt_count`（回滚时据此恢复旧计数）。
+8. **按快照回填**：`lease_generation = COALESCE(legacy_claim_count, 0)`；`recovery_count` 按旧状态近似；`attempt_count = 0`（历史尝试不可精确还原）。
 9. **收敛状态**：`running` 且租约过期的在途行转 `retry_wait`（或按上限 failed）。
 10. **校验**：列存在、CHECK 有效、状态值域、计数一致、无空代数。
 11. **完成标记**：写入 `a1_fencing_counters_v1`；每次阶段切换更新 `*_in_progress` 标记，支持任意阶段中断后重跑。
@@ -131,7 +131,7 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 ### 3.2 中断恢复与回滚
 
 - 每个阶段独立事务 + 版本标记；重跑从标记处继续。
-- `--rollback` 用 `legacy_status` + `legacy_attempt_count` 恢复旧状态与计数，并清理新增列/marker；回滚后可重新迁移。
+- `--rollback` 用 `legacy_status` + `legacy_claim_count` 恢复旧状态与计数，并清理新增列/marker；回滚后可重新迁移。
 - 「新代码写入检测」：迁移未完成或回滚后，若检测到新代码写入的行，拒绝切换/回滚，避免旧代码覆盖新语义。
 
 ### 3.3 演练证据
@@ -183,17 +183,17 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 | `Echo-backend/features/proactive_chat/application/worker.py` | `claim_attempt=job.lease_generation` 透传；`_execute_goal_actions` owner 前置校验；`_deliver_goal_job` 先提交后交付；`_settle_goal_suppressed` |
 | `Echo-backend/tests/test_a1_proactive_fencing.py` | fencing 专项（含 Goal 收尾、回收、恢复上限、交付持久化） |
 | `Echo-backend/tests/test_proactive_chat_feature.py` | Fake Repository 与新契约对齐 |
-| `Echo-backend/tests/test_a1_proactive_worker_integration.py`（新增） | 真实 Repository + Worker 端到端 7 场景 |
+| `Echo-backend/tests/test_a1_proactive_worker_integration.py`（新增） | 真实 Repository + Worker 端到端 9 场景 |
 
-### 4.4 本轮审查修复（未提交，待复验）
+### 4.4 审查修复（已提交 `62bde53`，待复验）
 
 | 文件 | 改动 |
 | --- | --- |
-| `Echo-backend/features/proactive_chat/infrastructure/postgres_repository.py` | 新增 `complete_goal_job`/`fail_goal_job`/`suppress_goal_job`；`persist_delivery` 增加 `goal_result_status/goal_result_summary`；删除旧 `mark_goal_reported`/`mark_goal_failed` |
+| `Echo-backend/features/proactive_chat/infrastructure/postgres_repository.py` | 新增 `complete_goal_job`/`fail_goal_job`/`suppress_goal_job`；`persist_delivery` 增加 `goal_result_status/goal_result_summary`；删除旧 `mark_goal_reported`/`mark_goal_failed`；`fail_goal_job` 未耗尽预算时保留 Goal pending |
 | `Echo-backend/features/proactive_chat/application/worker.py` | `_deliver_goal_job` 改为先原子收尾后交付；`_execute_goal_actions` 前置 owner 校验；`_settle_goal_suppressed` |
-| `Echo-backend/tests/test_a1_proactive_fencing.py` | 新增 5 个 Goal fencing 用例 |
+| `Echo-backend/tests/test_a1_proactive_fencing.py` | 新增 7 个 Goal fencing 用例（含重试成功、重试耗尽） |
 | `Echo-backend/tests/test_proactive_chat_feature.py` | Fake 与新契约对齐 |
-| `Echo-backend/tests/test_a1_proactive_worker_integration.py`（新增） | 端到端 7 场景 |
+| `Echo-backend/tests/test_a1_proactive_worker_integration.py`（新增） | 端到端 9 场景（含模型失败重试成功、重试耗尽两条路径） |
 | `doc/A1_IMPLEMENTATION_REPORT.md`（新增） | 本报告 |
 
 ---
@@ -219,9 +219,10 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 
 ### 5.2 本轮运行结果（2026-12-13）
 
-- `test_a1_proactive_fencing + test_a1_proactive_worker_integration`：**27 passed**（71.28s）。
-- 加 `test_proactive_chat_feature + test_agent_run_repository`：**78 passed**（81.53s）。
-- 后端全量 `python -B -m pytest Echo-backend/tests -q`：**879 passed, 8 skipped, 211 subtests passed**（182.64s）；8 skipped 全为 `test_speaker_lab.py` 的 `isolated lab DB only`。
+- `test_a1_proactive_fencing`：**22 passed**（57.93s）。
+- `test_a1_proactive_worker_integration`：**9 passed**（28.92s），含真实 Worker 的“失败后重试成功只交付一次”和“连续失败耗尽预算”。
+- `test_proactive_chat_feature + test_agent_run_repository`（带隔离库环境）：**53 passed**（17.38s）。
+- 后端全量 `python -B -m pytest Echo-backend/tests -q`：**885 passed, 8 skipped, 211 subtests passed**（214.44s）；8 skipped 全为 `test_speaker_lab.py` 的 `isolated lab DB only`。
 - `python -B scripts/check_architecture.py`：**Architecture check passed**。
 
 ### 5.3 隔离数据库
@@ -247,13 +248,14 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 
 ## 7. 结论
 
-- A1-1 盘点、A1-2 迁移、A1-3 聊天 fencing、A1-4 主动消息 fencing 均已实施，并经过两轮独立审查修复。
+- A1-1 盘点、A1-2 迁移、A1-3 聊天 fencing、A1-4 主动消息 fencing 均已实施，并经过多轮独立审查修复。
 - 三表写入点全部改为 `lease_generation` 校验；旧 Worker 在 claim/complete/fail/retry/recovery/交付各路径均被拒绝。
 - 迁移在隔离库完成 12 场景演练与回滚验证，未接触生产。
-- 本轮两个 P1 修复已完成，等待审查方复验；PASS 前不 Push。
+- 三个 P1（交付前未提交终态、旧代次阻断、可重试失败保留 Goal）已修复并提交到 `62bde53`，等待审查方复验；PASS 前不 Push。
 
 ## 8. 本轮修复记录（审查 P1）
 
 1. **P1-1 动作 Goal 交付前未提交终态**：原实现先 `mark_goal_reported` 再执行外部动作，Job 一直 running，租约到期后可能被重复领取并重复交付。现改为交付前调用 `complete_goal_job`，在同一事务内把 Job 置 succeeded、Goal 置 reported；失败则跳过交付。文本路径由 `persist_delivery` 同一事务完成同等收尾。
-2. **P1-2 旧 generation 回收后 Job 长期 running**：`fail_goal_job` / `suppress_goal_job` 现在与 complete 一样校验 generation 与租约有效性，并把 Job 置终态；`_execute_goal_actions` 在调用 Agent 前检查 owner 与代次，旧 Worker 不再进入动作执行。
-3. 新增 5 个专项用例 + 7 个端到端用例；全量 879 passed。
+2. **P1-2 旧 generation 回收后 Job 长期 running**：`fail_goal_job` / `suppress_goal_job` 现在与 complete 一样校验 generation 与租约有效性；suppress 置终态，fail 按预算置 retry_wait 或 failed；`_execute_goal_actions` 在调用 Agent 前检查 owner 与代次，旧 Worker 不再进入动作执行。
+3. **P1-3 可重试失败被提前终止**（本轮 BLOCK）：`fail_goal_job` 原实现无论预算是否耗尽都把 Goal 置 failed，导致 Job 进入 retry_wait 后第二次领取无法通过 `persist_delivery` 的 pending 门禁，最终无消息、Job 停在 running。现改为：还有业务预算时 Job→retry_wait、Goal 保持 pending；预算耗尽时 Job 与 Goal 一起置 failed。新增 2 个仓储用例与 2 个真实 Worker 端到端用例。
+4. 新增用例合计：fencing 22、worker integration 9；全量 885 passed，`check_architecture.py` 通过。

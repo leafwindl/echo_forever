@@ -53,6 +53,22 @@ class _FakeReplyGenerator:
         )
 
 
+class _FlakyReplyGenerator:
+    def __init__(self, failures: int):
+        self.failures = failures
+        self.calls = 0
+
+    async def prepare(self, **_kwargs):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise TimeoutError("model timeout")
+        return PreparedChatReply(
+            reply="早",
+            reply_segments=("早",),
+            run_id=f"run_flaky_{self.calls}",
+        )
+
+
 class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -208,6 +224,45 @@ class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._messages(), 1)
         await self.worker.run_once()
         self.assertEqual(self._messages(), 1)
+
+    async def test_text_goal_retry_after_model_failure_delivers_once(self):
+        self._insert_goal("goal_retry_text")
+        self._insert_job("job_retry_text", goal_id="goal_retry_text")
+        self.worker.reply_generator = _FlakyReplyGenerator(failures=1)
+
+        self.assertTrue(await self.worker.run_once())
+        row = self._row("job_retry_text")
+        self.assertEqual(row["status"], "retry_wait")
+        self.assertEqual(row["attempt"], 1)
+        self.assertEqual(self._goal_status("goal_retry_text"), "pending")
+        self.assertEqual(self._messages(), 0)
+
+        self.assertTrue(await self.worker.run_once())
+        row = self._row("job_retry_text")
+        self.assertEqual(row["status"], "succeeded")
+        self.assertEqual(row["attempt"], 2)
+        self.assertEqual(self._goal_status("goal_retry_text"), "reported")
+        self.assertEqual(self._messages(), 1)
+
+        await self.worker.run_once()
+        self.assertEqual(self._messages(), 1)
+        self.assertEqual(self._goal_status("goal_retry_text"), "reported")
+
+    async def test_text_goal_exhausted_retries_mark_both_failed(self):
+        self._insert_goal("goal_exhausted")
+        self._insert_job("job_exhausted", goal_id="goal_exhausted")
+        self.worker.reply_generator = _FlakyReplyGenerator(failures=5)
+
+        self.assertTrue(await self.worker.run_once())
+        self.assertEqual(self._row("job_exhausted")["status"], "retry_wait")
+        self.assertEqual(self._goal_status("goal_exhausted"), "pending")
+
+        self.assertTrue(await self.worker.run_once())
+        row = self._row("job_exhausted")
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["attempt"], 2)
+        self.assertEqual(self._goal_status("goal_exhausted"), "failed")
+        self.assertEqual(self._messages(), 0)
 
     async def test_action_goal_commits_before_delivery_and_never_reclaims(self):
         self._insert_goal("goal_action", action_intent="selfie")

@@ -506,7 +506,73 @@ class PersistDeliveryTests(_FencingTestCase):
         row = self._row("job_goal_fail")
         self.assertEqual(row["status"], "retry_wait")
         self.assertEqual(row["attempt_count"], 1)
-        self.assertEqual(self._goal_status("goal_fail"), "failed")
+        self.assertEqual(self._goal_status("goal_fail"), "pending")
+
+    def test_goal_failure_exhausts_budget_marks_both_failed(self):
+        self._insert_goal("goal_fail_end")
+        self._insert_job("job_goal_fail_end", goal_id="goal_fail_end", max_attempts=2)
+        first = self.repo.claim_due_job(300, "run_end_1")
+        self.assertTrue(
+            self.repo.fail_goal_job(
+                first, goal_id="goal_fail_end", error_code="provider_timeout"
+            )
+        )
+        second = self.repo.claim_due_job(300, "run_end_2")
+        self.assertEqual(second.lease_generation, first.lease_generation + 1)
+        self.assertTrue(
+            self.repo.fail_goal_job(
+                second, goal_id="goal_fail_end", error_code="provider_timeout"
+            )
+        )
+
+        row = self._row("job_goal_fail_end")
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["attempt_count"], 2)
+        self.assertEqual(self._goal_status("goal_fail_end"), "failed")
+
+    def test_retry_after_goal_failure_delivers_once(self):
+        self._insert_goal("goal_retry")
+        self._insert_job("job_goal_retry", goal_id="goal_retry", max_attempts=2)
+        first = self.repo.claim_due_job(300, "run_retry_1")
+        self.assertTrue(
+            self.repo.fail_goal_job(
+                first, goal_id="goal_retry", error_code="provider_timeout"
+            )
+        )
+        self.assertEqual(self._goal_status("goal_retry"), "pending")
+
+        second = self.repo.claim_due_job(300, "run_retry_2")
+        messages = self.repo.persist_delivery(
+            job=second,
+            preference=_preferences("u_a1"),
+            schedule=None,
+            conversation_id="conv_a1",
+            reply_segments=("hello",),
+            content_parts=(),
+            sticker_placement="after_text",
+            agent_turn_id="run_retry_2",
+            goal_result_status="success",
+        )
+
+        self.assertEqual(len(messages), 1)
+        row = self._row("job_goal_retry")
+        self.assertEqual(row["status"], "succeeded")
+        self.assertEqual(row["attempt_count"], 2)
+        self.assertEqual(self._goal_status("goal_retry"), "reported")
+
+        late = self.repo.persist_delivery(
+            job=first,
+            preference=_preferences("u_a1"),
+            schedule=None,
+            conversation_id="conv_a1",
+            reply_segments=("late",),
+            content_parts=(),
+            sticker_placement="after_text",
+            agent_turn_id="run_retry_1",
+            goal_result_status="success",
+        )
+        self.assertEqual(late, [])
+        self.assertEqual(self._messages(), 1)
 
     def test_expired_lease_cannot_persist_delivery(self):
         self._insert_job("job_persist_lease")
