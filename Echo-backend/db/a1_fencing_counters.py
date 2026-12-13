@@ -254,7 +254,7 @@ def _wait_for_drain(
     if not wait_for_drain:
         raise MigrationDrainTimeout(
             f"存在 {valid} 条有效租约的在途记录；停服后请等待租约过期，"
-            "或使用 --wait-for-drain。"
+            "或去掉 --no-wait-for-drain 以等待租约过期。"
         )
     deadline = time.monotonic() + max(max_wait_seconds, 0)
     while valid > 0:

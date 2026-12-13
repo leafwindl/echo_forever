@@ -1,11 +1,11 @@
 # A1 实施报告：Fencing 与领取身份
 
-日期：2026-12-13（初版；同日两轮审查修复后修订）
+日期：2026-12-13（初版；同日两轮审查修复后修订；2026-12-14 A1 收尾）
 依据：《Echo 后端架构与代码规范 v2.1.3》§3.3/§3.6、《Echo A4 技术实施方案》、A1 任务书。
 范围：**只做 A1**。未改 A4 契约、未实施 A2/A3、未创建 Task 层、未扩大 Gateway 改造、未连接生产库（`42.193.236.243`）、未执行生产迁移、未清理历史数据。
 数据库：只在本地隔离 PostgreSQL（容器 `echo-a1-pg`，`127.0.0.1:55433/echo_a1_test`）演练与测试。
 
-> **修订说明**：A1-4 独立审查判定 BLOCK，指出两个 P1：动作 Goal 交付前未在同一事务提交 Job 终态与 Goal reported；旧 generation 回收后 Job 可能长期 running。本版已修复并补测试，待审查方复验。修复记录见 §8。
+> **修订说明**：A1-4 独立审查判定 BLOCK，指出动作 Goal 交付前未在同一事务提交 Job 终态、旧 generation 回收后 Job 可能长期 running；复验又指出 `fail_goal_job` 提前终止可重试失败。三处 P1 均已修复并补测试（`62bde53`、`bb1a707`）。本轮按收尾决定补 A1-15 用户权威操作测试、修正 CLI 文案，并把 A1-11 静态门禁与默认 drain 放行测试记为 Follow-up；决定见 §6.1。
 
 ---
 
@@ -154,6 +154,8 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 | 文件 | 改动 |
 | --- | --- |
 | `Echo-backend/db/a1_fencing_counters.py`（新增） | 迁移 CLI：阶段机、中断恢复、回滚、校验、完成标记 |
+| `scripts/migrate_a1_fencing_counters.py`（新增） | 迁移 CLI 入口：`--stop-after`、`--rollback`、`--rehearsal`、`--max-drain-wait`、`--no-wait-for-drain` |
+| `scripts/rehearse_a1_migration.py`（新增） | 隔离库 12 场景演练脚本 |
 | `Echo-backend/db/postgres_schema.py` | 三表新列、`outbound_deliveries` CHECK 扩展、索引 |
 | `Echo-backend/db/postgres_connection.py` | 迁移锁与连接参数 |
 | `Echo-backend/main.py` | 启动时 schema 校验（不自动迁移） |
@@ -196,6 +198,16 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 | `Echo-backend/tests/test_a1_proactive_worker_integration.py`（新增） | 端到端 9 场景（含模型失败重试成功、重试耗尽两条路径） |
 | `doc/A1_IMPLEMENTATION_REPORT.md`（新增） | 本报告 |
 
+### 4.5 A1 收尾（本轮）
+
+| 文件 | 改动 |
+| --- | --- |
+| `Echo-backend/tests/test_a1_chat_fencing.py` | 新增 `UserAuthorityTests` 2 例：`clear_context` 在有效/过期租约下都照常取消，旧 Worker 的 complete/fail/reschedule 全部拒绝 |
+| `Echo-backend/tests/test_a1_proactive_fencing.py` | 新增 `UserAuthorityTests` 2 例：`delete_schedule` 终止 running/retry_wait Job，旧 Worker 的 suppress/defer/fail 全部拒绝 |
+| `Echo-backend/db/a1_fencing_counters.py` | 修正 drain 报错文案：`--wait-for-drain` → `--no-wait-for-drain` |
+| `doc/A1_IMPLEMENTATION_REPORT.md` | 同步测试结果、六项决定与 Follow-up |
+| `doc/A1_技术实施方案与测试清单.md` | 标注 Done / Follow-up / Accepted Limitation，同步实际路径 |
+
 ---
 
 ## 5. 测试
@@ -214,15 +226,15 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 | 8 | 业务失败消耗 attempt | `test_goal_failure_consumes_one_attempt`、文本 fail 用例 |
 | 9 | recovery 上限 | fencing 恢复上限用例（超限转 failed） |
 | 10 | 三表迁移/重复/中断 | `test_a1_migration.py` 12 场景 |
-| 11 | 旧代码迁移后写入 | `new_code_gate`、`valid_lease`、`new_code_rollback_gate` |
+| 11 | 旧代码迁移后写入 | `new_code_gate`、`valid_lease`、`new_code_rollback_gate`；静态源码门禁（A1-11）记 Follow-up |
 | 12 | 事务内副作用 | `persist_delivery` 原子性用例、`complete_goal_job` 交付前提交用例 |
+| 附加 | A1-15 用户权威操作 | `test_a1_chat_fencing.UserAuthorityTests`、`test_a1_proactive_fencing.UserAuthorityTests` |
 
-### 5.2 本轮运行结果（2026-12-13）
+### 5.2 本轮运行结果（2026-12-14）
 
-- `test_a1_proactive_fencing`：**22 passed**（57.93s）。
-- `test_a1_proactive_worker_integration`：**9 passed**（28.92s），含真实 Worker 的“失败后重试成功只交付一次”和“连续失败耗尽预算”。
-- `test_proactive_chat_feature + test_agent_run_repository`（带隔离库环境）：**53 passed**（17.38s）。
-- 后端全量 `python -B -m pytest Echo-backend/tests -q`：**885 passed, 8 skipped, 211 subtests passed**（214.44s）；8 skipped 全为 `test_speaker_lab.py` 的 `isolated lab DB only`。
+- `test_a1_chat_fencing + test_a1_proactive_fencing`：**47 passed**（87.21s），含本轮新增 A1-15 用户权威操作 4 例。
+- `test_a1_proactive_worker_integration + test_proactive_chat_feature + test_agent_run_repository`（带隔离库环境）：**62 passed**（31.05s）。
+- 后端全量 `python -B -m pytest Echo-backend/tests -q`：**889 passed, 8 skipped, 211 subtests passed**（184.89s）；8 skipped 全为 `test_speaker_lab.py` 的 `isolated lab DB only`。
 - `python -B scripts/check_architecture.py`：**Architecture check passed**。
 
 ### 5.3 隔离数据库
@@ -244,6 +256,17 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 3. 迁移采用停写排空窗口，期间主动消息与聊天 Turn 会短暂暂停；不适用于零停机场景。
 4. 动作执行后的兜底文案（`_deliver_goal_actions` 失败时转文本）仍会消耗一次业务 attempt，属既有产品语义，未改。
 
+### 6.1 与《A1 技术实施方案与测试清单》的六项差距决定
+
+| # | 差距 | 决定 | 状态 |
+| --- | --- | --- | --- |
+| 1 | A1-15 用户权威操作缺专项回归 | 补 `clear_context` / `delete_schedule` 各 2 例；先测后改，未暴露实现错误，fencing 主体未动 | **Done** |
+| 2 | CLI 文案误写 `--wait-for-drain` | 改为 `--no-wait-for-drain` | **Done** |
+| 3 | A1-11 源码静态门禁缺失 | 记为 P1，后续补；当前不扩大静态扫描范围 | **Follow-up** |
+| 4 | 默认 drain 自动放行路径无测试 | 记为生产迁移前置验证，迁移前必须完成；不阻断当前开发 | **Follow-up** |
+| 5 | CLI 无 `--stage` | 接受从头幂等重跑恢复：`_in_progress` 标记 + 各阶段幂等；中断恢复测试证明重跑不破坏数据、不重复迁移。与原清单的 `--stage` 差异在此明确记录 | **Accepted Limitation** |
+| 6 | A4 参数名仍为 `claim_attempt` | 保留兼容接口，不重新修改 A4；内部实际承载 `lease_generation` 语义，未来统一接口整理时再改名 | **Accepted Limitation** |
+
 ---
 
 ## 7. 结论
@@ -251,11 +274,14 @@ UPDATE ... WHERE <业务键> AND status = '<期望状态>'
 - A1-1 盘点、A1-2 迁移、A1-3 聊天 fencing、A1-4 主动消息 fencing 均已实施，并经过多轮独立审查修复。
 - 三表写入点全部改为 `lease_generation` 校验；旧 Worker 在 claim/complete/fail/retry/recovery/交付各路径均被拒绝。
 - 迁移在隔离库完成 12 场景演练与回滚验证，未接触生产。
-- 三个 P1（交付前未提交终态、旧代次阻断、可重试失败保留 Goal）已修复并提交到 `62bde53`，等待审查方复验；PASS 前不 Push。
+- 本轮收尾补 A1-15 用户权威操作 4 例、修正 CLI 文案；A1-11 静态门禁与默认 drain 放行测试记录为 Follow-up；`--stage` 与 `claim_attempt` 记为 Accepted Limitation。
+- A1 可进入独立审查（Codex）；审查 PASS 前不 Push。
 
 ## 8. 本轮修复记录（审查 P1）
 
 1. **P1-1 动作 Goal 交付前未提交终态**：原实现先 `mark_goal_reported` 再执行外部动作，Job 一直 running，租约到期后可能被重复领取并重复交付。现改为交付前调用 `complete_goal_job`，在同一事务内把 Job 置 succeeded、Goal 置 reported；失败则跳过交付。文本路径由 `persist_delivery` 同一事务完成同等收尾。
 2. **P1-2 旧 generation 回收后 Job 长期 running**：`fail_goal_job` / `suppress_goal_job` 现在与 complete 一样校验 generation 与租约有效性；suppress 置终态，fail 按预算置 retry_wait 或 failed；`_execute_goal_actions` 在调用 Agent 前检查 owner 与代次，旧 Worker 不再进入动作执行。
 3. **P1-3 可重试失败被提前终止**（本轮 BLOCK）：`fail_goal_job` 原实现无论预算是否耗尽都把 Goal 置 failed，导致 Job 进入 retry_wait 后第二次领取无法通过 `persist_delivery` 的 pending 门禁，最终无消息、Job 停在 running。现改为：还有业务预算时 Job→retry_wait、Goal 保持 pending；预算耗尽时 Job 与 Goal 一起置 failed。新增 2 个仓储用例与 2 个真实 Worker 端到端用例。
-4. 新增用例合计：fencing 22、worker integration 9；全量 885 passed，`check_architecture.py` 通过。
+4. 新增用例合计：fencing 47（含 A1-15 4 例）、worker integration 9；全量 889 passed，`check_architecture.py` 通过。
+5. **A1-15 用户权威操作**（本轮）：`clear_context` 在有效租约与过期租约下都照常取消 Turn，旧 Worker 的 complete/fail/reschedule 全部拒绝；`delete_schedule` 终止 running/retry_wait Job，旧 Worker 的 suppress/defer/fail 全部拒绝。先写测试后跑，未暴露 fencing 实现错误，故未改主体逻辑。
+6. **CLI 文案**（本轮）：drain 报错由 `--wait-for-drain` 改为真实参数 `--no-wait-for-drain`。

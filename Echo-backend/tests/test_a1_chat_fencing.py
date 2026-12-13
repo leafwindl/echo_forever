@@ -28,6 +28,7 @@ from features.chat.domain.entities import (
     PreparedChatReply,
 )
 from features.chat.infrastructure import async_postgres_repository
+from features.chat.infrastructure import postgres_repositories
 from features.chat.infrastructure.async_postgres_repository import (
     PostgresAsyncChatRepository,
 )
@@ -633,6 +634,58 @@ class DeliveryFencingTests(_FencingTestCase):
                 "WHERE delivery_id = 'dlv_live'"
             )
         self.assertFalse(self.repo.delivery_claim_is_live("dlv_live", generation))
+
+
+class UserAuthorityTests(_FencingTestCase):
+    """A1-15：用户权威操作不校验 generation，旧 Worker 不能覆盖其结果。"""
+
+    def test_clear_context_cancels_live_turn_and_blocks_old_worker(self):
+        self._insert_turn("turn_clear")
+        turn = self.repo.claim_due_turn(300, "run_clear")
+        self.assertIsNotNone(turn)
+        self.assertEqual(turn.lease_generation, 1)
+
+        _deleted, _reset, cancelled = postgres_repositories.clear_context("u_a1")
+
+        self.assertIn("run_clear", cancelled)
+        row = self._row("turn_clear")
+        self.assertEqual(row["status"], "cancelled")
+        self.assertEqual(row["error_code"], "conversation_cleared")
+        self.assertEqual(row["lease_generation"], 1)  # 保留代次，便于审计
+
+        self.assertIsNone(
+            self.repo.complete_turn(turn, _reply("run_clear"), _presentation())
+        )
+        self.assertFalse(
+            self.repo.fail_turn("turn_clear", "old_worker", turn.lease_generation)
+        )
+        self.assertFalse(
+            self.repo.reschedule_turn("turn_clear", 250, turn.lease_generation)
+        )
+        self.assertEqual(self._row("turn_clear")["status"], "cancelled")
+        self.assertIsNone(self.repo.claim_due_turn(300, "run_late"))
+
+    def test_clear_context_cancels_turn_with_expired_lease(self):
+        # 用户清空上下文不受租约是否有效影响；旧 Worker 恢复后仍不能写回。
+        self._insert_turn("turn_clear_expired")
+        turn = self.repo.claim_due_turn(300, "run_clear_expired")
+        self.assertIsNotNone(turn)
+        self._expire_lease("turn_clear_expired")
+
+        _deleted, _reset, cancelled = postgres_repositories.clear_context("u_a1")
+
+        self.assertIn("run_clear_expired", cancelled)
+        self.assertEqual(self._row("turn_clear_expired")["status"], "cancelled")
+        self.assertIsNone(
+            self.repo.complete_turn(
+                turn, _reply("run_clear_expired"), _presentation()
+            )
+        )
+        self.assertFalse(
+            self.repo.fail_turn(
+                "turn_clear_expired", "old_worker", turn.lease_generation
+            )
+        )
 
 
 if __name__ == "__main__":

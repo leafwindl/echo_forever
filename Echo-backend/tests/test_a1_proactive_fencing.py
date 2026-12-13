@@ -679,5 +679,66 @@ class LockAndClockWaitTests(_FencingTestCase):
         self.assertEqual(self._messages(), before)
 
 
+class UserAuthorityTests(_FencingTestCase):
+    """A1-15：用户删除 schedule 不校验 generation，旧 Worker 不能覆盖其结果。"""
+
+    def _insert_schedule(self, schedule_id: str) -> None:
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_schedules (
+                    schedule_id, user_id, created_by, schedule_type, intent, next_run_at
+                ) VALUES (%s, 'u_a1', 'user_request', 'once', 'test', NOW())
+                """,
+                (schedule_id,),
+            )
+
+    def _schedule_count(self, schedule_id: str) -> int:
+        with psycopg.connect(self.url) as conn, conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM chat_schedules WHERE schedule_id = %s",
+                (schedule_id,),
+            )
+            return int(cursor.fetchone()[0])
+
+    def test_delete_schedule_suppresses_live_job_and_blocks_old_worker(self):
+        self._insert_schedule("sch_del")
+        self._insert_job("job_del", status="pending", schedule_id="sch_del")
+        job = self.repo.claim_due_job(300, "run_old")
+        self.assertIsNotNone(job)
+        self.assertEqual(job.lease_generation, 1)
+
+        self.assertTrue(self.repo.delete_schedule("u_a1", "sch_del"))
+
+        row = self._row("job_del")
+        self.assertEqual(row["status"], "suppressed")
+        self.assertEqual(row["error_code"], "schedule_deleted")
+        self.assertEqual(self._schedule_count("sch_del"), 0)
+
+        self.assertFalse(
+            self.repo.suppress_job("job_del", "old", job.lease_generation)
+        )
+        self.assertFalse(
+            self.repo.defer_job_to(
+                "job_del",
+                datetime.now(UTC) + timedelta(seconds=10),
+                "old",
+                job.lease_generation,
+            )
+        )
+        self.assertFalse(self.repo.fail_job(job, "old_worker"))
+        self.assertIsNone(self.repo.claim_due_job(300, "run_late"))
+        self.assertEqual(self._row("job_del")["status"], "suppressed")
+
+    def test_delete_schedule_suppresses_retry_wait_job(self):
+        self._insert_schedule("sch_retry")
+        self._insert_job("job_retry", status="retry_wait", schedule_id="sch_retry")
+
+        self.assertTrue(self.repo.delete_schedule("u_a1", "sch_retry"))
+
+        self.assertEqual(self._row("job_retry")["status"], "suppressed")
+        self.assertEqual(self._schedule_count("sch_retry"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
