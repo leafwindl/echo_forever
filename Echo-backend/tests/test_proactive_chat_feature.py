@@ -136,6 +136,7 @@ class _DeletedScheduleRepository:
             status="running",
             attempt_count=1,
             max_attempts=2,
+            lease_generation=1,
         )
         self.suppressed = []
 
@@ -143,13 +144,13 @@ class _DeletedScheduleRepository:
         self.last_claim_run_id = run_id
         return self.job
 
-    def job_run_owner_state(self, _job_id, _run_id, _claim_attempt):
+    def job_run_owner_state(self, _job_id, _run_id, _lease_generation):
         return None
 
     def load_job_context(self, _job):
         return SimpleNamespace(enabled=True), None, "conversation_a"
 
-    def suppress_job(self, job_id, reason, claim_attempt=None):
+    def suppress_job(self, job_id, reason, lease_generation=None):
         self.suppressed.append((job_id, reason))
 
 
@@ -164,6 +165,7 @@ class _DueSpontaneousJobRepository:
             status="running",
             attempt_count=1,
             max_attempts=2,
+            lease_generation=1,
         )
         self.preference = SimpleNamespace(
             enabled=True,
@@ -181,7 +183,7 @@ class _DueSpontaneousJobRepository:
         self.last_claim_run_id = run_id
         return self.job
 
-    def job_run_owner_state(self, _job_id, _run_id, _claim_attempt):
+    def job_run_owner_state(self, _job_id, _run_id, _lease_generation):
         return None
 
     def load_job_context(self, _job):
@@ -196,7 +198,7 @@ class _DueSpontaneousJobRepository:
     def has_recent_assistant_content(self, _user_id, _conversation_id, _segments):
         return self.duplicate_delivery
 
-    def suppress_job(self, job_id, reason, claim_attempt=None):
+    def suppress_job(self, job_id, reason, lease_generation=None):
         self.suppressed.append((job_id, reason))
 
 
@@ -212,6 +214,7 @@ class _DueExplicitScheduleRepository(_DueSpontaneousJobRepository):
             status="running",
             attempt_count=1,
             max_attempts=2,
+            lease_generation=1,
         )
         self.schedule = SimpleNamespace(
             schedule_id="schedule_explicit",

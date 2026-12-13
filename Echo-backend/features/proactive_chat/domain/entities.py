@@ -58,6 +58,7 @@ class ProactiveChatJob:
     attempt_count: int
     max_attempts: int
     goal_id: str | None = None
+    lease_generation: int = 0
 
 
 @dataclass(frozen=True)

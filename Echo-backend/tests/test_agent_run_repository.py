@@ -570,7 +570,8 @@ class ProactiveClaimBindingTests(_DatabaseTestCase):
         state = get_job_owner_state(self.job_id)
         self.assertEqual(state[0], "running")
         self.assertEqual(state[2], run_id)
-        self.assertEqual(claimed.attempt_count, 1)
+        self.assertEqual(claimed.lease_generation, 1)
+        self.assertEqual(claimed.attempt_count, 0)
 
     def test_old_claim_cannot_fail_new_claim(self):
         """旧领取的迟到失败不得改变新领取的终态。"""
@@ -584,13 +585,14 @@ class ProactiveClaimBindingTests(_DatabaseTestCase):
             )
             conn.commit()
         new_job = self.proactive.claim_due_job(300, "run_a4p_newf")
-        self.assertEqual(new_job.attempt_count, 2)
+        self.assertEqual(new_job.lease_generation, 2)
+        self.assertEqual(new_job.attempt_count, 0)
 
         self.proactive.fail_job(old_job, "old_worker")
         self.assertEqual(get_job_owner_state(self.job_id)[0], "running")
 
         self.proactive.fail_job(new_job, "new_worker")
-        self.assertEqual(get_job_owner_state(self.job_id)[0], "failed")
+        self.assertEqual(get_job_owner_state(self.job_id)[0], "retry_wait")
 
     def test_old_claim_cannot_persist_delivery(self):
         """旧领取的迟到交付必须零消息、零状态变更。"""
@@ -653,13 +655,13 @@ class ProactiveClaimBindingTests(_DatabaseTestCase):
             )
             conn.commit()
         claimed = self.proactive.claim_due_job(300, "run_a4p_newx")
-        self.assertEqual(claimed.attempt_count, 2)
+        self.assertEqual(claimed.lease_generation, 2)
 
-        # 旧领取（attempt=1）压制应被拒绝
-        self.proactive.suppress_job(self.job_id, "old_worker", claim_attempt=1)
+        # 旧领取（generation=1）压制应被拒绝
+        self.proactive.suppress_job(self.job_id, "old_worker", lease_generation=1)
         self.assertEqual(get_job_owner_state(self.job_id)[0], "running")
-        # 新领取（attempt=2）可以压制
-        self.proactive.suppress_job(self.job_id, "new_worker", claim_attempt=2)
+        # 新领取（generation=2）可以压制
+        self.proactive.suppress_job(self.job_id, "new_worker", lease_generation=2)
         self.assertEqual(get_job_owner_state(self.job_id)[0], "suppressed")
 
     def test_reclaim_updates_run_and_old_run_is_reaped(self):
@@ -680,7 +682,7 @@ class ProactiveClaimBindingTests(_DatabaseTestCase):
         new_run = f"run_a4p_new_{uuid.uuid4().hex[:8]}"
         claimed = self.proactive.claim_due_job(300, new_run)
         self.assertIsNotNone(claimed)
-        self.assertEqual(claimed.attempt_count, 2)
+        self.assertEqual(claimed.lease_generation, 2)
         self.repository.start(
             new_run, self.user_id, "objective", "proactive", 6,
             owner_ref=self.job_id, owner_kind="proactive_job",

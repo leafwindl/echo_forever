@@ -308,6 +308,22 @@
 
 **未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
 
+### 5.10 A1-4 Proactive 全链路 Fencing（2026-12-13）
+
+| 项 | 实施 |
+| --- | --- |
+| claim | `claim_due_job` 只 +`lease_generation`；领取条件加 `attempt_count<max_attempts AND recovery_count<max_recoveries`；耗尽行先收敛 |
+| 回收 | 租约过期只 +`recovery_count`；达上限落 `failed/recovery_exhausted`；不改 `scheduled_for`（避免同 schedule 唯一冲突） |
+| 回写 | `suppress_job` / `defer_job_to` / `fail_job` 改为「SELECT FOR UPDATE → 校验 generation/租约 → 最终 UPDATE 带 `clock_timestamp()`」；suppress/fail +`attempt_count` 且 known；defer 不计数 |
+| 交付 | `persist_delivery` SELECT 校验 generation/租约；succeeded 与 schedule_inactive 分支 +`attempt_count`；最终 UPDATE 用数据库时钟复核 |
+| 新建/复活 | `_insert_job` 新行写 known=TRUE/version=3；ON CONFLICT 复活重置 `attempt_count/recovery_count` 并置 known=TRUE |
+| worker | 全部回写传 `job.lease_generation`；补齐两处 quiet_hours `defer_job_to` 的 generation |
+| 测试 | 新增 `test_a1_proactive_fencing.py` 15 项（claim/owner/旧 generation/过期租约/崩溃恢复/恢复上限/业务失败/让位/僵尸收敛/persist/锁等待+时钟偏差）；A4 proactive 断言更新 |
+
+验证：11 个相关测试文件 **288 项 passed**；架构 passed；ruff 新增/修改行 passed。
+
+**未做**：A4 接口正式改名（A1-5）；A1-6 整体集成与交付；生产迁移。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*
