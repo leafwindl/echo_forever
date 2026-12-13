@@ -13,6 +13,8 @@ attempt_count、恢复上限、业务失败计数、让位不计数、投递 fen
 from __future__ import annotations
 
 import os
+import threading
+import time
 import unittest
 import uuid
 
@@ -92,6 +94,7 @@ class _FencingTestCase(unittest.TestCase):
         max_recoveries: int = 5,
         lease_seconds: int | None = None,
         conversation_id: str = "conv_a1",
+        channel: str = "app_chat",
     ) -> None:
         with psycopg.connect(self.url) as conn:
             conn.execute(
@@ -102,7 +105,7 @@ class _FencingTestCase(unittest.TestCase):
                     collect_until, collect_deadline, attempt_count, max_attempts,
                     max_recoveries, attempt_count_known, counter_migration_version
                 ) VALUES (
-                    %s, 'u_a1', %s, 'app_chat', %s, 1, 1,
+                    %s, 'u_a1', %s, %s, %s, 1, 1,
                     NOW() - INTERVAL '1 second', NOW() + INTERVAL '10 seconds',
                     %s, %s, %s, TRUE, 3
                 )
@@ -110,6 +113,7 @@ class _FencingTestCase(unittest.TestCase):
                 (
                     turn_id,
                     conversation_id,
+                    channel,
                     status,
                     attempt_count,
                     max_attempts,
@@ -311,6 +315,67 @@ class RecoveryAndBudgetTests(_FencingTestCase):
         self.assertEqual(again.lease_generation, 2)
 
 
+class LockWaitLeaseTests(_FencingTestCase):
+    def test_complete_rejects_when_lease_expires_while_waiting_for_row_lock(self):
+        self._insert_turn("turn_lock")
+        turn = self.repo.claim_due_turn(1, "run_lock")
+        self.assertIsNotNone(turn)
+
+        holder = psycopg.connect(self.url)
+        try:
+            with holder.cursor() as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM chat_turn_jobs WHERE turn_id = %s FOR UPDATE",
+                    ("turn_lock",),
+                )
+            result: dict = {}
+
+            def worker() -> None:
+                try:
+                    result["group"] = self.repo.complete_turn(
+                        turn, _reply("run_lock"), _presentation()
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = exc
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            time.sleep(1.5)  # 租约 TTL=1s，等待期间已真实过期
+            holder.commit()
+            thread.join(10)
+
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn("error", result)
+            self.assertIsNone(result.get("group"))
+            with psycopg.connect(self.url) as conn, conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM chat_messages WHERE agent_turn_id = %s",
+                    ("turn_lock",),
+                )
+                self.assertEqual(cursor.fetchone()[0], 0)
+            self.assertEqual(self._row("turn_lock")["status"], "running")
+        finally:
+            holder.close()
+
+
+class OutboxMigrationContractTests(_FencingTestCase):
+    def test_completed_wechat_turn_inserts_migrated_outbound_row(self):
+        self._insert_turn("turn_outbox", channel="wechat")
+        turn = self.repo.claim_due_turn(300, "run_outbox")
+        self.assertIsNotNone(turn)
+
+        group = self.repo.complete_turn(turn, _reply("run_outbox"), _presentation())
+        self.assertIsNotNone(group)
+
+        with psycopg.connect(self.url) as conn, conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT attempt_count_known, counter_migration_version, status "
+                "FROM outbound_deliveries WHERE turn_id = 'turn_outbox'"
+            )
+            row = cursor.fetchone()
+        self.assertEqual(tuple(row), (True, 3, "pending"))
+
+
 class DeliveryFencingTests(_FencingTestCase):
     def test_delivery_writes_require_current_generation_and_lease(self):
         self._insert_delivery("dlv_a", turn_id="turn_dlv_a")
@@ -363,6 +428,20 @@ class DeliveryFencingTests(_FencingTestCase):
                 delivery_id, int(delivery["lease_generation"])
             )
         )
+
+    def test_delivery_claim_liveness_requires_live_lease(self):
+        self._insert_delivery("dlv_live", turn_id="turn_dlv_live")
+        delivery = self.repo.claim_delivery(300)
+        self.assertIsNotNone(delivery)
+        generation = int(delivery["lease_generation"])
+        self.assertTrue(self.repo.delivery_claim_is_live("dlv_live", generation))
+
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                "UPDATE outbound_deliveries SET lease_expires_at = NOW() - INTERVAL '1 minute' "
+                "WHERE delivery_id = 'dlv_live'"
+            )
+        self.assertFalse(self.repo.delivery_claim_is_live("dlv_live", generation))
 
 
 if __name__ == "__main__":

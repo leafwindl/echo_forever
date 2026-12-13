@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 from db.postgres_connection import get_connection, transaction
 
@@ -211,7 +212,7 @@ class PostgresAsyncChatRepository:
                     updated_at = NOW()
                 WHERE status = 'running'
                   AND lease_expires_at IS NOT NULL
-                  AND lease_expires_at < NOW()
+                  AND lease_expires_at < clock_timestamp()
                 """
             )
             # 3) 选行：同样的预算条件保证耗尽行不再被领取。
@@ -243,7 +244,7 @@ class PostgresAsyncChatRepository:
                 SET status = 'running',
                     lease_generation = lease_generation + 1,
                     started_at = NOW(),
-                    lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                    lease_expires_at = clock_timestamp() + (%s * INTERVAL '1 second'),
                     agent_run_id = %s,
                     updated_at = NOW(),
                     error_code = NULL
@@ -268,7 +269,7 @@ class PostgresAsyncChatRepository:
             cursor.execute(
                 """
                 SELECT status, lease_generation, agent_run_id,
-                       (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                       (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
                            AS lease_expired
                 FROM chat_turn_jobs WHERE turn_id = %s
                 """,
@@ -306,7 +307,7 @@ class PostgresAsyncChatRepository:
                   AND status = 'running'
                   AND lease_generation = %s
                   AND lease_expires_at IS NOT NULL
-                  AND lease_expires_at > NOW()
+                  AND lease_expires_at > clock_timestamp()
                 """,
                 (run_id, turn_id, max(int(lease_generation), 0)),
             )
@@ -408,9 +409,7 @@ class PostgresAsyncChatRepository:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT status, lease_generation, agent_run_id,
-                           (lease_expires_at IS NOT NULL AND lease_expires_at > NOW())
-                               AS lease_valid
+                    SELECT status, lease_generation, agent_run_id, lease_expires_at
                     FROM chat_turn_jobs
                     WHERE turn_id = %s
                     FOR UPDATE
@@ -424,7 +423,9 @@ class PostgresAsyncChatRepository:
                 # generation 回答"谁持有"，租约回答"持有是否仍有效"。
                 if int(current["lease_generation"]) != int(turn.lease_generation):
                     return None
-                if not bool(current["lease_valid"]):
+                # 行锁可能等待了一段时间；必须用真实时钟重新判断租约。
+                lease_expires_at = current["lease_expires_at"]
+                if lease_expires_at is None or lease_expires_at <= datetime.now(UTC):
                     return None
                 if str(current["agent_run_id"] or "") != str(reply.run_id or ""):
                     return None
@@ -544,7 +545,7 @@ class PostgresAsyncChatRepository:
                         error_code = %s
                     WHERE turn_id = %s AND status = 'running'
                       AND lease_generation = %s AND agent_run_id = %s
-                      AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
+                      AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
                     """,
                     (
                         reply.run_id or None,
@@ -562,8 +563,9 @@ class PostgresAsyncChatRepository:
                     cursor.execute(
                         """
                         INSERT INTO outbound_deliveries (
-                            delivery_id, turn_id, user_id, channel, reply_group_id
-                        ) VALUES (%s, %s, %s, %s, %s)
+                            delivery_id, turn_id, user_id, channel, reply_group_id,
+                            attempt_count_known, counter_migration_version
+                        ) VALUES (%s, %s, %s, %s, %s, TRUE, 3)
                         ON CONFLICT (turn_id, channel) DO NOTHING
                         """,
                         (
@@ -601,13 +603,13 @@ class PostgresAsyncChatRepository:
                 UPDATE outbound_deliveries d
                 SET status = 'sending',
                     lease_generation = lease_generation + 1,
-                    lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                    lease_expires_at = clock_timestamp() + (%s * INTERVAL '1 second'),
                     updated_at = NOW()
                 WHERE d.delivery_id = (
                     SELECT delivery_id FROM outbound_deliveries
                     WHERE status IN ('pending', 'retry')
                       AND next_attempt_at <= NOW()
-                      AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+                      AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp())
                       AND attempt_count < max_attempts
                       AND recovery_count < max_recoveries
                     ORDER BY next_attempt_at ASC, created_at ASC
@@ -621,6 +623,21 @@ class PostgresAsyncChatRepository:
             )
             row = cursor.fetchone()
         return dict(row) if row is not None else None
+
+    def delivery_claim_is_live(self, delivery_id: str, lease_generation: int) -> bool:
+        """渠道调用前确认仍持有有效的 sending 租约。"""
+        with get_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1 FROM outbound_deliveries
+                WHERE delivery_id = %s AND status = 'sending'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                """,
+                (delivery_id, max(int(lease_generation), 0)),
+            )
+            return cursor.fetchone() is not None
 
     def mark_delivery_delivered(
         self, delivery_id: str, lease_generation: int
@@ -636,7 +653,7 @@ class PostgresAsyncChatRepository:
                     lease_expires_at = NULL, last_error = NULL, updated_at = NOW()
                 WHERE delivery_id = %s AND status = 'sending'
                   AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
                 """,
                 (delivery_id, max(int(lease_generation), 0)),
             )
@@ -669,7 +686,7 @@ class PostgresAsyncChatRepository:
                     updated_at = NOW()
                 WHERE delivery_id = %s AND status = 'sending'
                   AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
                 """,
                 (
                     delay_seconds,
@@ -731,15 +748,23 @@ class PostgresAsyncChatRepository:
     ) -> bool:
         """回复已落库但渠道投递失败：保留内容，等后续重试投递。
 
-        completed 行没有有效租约，因此这里只 CAS generation（旧 owner 仍会被拒）。
+        completed 行没有有效租约，接受 generation 校验即可；running 行仍要求
+        租约有效，避免过期未重领的旧 owner 写入。
         """
         with transaction() as conn, conn.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE chat_turn_jobs
                 SET status = 'delivery_failed', error_code = %s, updated_at = NOW()
-                WHERE turn_id = %s AND status IN ('completed', 'running')
-                  AND lease_generation = %s
+                WHERE turn_id = %s AND lease_generation = %s
+                  AND (
+                    status = 'completed'
+                    OR (
+                      status = 'running'
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at > clock_timestamp()
+                    )
+                  )
                 """,
                 (error_code[:120], turn_id, max(int(lease_generation), 0)),
             )
@@ -752,7 +777,7 @@ class PostgresAsyncChatRepository:
                 UPDATE chat_turn_jobs
                 SET status = 'running',
                     lease_generation = lease_generation + 1,
-                    lease_expires_at = NOW() + (%s * INTERVAL '1 second'),
+                    lease_expires_at = clock_timestamp() + (%s * INTERVAL '1 second'),
                     updated_at = NOW()
                 WHERE turn_id = (
                     SELECT turn_id FROM chat_turn_jobs
@@ -820,7 +845,7 @@ class PostgresAsyncChatRepository:
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
                 WHERE turn_id = %s AND status = 'running'
                   AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
                 """,
                 (turn_id, max(int(lease_generation), 0)),
             )
@@ -838,7 +863,7 @@ class PostgresAsyncChatRepository:
                     lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW()
                 WHERE turn_id = %s AND status = 'running'
                   AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
                 """,
                 (error_code[:120], turn_id, max(int(lease_generation), 0)),
             )
@@ -856,7 +881,7 @@ class PostgresAsyncChatRepository:
                     updated_at = NOW()
                 WHERE turn_id = %s AND status = 'running'
                   AND lease_generation = %s
-                  AND lease_expires_at IS NOT NULL AND lease_expires_at > NOW()
+                  AND lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()
                 """,
                 (max(delay_ms, 0), turn_id, max(int(lease_generation), 0)),
             )

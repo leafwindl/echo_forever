@@ -264,6 +264,22 @@
 
 **未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
 
+### 5.7 A1-3 审查修复（2026-12-13）
+
+独立审查 BLOCK（3 P1 + 2 P2），全部修复：
+
+| 项 | 问题 | 修复 |
+| --- | --- | --- |
+| P1 | `complete_turn` 等行锁期间租约过期，`NOW()` 事务内固定仍允许完成 | 拿到行锁后用实际时钟复核租约；最终 UPDATE 用 `clock_timestamp()`；chat 仓储所有租约比较统一实时时钟；补跨过期点锁等待测试（无消息残留） |
+| P1 | 旧 owner 回写失败后仍发布 `chat.turn.failed` / `chat.typing.stopped` | 失败事件以 `fail_turn` 成功为前提；`typing.stopped` 仅在本次领取完成/失败成功时发布；补事件集断言 |
+| P1 | Outbound 租约过期后仍发起渠道调用 | 新增 `delivery_claim_is_live`，渠道调用前复核 status/generation/有效租约；补"读取后过期零渠道调用"测试 |
+| P2 | 新 outbound 行未写 `attempt_count_known` / `counter_migration_version` | INSERT 显式写 TRUE / 3；补合同测试 |
+| P2 | `mark_delivery_failed` 接受过期 running 行 | completed 行保留 generation 校验；running 行要求有效租约 |
+
+验证：10 个相关测试文件 **266 项 passed**；架构 passed；ruff 新增行 passed。
+
+**未做**：Proactive 全链路（A1-4）；A4 接口正式改名（A1-5）；生产迁移。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*

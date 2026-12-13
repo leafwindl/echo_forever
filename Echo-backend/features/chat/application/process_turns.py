@@ -65,6 +65,8 @@ class ProcessPendingChatTurns:
             ),
         )
         started_at = time.perf_counter()
+        completed_owner = False
+        failed_owner = False
         try:
             batch = self.repository.load_batch(turn)
             prepared = await self.reply_generator.prepare(
@@ -106,6 +108,7 @@ class ProcessPendingChatTurns:
             group = self.repository.complete_turn(turn, prepared, presentation)
             if group is None:
                 return True
+            completed_owner = True
             self._record_turn_events(turn, batch, group)
             try:
                 await self.reply_generator.finalize_persisted_turn(
@@ -139,32 +142,38 @@ class ProcessPendingChatTurns:
             return True
         except Exception as exc:
             error_code = type(exc).__name__[:120]
-            self.repository.fail_turn(turn.turn_id, error_code, turn.lease_generation)
-            logger.exception("Queued chat turn failed turn_id=%s", turn.turn_id)
-            await self._publish_app_event(
-                turn,
-                ChatEvent(
-                    event="chat.turn.failed",
-                    data={
-                        "turn_id": turn.turn_id,
-                        "conversation_id": turn.conversation_id,
-                        "error_code": error_code,
-                    },
-                ),
+            # 只有本次领取仍持有 Turn 时，失败事件才有效；旧 owner 不得
+            # 用失败事件或 typing 收尾覆盖新领取。
+            failed_owner = self.repository.fail_turn(
+                turn.turn_id, error_code, turn.lease_generation
             )
+            logger.exception("Queued chat turn failed turn_id=%s", turn.turn_id)
+            if failed_owner:
+                await self._publish_app_event(
+                    turn,
+                    ChatEvent(
+                        event="chat.turn.failed",
+                        data={
+                            "turn_id": turn.turn_id,
+                            "conversation_id": turn.conversation_id,
+                            "error_code": error_code,
+                        },
+                    ),
+                )
             return True
         finally:
             self.request_guard.release(turn.user_id)
-            await self._publish_app_event(
-                turn,
-                ChatEvent(
-                    event="chat.typing.stopped",
-                    data={
-                        "turn_id": turn.turn_id,
-                        "conversation_id": turn.conversation_id,
-                    },
-                ),
-            )
+            if completed_owner or failed_owner:
+                await self._publish_app_event(
+                    turn,
+                    ChatEvent(
+                        event="chat.typing.stopped",
+                        data={
+                            "turn_id": turn.turn_id,
+                            "conversation_id": turn.conversation_id,
+                        },
+                    ),
+                )
 
     async def _publish_app_event(self, turn, event: ChatEvent) -> None:
         """实时事件只发给 APP 渠道，微信回复不进入 APP 的实时流。"""
@@ -221,6 +230,12 @@ class ProcessPendingChatTurns:
                 delivery_id, "reply_group_missing", 30, lease_generation
             )
             logger.warning("Delivery reply group missing delivery_id=%s", delivery_id)
+            return True
+        # 读取回复组期间租约可能过期；发起任何渠道调用前必须重新确认。
+        if not self.repository.delivery_claim_is_live(delivery_id, lease_generation):
+            logger.warning(
+                "Delivery claim expired before channel call delivery_id=%s", delivery_id
+            )
             return True
         ok = False
         if self.channel_delivery is not None:

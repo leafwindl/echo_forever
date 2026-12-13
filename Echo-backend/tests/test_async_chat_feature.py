@@ -1,6 +1,6 @@
 # ruff: noqa: ARG002, ARG005
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from features.agent.domain.delivery import (
@@ -382,6 +382,9 @@ class FakeTurnRepository:
         queue = getattr(self, "delivery_queue", [])
         return queue.pop(0) if queue else None
 
+    def delivery_claim_is_live(self, _delivery_id, _lease_generation):
+        return getattr(self, "delivery_claim_live", True)
+
     def mark_delivery_delivered(self, delivery_id, lease_generation):
         self.delivery_delivered_calls = getattr(self, "delivery_delivered_calls", [])
         self.delivery_delivered_calls.append(delivery_id)
@@ -416,7 +419,7 @@ class FakeTurnRepository:
 
     def fail_turn(self, turn_id, error_code, lease_generation=None):
         self.failed.append((turn_id, error_code))
-        return True
+        return getattr(self, "fail_returns", True)
 
     def reschedule_turn(self, turn_id, delay_ms, lease_generation=None):
         self.rescheduled.append((turn_id, delay_ms))
@@ -646,6 +649,52 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_old_owner_failure_does_not_publish_events(self):
+        worker, repository, _, guard, broker = self._build(
+            generator_error=RuntimeError("late failure")
+        )
+        repository.fail_returns = False
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(repository.failed, [("turn-1", "RuntimeError")])
+        self.assertEqual(
+            [event.event for _, event in broker.events], ["chat.typing.started"]
+        )
+        self.assertEqual(guard.released, ["user-1"])
+
+    async def test_expired_delivery_claim_skips_channel_call(self):
+        delivered = []
+
+        async def delivery(_user_id, channel, _prepared, _group):
+            delivered.append(channel)
+            return True
+
+        worker, repository, _, _, _ = self._build(channel_delivery=delivery)
+        repository.claim_due_turn = lambda _lease, _run_id: None
+        repository.delivery_queue = [
+            {
+                "delivery_id": "dlv_expired",
+                "turn_id": "turn-1",
+                "user_id": "user-1",
+                "channel": "wechat",
+                "reply_group_id": "reply_fake",
+                "status": "sending",
+                "attempt_count": 0,
+                "max_attempts": 5,
+                "lease_generation": 1,
+            }
+        ]
+        repository.reply_group = object()
+        repository.delivery_claim_live = False
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(delivered, [])
+        self.assertEqual(getattr(repository, "delivery_retry_calls", []), [])
+        self.assertEqual(getattr(repository, "delivery_delivered_calls", []), [])
+
+
 class ChatStickerPersistenceTests(unittest.TestCase):
     def test_every_sticker_is_saved_in_its_own_message(self):
         for placement in ("before_text", "after_text"):
@@ -657,7 +706,7 @@ class ChatStickerPersistenceTests(unittest.TestCase):
                         "status": "running",
                         "lease_generation": 1,
                         "agent_run_id": "",
-                        "lease_valid": True,
+                        "lease_expires_at": datetime.now(UTC) + timedelta(minutes=5),
                     },
                     *[{"created_at": datetime.now(UTC)} for _ in range(3)],
                 ]

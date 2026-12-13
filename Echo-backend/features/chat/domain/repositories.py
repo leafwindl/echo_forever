@@ -109,6 +109,10 @@ class ChatTurnRepository(Protocol):
 
     def claim_delivery(self, lease_seconds: int) -> dict[str, object] | None: ...
 
+    def delivery_claim_is_live(
+        self, delivery_id: str, lease_generation: int
+    ) -> bool: ...
+
     def mark_delivery_delivered(
         self, delivery_id: str, lease_generation: int
     ) -> bool: ...
