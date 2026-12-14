@@ -37,7 +37,7 @@
 
 ## A2 + A3（已实现，等待 Codex 独立审查）
 
-- [`A2_A3_IMPLEMENTATION_REPORT.md`](A2_A3_IMPLEMENTATION_REPORT.md)：七态投递状态机与 `submitted` CHECK 扩展、sending 超时回收与 unknown 分流、unknown 可观测、生成/投递/回收独立调度与共享线程池并发上限、reaper 专属线程池与 awaitable 归属检查、测试与 Follow-up、Codex BLOCK 修订记录（v2/v3）。
+- [`A2_A3_IMPLEMENTATION_REPORT.md`](A2_A3_IMPLEMENTATION_REPORT.md)：七态投递状态机与 `submitted` CHECK 扩展、sending 超时回收与 unknown 分流、unknown 可观测、生成/投递/回收独立调度与共享线程池并发上限、reaper 专属线程池与 awaitable 归属检查、归属校验挂起窗口修复（Run 重读 + Turn 行同锁写入边界）、测试与 Follow-up、Codex BLOCK 修订记录（v2/v3/v4）。
 - 当前未 Push；待 Codex PASS 后由 DeepSeek Push。
 
 ## 实施记录

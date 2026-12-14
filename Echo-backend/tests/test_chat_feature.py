@@ -464,6 +464,146 @@ class ChatFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared.run_id, "R001")
         self.assertNotEqual(prepared.run_id, "S001")
 
+    async def test_reminder_stale_async_owner_check_skips_schedule(self):
+        """归属查询挂起期间取消完成：返回旧“仍有效”也不能创建提醒。"""
+        from types import SimpleNamespace
+
+        class _FakeScheduleRepository:
+            def __init__(self):
+                self.created = []
+
+            def create_schedule(self, **kwargs):
+                self.created.append(kwargs)
+                return SimpleNamespace(
+                    schedule_id="S001",
+                    user_visible_label="带伞",
+                    intent="带伞",
+                )
+
+        state = {"cancelled": False}
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def owner_check():
+            real_result = "owner_not_running" if state["cancelled"] else None
+            entered.set()
+            await release.wait()
+            return real_result
+
+        schedule_repo = _FakeScheduleRepository()
+        use_case = GenerateChatReply(
+            conversation_repository=FakeConversationRepository(),
+            context_provider=FakeContextProvider(),
+            summary_updater=FakeSummaryUpdater(),
+            memory_scheduler=FakeMemoryScheduler(),
+            agent_orchestrator=SequenceAgentOrchestrator(["不该走到这里"]),
+            schedule_repository=schedule_repo,
+        )
+        task = asyncio.create_task(
+            use_case.prepare(
+                user_id="user_a",
+                message="10分钟后提醒我带伞",
+                conversation_id="conv_a",
+                conversation_mode="chat",
+                owner_ref="T001",
+                owner_kind="chat_turn",
+                run_id="R001",
+                claim_attempt=1,
+                owner_check=owner_check,
+            )
+        )
+        await entered.wait()
+        # 模拟 clear_context 在归属查询挂起期间完成取消；旧快照仍显示归属有效。
+        state["cancelled"] = True
+        release.set()
+        with self.assertRaises(RuntimeError) as ctx:
+            await asyncio.wait_for(task, timeout=5)
+        self.assertIn("reminder owner lost", str(ctx.exception))
+        self.assertEqual(schedule_repo.created, [])
+
+    async def test_reminder_async_owner_check_valid_creates_schedule_with_claim_guard(self):
+        from types import SimpleNamespace
+
+        class _FakeScheduleRepository:
+            def __init__(self):
+                self.created = []
+
+            def create_schedule(self, **kwargs):
+                self.created.append(kwargs)
+                return SimpleNamespace(
+                    schedule_id="S001",
+                    user_visible_label="带伞",
+                    intent="带伞",
+                )
+
+        async def owner_check():
+            await asyncio.sleep(0)
+            return None
+
+        schedule_repo = _FakeScheduleRepository()
+        use_case = GenerateChatReply(
+            conversation_repository=FakeConversationRepository(),
+            context_provider=FakeContextProvider(),
+            summary_updater=FakeSummaryUpdater(),
+            memory_scheduler=FakeMemoryScheduler(),
+            agent_orchestrator=SequenceAgentOrchestrator(["不该走到这里"]),
+            schedule_repository=schedule_repo,
+        )
+        prepared = await use_case.prepare(
+            user_id="user_a",
+            message="10分钟后提醒我带伞",
+            conversation_id="conv_a",
+            conversation_mode="chat",
+            owner_ref="T001",
+            owner_kind="chat_turn",
+            run_id="R001",
+            claim_attempt=2,
+            owner_check=owner_check,
+        )
+        self.assertEqual(len(schedule_repo.created), 1)
+        self.assertEqual(prepared.run_id, "R001")
+        created = schedule_repo.created[0]
+        self.assertEqual(created["claim_turn_id"], "T001")
+        self.assertEqual(created["claim_run_id"], "R001")
+        self.assertEqual(created["claim_lease_generation"], 2)
+
+    async def test_reminder_write_boundary_owner_loss_is_not_swallowed(self):
+        from types import SimpleNamespace
+
+        from features.proactive_chat.domain.entities import ScheduleOwnerLostError
+
+        class _FakeScheduleRepository:
+            def __init__(self):
+                self.created = []
+
+            def create_schedule(self, **kwargs):
+                self.created.append(kwargs)
+                raise ScheduleOwnerLostError("owner_lease_expired")
+
+        schedule_repo = _FakeScheduleRepository()
+        use_case = GenerateChatReply(
+            conversation_repository=FakeConversationRepository(),
+            context_provider=FakeContextProvider(),
+            summary_updater=FakeSummaryUpdater(),
+            memory_scheduler=FakeMemoryScheduler(),
+            agent_orchestrator=SequenceAgentOrchestrator(["不该走到这里"]),
+            schedule_repository=schedule_repo,
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            await use_case.prepare(
+                user_id="user_a",
+                message="10分钟后提醒我带伞",
+                conversation_id="conv_a",
+                conversation_mode="chat",
+                owner_ref="T001",
+                owner_kind="chat_turn",
+                run_id="R001",
+                claim_attempt=1,
+                owner_check=lambda: None,
+            )
+        self.assertIn("reminder owner lost: owner_lease_expired", str(ctx.exception))
+        self.assertEqual(len(schedule_repo.created), 1)
+
     def build_generate_use_case(self):
         repository = FakeConversationRepository()
         relationship_recorder = FakeRelationshipRecorder()

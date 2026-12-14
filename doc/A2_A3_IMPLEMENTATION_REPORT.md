@@ -6,7 +6,7 @@
 
 数据库：只在本地隔离 PostgreSQL（容器 `echo-a1-pg`，`127.0.0.1:55433/echo_a1_test`）演练与测试；每个测试创建临时库后 DROP。
 
-修订记录：**v3（2026-12-14，Codex 第二轮定点复审轮）**——针对 Codex 对送审提交 `d366079e6108c32db211cbfc324054c7a88a76c3` 的 BLOCK 反馈（B1、B3 各一个剩余 P1），补齐发送后回执前断线的 unknown 语义与 owner_check/reaper 的事件循环隔离，详见 §7；**v2（2026-12-14，Codex 定点复审轮）**——针对首轮送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c` 的 BLOCK 反馈修复 3 个 Blocker，详见 §7；v1 为首轮实现报告。
+修订记录：**v4（2026-12-14，Codex 第三轮定点复审轮）**——针对 Codex 对送审提交 `fc2d093` 的 BLOCK 反馈（归属校验存在“先检查后写入”的挂起窗口：Agent 的 `owner_check` 返回后同步重读权威状态、模型循环 await 归属检查；提醒创建在写入边界对发起 Turn 行加锁复核；补充对应测试），详见 §7.3；**v3（2026-12-14，Codex 第二轮定点复审轮）**——针对 Codex 对送审提交 `d366079e6108c32db211cbfc324054c7a88a76c3` 的 BLOCK 反馈（B1、B3 各一个剩余 P1），补齐发送后回执前断线的 unknown 语义与 owner_check/reaper 的事件循环隔离，详见 §7；**v2（2026-12-14，Codex 定点复审轮）**——针对首轮送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c` 的 BLOCK 反馈修复 3 个 Blocker，详见 §7；v1 为首轮实现报告。
 
 ---
 
@@ -16,6 +16,7 @@
 - **A3 已实现**：生成循环、投递 worker 池、回收循环各自独立调度（独立 asyncio Task）；生成循环只生成，投递 worker 只投递；各自拥有独立轮询间隔、租约与退避；任一循环异常不影响其它循环；同步 PostgreSQL 仓储调用（含生成期 `owner_check` 归属查询）统一移入受限共享线程池，不阻塞事件循环；同一时刻渠道调用并发数 ≤ `chat_delivery_max_concurrency`（默认 3）；回收循环独立推进，使用专属单线程池，不被慢渠道调用、投递领取或共享池满载拖住。
 - **数据库迁移**：扩展 `outbound_deliveries_status_check` 以允许 `submitted`（`unknown` 已在 A1 加入，本次未重复添加）。`init_db` 中幂等执行，只做 DDL、不改数据行。
 - **测试**：`tests/test_a2_a3_delivery.py`（30 例，含隔离 PostgreSQL 集成测试）、`test_wechat_delivery.py`（19 例，新增 4 个微信桥重试边界用例，其中 2 个走真实 `DesktopService` + `DesktopNodeHub` + `send_wechat_delivery`/`run_remote_command` 链路）、`test_agent_feature.py`（79 例，新增 2 个 async `owner_check` 用例）；更新 `test_async_chat_feature.py`、`test_history_source_labels.py` 以匹配已变更的行为/函数位置。结果见 §4。
+- **v4 修订（归属校验挂起窗口）**：`AgentTurnRuntime` 在 await 型 `owner_check` 返回“仍有效”后同步重读权威 Run 状态，挂起期间被取消/清空的不再执行工具；`ModelToolLoop` 的取消探针支持 awaitable 并每次 await；`GenerateChatReply` 的提醒分支在归属查询返回后再确认一次，并在 `create_schedule` 写入边界对发起 Turn 行 `FOR UPDATE` 复核状态、`lease_generation`、绑定 Run 与租约（`ScheduleOwnerLostError` 不被吞掉）。新增 8 个测试，结果见 §4.4。
 
 ---
 
@@ -175,6 +176,9 @@
 | 生成期 owner_check 阻塞不拖住投递/回收（v3） | `test_delivery_and_reaper_advance_while_generation_owner_check_blocks`：真实 `ProcessPendingChatTurns` 通过 `_owner_check` 调用仓储 `turn_run_owner_state`（同步阻塞在 Event 上），同时运行真实 `run_chat_turn_loop`、`run_chat_delivery_loop`、`run_chat_delivery_reaper_loop`；在 owner_check 未释放时投递 2 条全部 submitted、回收执行 ≥2 次、三个任务均存活 |
 | 共享池满载时回收仍推进（v3） | `test_reaper_loop_advances_when_shared_chat_pool_is_saturated`：用全部 `shared.max_workers`（=4）个线程占满共享池并让一个任务在共享池排队未启动，真实 `run_chat_delivery_reaper_loop` 仍完成 ≥2 次回收扫描；`A3ContainerWiringTests.test_reaper_uses_dedicated_single_thread_runner`：`get_chat_reaper_blocking_runner()` 是独立的 `ThreadPoolBlockingRunner`（`max_workers==1`）且与共享 runner 不是同一实例 |
 | agent 运行期异步归属检查（v3） | `test_agent_feature.py::test_async_owner_check_stops_loop_before_next_tool`：async `owner_check` 运行期返回失效原因 → 运行 CANCELLED，后续工具调用数为 0；`test_async_owner_check_exception_aborts_before_any_model_call`：async `owner_check` 抛异常 → 启动中止 `startup_aborted_owner_check_failed`，未调用模型，运行记录落 failed |
+| 归属查询挂起后返回旧“仍有效”不执行工具（v4） | `test_agent_feature.py::AgentRunLifecycleTests.test_stale_owner_check_result_cannot_execute_tool_after_clear_context`：模型返回工具调用后 async `owner_check` 挂起，期间 `repository.cancel(run_id, "conversation_cleared")` 完成清空取消，随后 `owner_check` 返回挂起前读取的旧 `None`；断言 Run 为 CANCELLED、模型只调用 1 次、`repository.tool_calls == []`（工具未执行）。`test_async_owner_check_valid_keeps_normal_execution`：async 归属检查挂起后仍有效 → 正常 COMPLETED |
+| 提醒创建归属查询挂起 / 写入边界（v4） | `test_chat_feature.py::ChatReplyLifecycleTests.test_reminder_stale_async_owner_check_skips_schedule`：归属查询挂起期间清空会话，旧 `None` 返回后 `prepare` 抛 `RuntimeError("reminder owner lost: ...")` 且 0 个提醒被创建。`test_reminder_async_owner_check_valid_creates_schedule_with_claim_guard`：有效 async 归属检查 → 创建 1 个提醒并传 `claim_turn_id=T001 / claim_run_id=R001 / claim_lease_generation=2`。`test_reminder_write_boundary_owner_loss_is_not_swallowed`：写入边界抛 `ScheduleOwnerLostError("owner_lease_expired")` 时不被 `(ValueError, RuntimeError)` 吞掉，向调用方抛 `RuntimeError("reminder owner lost: owner_lease_expired")` |
+| 提醒写入与 Turn 行同锁复核 / 失败零写入（v4，隔离 PostgreSQL） | `test_a2_a3_delivery.py::ReminderWriteBoundaryTests`（3 例）：`test_valid_claim_creates_schedule_and_pending_job`：有效领取（running、代次 2、绑定 run、租约未过期）创建 `chat_schedules` 1 行 + `proactive_chat_jobs` 1 行；`test_claim_guard_rejects_cancelled_turn_and_creates_nothing`：Turn `cancelled` 抛 `ScheduleOwnerLostError` 且两表均 0 行；`test_claim_guard_rejects_stale_generation_expired_lease_and_reassigned_run`：`lease_generation` 过期、租约过期、绑定 `agent_run_id` 被换、Turn 不存在均抛 `ScheduleOwnerLostError`，且两表始终 0 行写入 |
 | 未登记渠道不发调用 | `A3ContainerWiringTests.test_unregistered_channel_is_not_called`：返回 RETRY |
 
 ### 4.4 运行结果（2026-12-14）
@@ -185,6 +189,9 @@
 - A2/A3 直接相关的 A1 回归（隔离数据库集成测试）在 v1 与 v2 均通过（v2 全量测试中包含且无失败）：`tests/test_a1_chat_fencing.py`、`tests/test_a1_schema_startup.py`、`tests/test_a1_migration.py`、`tests/test_a1_proactive_fencing.py`、`tests/test_a1_proactive_worker_integration.py`、`tests/test_postgres_schema.py`。
 - **全量后端测试**（**v3 最终代码状态**，带 `ECHO_A1_TEST_DATABASE_URL` 跑 `pytest Echo-backend/tests -q`，耗时 268.81s）：**`898 passed, 43 skipped, 27 warnings`，0 failed**（v2 历史：`891 passed, 43 skipped`）。
   - 43 项跳过：35 项为 `ECHO_A4_TEST_DATABASE_URL not set`（A4 既有数据库集成/并发测试；本次未配置该变量，也未重审 A4），8 项为 `tests/test_speaker_lab.py` 的 `isolated lab DB only`（需 `ECHO_LAB_DB_TEST=1` 的隔离实验室数据库，本次未开启）。本次未删除、弱化或新增任何 skip。
+- **v4 最终代码状态（带 `ECHO_A1_TEST_DATABASE_URL`）**：
+  - 相关回归（8 个文件：`test_agent_feature.py`、`test_chat_feature.py`、`test_a2_a3_delivery.py`、`test_proactive_chat_feature.py`、`test_proactive_chat_repository.py`、`test_proactive_planner.py`、`test_a1_proactive_fencing.py`、`test_a1_proactive_worker_integration.py`）：**`224 passed, 1 warning in 103.11s`**，0 failed。
+  - **全量后端测试**（Echo-backend 目录下 `pytest tests -q`，耗时 227.15s）：**`906 passed, 43 skipped, 2 warnings, 211 subtests passed`**，0 failed；43 项跳过原因同上（35 项 A4 DB 环境变量 + 8 项 speaker_lab 实验室库）。
 - `python -B scripts/check_architecture.py` → `Architecture check passed`。
 - 客户端（Flutter/Harmony）未改，未执行客户端检查；未做真实微信桥/真实 APP 设备验收（见 §4.5）。
 
@@ -216,11 +223,11 @@
 
 - 交付：A2 实现、A3 实现、CHECK 扩展迁移逻辑、自动化测试、本报告、路线图进度更新。
 - 未改：A4 既有契约语义与测试断言、A1 已验收的 fencing 实现与迁移步骤（仅 `init_db` 末尾追加 A2 的幂等 CHECK 扩展调用；A1 相关测试全部通过）。为 B3 仅在 `agent_runtime.py` / `model_loop.py` 对 `owner_check` 与取消探针做了最小 awaitable 兼容（同步回调行为不变，A4 相关测试全部通过）。
-- Git：v1 送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c`；v2 修复提交 `d366079e6108c32db211cbfc324054c7a88a76c3`；v3 修复基于 `d366079` 在 `feat/gateway-v1-conversation-channel` 分支新建独立 Commit（本报告随该提交），**等待 Codex 定点复审**；PASS 前不 Push；未合并 main、未强制 Push、未部署生产数据库迁移。
+- Git：v1 送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c`；v2 修复提交 `d366079e6108c32db211cbfc324054c7a88a76c3`；v3 修复提交 `fc2d093`（Codex 第三轮定点复审 BLOCK）；v4 修复基于 `fc2d093` 在 `feat/gateway-v1-conversation-channel` 分支新建独立 Commit（本报告随该提交），**等待 Codex 定点复审**；PASS 前不 Push；未合并 main、未强制 Push、未部署生产数据库迁移。
 
 ---
 
-## 7. Codex BLOCK 修订记录（v2 / v3）
+## 7. Codex BLOCK 修订记录（v2 / v3 / v4）
 
 ### 7.1 v2（针对 `8a014af`）
 
@@ -246,3 +253,14 @@
 | B3 生成期归属查询阻塞事件循环 / 共享池满载时回收无法开始 | 领取查询已移出事件循环，但生成过程中同步 `owner_check` 回调（生产 Agent 同步调用）仍同时阻塞投递与回收；默认 4 线程全部占用时独立 Reaper 也无法开始扫描 | `process_turns.py` 的 `owner_check` 改为 async 闭包，内部 `await self._offload(repository.turn_run_owner_state(...))`；`generate_reply.py`（reminder 分支）、`agent_runtime.py`（`_owner_lost`/`_is_cancelled`）、`model_loop.py` 取消探针统一支持 awaitable 回调，每次检查与失败停止语义保留，同步回调兼容；`container.py` 为 reaper 新建独立单线程 runner（`get_chat_reaper_blocking_runner()`，与共享池不共享线程），`public.py` 提供 `run_chat_reaper_db_call`（移除已无消费者的 `run_chat_db_call`），`main.py` 的 `run_chat_delivery_reaper_loop` 使用专属池 | `test_a2_a3_delivery.py::A3DeliveryLoopIsolationTests.test_delivery_and_reaper_advance_while_generation_owner_check_blocks`（真实 Chat Worker，仓储 `turn_run_owner_state` 阻塞时投递 2 条 submitted、回收 ≥2 轮）；`test_reaper_loop_advances_when_shared_chat_pool_is_saturated`（共享池 4 线程全占 + 排队任务未启动时，真实 reaper loop 完成 ≥2 轮扫描）；`A3ContainerWiringTests.test_reaper_uses_dedicated_single_thread_runner`；`test_agent_feature.py` 的 2 个 async `owner_check` 用例 |
 
 v3 无新增配置项（reaper 专属池固定 `max_workers=1`）。v3 回归结果：专项 170 passed（见 §4.4）；架构检查 `Architecture check passed`；全量结果见 §4.4。
+
+### 7.3 v4（针对 `fc2d093`）
+
+背景：Codex 对 `fc2d093` 的定点复审结论为 **BLOCK**：A2 投递主线与 APP SSE、微信桥边界已通过验证；剩余阻断为**归属校验的“先检查后写入”挂起窗口**（B3 归属保护不完整）。v4 只修这一类问题，不扩大范围、不改已通过的投递主线。
+
+| 阻断点 | 问题（Codex 复验） | v4 修复 | 验证 |
+| --- | --- | --- | --- |
+| Agent 归属检查挂起后返回旧结果 | `AgentTurnRuntime._is_cancelled`/`_owner_lost` await 生产 `owner_check` 后直接返回 `None` 继续执行；若挂起期间 Run 已被 `clear_context` 取消，旧 Run 仍能在模型调用后执行工具。`ModelToolLoop` 的取消探针还是同步调用、不 await awaitable 结果 | `agent_runtime.py`：抽出 `_state_stop_reason()`；`_owner_lost` 遇到 awaitable 置 `owner_check_suspended=True` 并在 await 返回后，由 `_is_cancelled` 同步 `self._read_state(run_id)` 重新判定权威状态（Run 仍为 running 才返回 False），不再信任挂起期间的旧快照。`model_loop.py`：`run` 的 `_cancelled`、`_try_final_response`、`_complete_model` 的取消探针统一改为 async 并 `await`（同步回调结果直接使用），每个原有检查点均 await | `test_agent_feature.py`：`test_stale_owner_check_result_cannot_execute_tool_after_clear_context`（真实 `clear_context` 取消路径）、`test_async_owner_check_valid_keeps_normal_execution`（挂起后仍有效正常完成）；原有 79 例全通过 |
+| 提醒创建的归属复核与写入之间仍有窗口 | 提醒分支只在 `create_schedule` 之前检查 `owner_check`；即使检查通过，挂起/延迟期间取消仍可能落库提醒与 Job；写入边界没有校验发起 Turn 的当前状态 | `postgres_repository.py::create_schedule` 新增可选 `claim_turn_id / claim_run_id / claim_lease_generation`，在同一事务内、任何 INSERT 之前对 `chat_turn_jobs` 发起 Turn 行 `SELECT ... FOR UPDATE` 并校验 `status='running'`、`lease_generation` 一致、`agent_run_id` 一致、`lease_expires_at` 有效；不满足抛 `ScheduleOwnerLostError` 回滚（零提醒、零 Job）。`generate_reply.py`：新增 `_reminder_owner_lost()`（首次异步归属检查返回有效后再确认一次，每次检查保留异常处理）；`prepare` 在 `chat_turn` 归属下把 `claim_turn_id=owner_ref、claim_run_id=run_id、claim_lease_generation=claim_attempt` 传给 `create_schedule`，捕获 `ScheduleOwnerLostError` 记日志并抛 `RuntimeError("reminder owner lost: ...")`，不再落入 Agent 分支 | `test_chat_feature.py`：`test_reminder_stale_async_owner_check_skips_schedule`、`test_reminder_async_owner_check_valid_creates_schedule_with_claim_guard`、`test_reminder_write_boundary_owner_loss_is_not_swallowed`；`test_a2_a3_delivery.py::ReminderWriteBoundaryTests` 3 例（隔离 PostgreSQL） |
+
+v4 无新增配置项、无数据库表结构变更（仅查询同一 `chat_turn_jobs` 行并加行锁）。v4 回归结果：相关 8 文件 224 passed；全量 906 passed、43 skipped、0 failed；架构检查 `Architecture check passed`（见 §4.4）。

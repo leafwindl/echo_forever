@@ -47,6 +47,10 @@ class ChatSchedule:
     updated_at: datetime | None = None
 
 
+class ScheduleOwnerLostError(RuntimeError):
+    """提醒写入边界发现当前 Chat Turn 的领取归属已失效。"""
+
+
 @dataclass(frozen=True)
 class ProactiveChatJob:
     job_id: str

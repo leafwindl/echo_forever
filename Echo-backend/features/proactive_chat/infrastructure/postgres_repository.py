@@ -18,6 +18,7 @@ from features.proactive_chat.domain.entities import (
     ProactiveChatJob,
     ProactiveChatPreferences,
     ProactiveGoal,
+    ScheduleOwnerLostError,
 )
 
 logger = logging.getLogger(__name__)
@@ -333,6 +334,9 @@ class PostgresProactiveChatRepository:
         local_datetime: datetime,
         timezone: str,
         recurrence_rule: dict[str, object] | None = None,
+        claim_turn_id: str | None = None,
+        claim_run_id: str | None = None,
+        claim_lease_generation: int | None = None,
     ) -> ChatSchedule:
         clean_intent = intent.strip()
         if not clean_intent:
@@ -351,6 +355,13 @@ class PostgresProactiveChatRepository:
         with transaction() as conn:
             ensure_user_identity(user_id=user_id, conn=conn)
             with conn.cursor() as cursor:
+                if claim_turn_id is not None:
+                    self._require_turn_claim(
+                        cursor,
+                        turn_id=claim_turn_id,
+                        run_id=claim_run_id,
+                        lease_generation=claim_lease_generation,
+                    )
                 cursor.execute(
                     """
                     INSERT INTO chat_schedules (
@@ -377,6 +388,40 @@ class PostgresProactiveChatRepository:
                 row = cursor.fetchone()
                 self._insert_job(cursor, schedule_id, user_id, conversation_id, next_run_at)
         return _schedule(row)
+
+    @staticmethod
+    def _require_turn_claim(
+        cursor,
+        *,
+        turn_id: str,
+        run_id: str | None,
+        lease_generation: int | None,
+    ) -> None:
+        """与 clear_context 在同一 Turn 行上串行，校验本次领取仍有效后才允许写入。"""
+        if lease_generation is None or not run_id:
+            raise ScheduleOwnerLostError("owner_missing")
+        cursor.execute(
+            """
+            SELECT status, lease_generation, agent_run_id,
+                   (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp())
+                       AS lease_valid
+            FROM chat_turn_jobs
+            WHERE turn_id = %s
+            FOR UPDATE
+            """,
+            (turn_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise ScheduleOwnerLostError("owner_missing")
+        if str(row["status"]) != "running":
+            raise ScheduleOwnerLostError("owner_not_running")
+        if int(row["lease_generation"]) != int(lease_generation):
+            raise ScheduleOwnerLostError("owner_reassigned")
+        if str(row["agent_run_id"] or "") != run_id:
+            raise ScheduleOwnerLostError("owner_reassigned")
+        if not bool(row["lease_valid"]):
+            raise ScheduleOwnerLostError("owner_lease_expired")
 
     def update_schedule(
         self,

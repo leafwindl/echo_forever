@@ -21,8 +21,8 @@
 | --- | --- | --- | --- |
 | A-1 | A4 Run 状态机（不含租约） | ✅ **已独立验收（PASS）** | 见 `doc/A4_IMPLEMENTATION_REPORT.md`；独立验收记录见 `doc/review/A4_INDEPENDENT_REVIEW_ACCEPTANCE*.md` |
 | A-1 | A1 Fencing 与三字段迁移 | ✅ **完成，独立审查 PASS，已提交 Push（`28c2dd4`）** | 见 `doc/A1_IMPLEMENTATION_REPORT.md`；迁移演练见 `doc/A1_MIGRATION_REHEARSAL.md` |
-| A-1 | A2 `sending` 回收与 `unknown` | 🟡 **已实现（v3 修订），等待 Codex 独立审查** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md`；v1 `8a014af`、v2 `d366079` 均被 BLOCK；v3 修复剩余 B1/B3 后送审；PASS 前不 Push |
-| A-1 | A3 投递独立调度 | 🟡 **已实现（v3 修订），等待 Codex 独立审查** | 同上 |
+| A-1 | A2 `sending` 回收与 `unknown` | 🟡 **已实现（v4 修订），等待 Codex 独立审查** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md`；v1 `8a014af`、v2 `d366079`、v3 `fc2d093` 均被 BLOCK；v4 修复异步归属检查挂起窗口（Run 重读 + Turn 行同锁写入边界）后送审；PASS 前不 Push |
+| A-1 | A3 投递独立调度 | 🟡 **已实现（v4 修订），等待 Codex 独立审查** | 同上 |
 | A-2 | A5/A6/A7/A8 | ⬜ 未开始 | — |
 | A-3 | A10/A11/A12/A13/A9 | ⬜ 未开始 | 安全门槛 |
 
@@ -359,6 +359,9 @@
 - v2 提交 `d366079e6108c32db211cbfc324054c7a88a76c3`，Codex 定点复审 **BLOCK**：B2 已关闭；B1 剩余“发送后、返回 job_id 前断线仍重发”（`DesktopOfflineError` 判据不足）；B3 剩余“生成期同步 `owner_check` 仍阻塞投递与回收”，且共享池 4 线程全占时 reaper 无法开始扫描。
 - v3 定点修复（见报告 §7.2）：B1 新增 `DesktopOutcomeUnknownError`，Hub 在节点断线时对已发出 pending future 设该异常（不再误报 `DesktopOfflineError`）；`_run_remote_command` 只重试“选节点阶段离线”这一可确认尚未发送的分支，发送后回执丢失交由投递层记 `unknown`。B3 `owner_check` 改为 async 闭包经共享线程池查询，Agent/模型取消探针支持 awaitable 回调；reaper 使用独立单线程池（`get_chat_reaper_blocking_runner()` / `run_chat_reaper_db_call`），共享池满载不影响回收。未扩大范围，未改 A4/A1 已验收实现。
 - v3 状态：等待 Codex 定点复审；尚未 Push。PASS 后由 DeepSeek Push；BLOCK 则继续修复产生新 Commit。
+- v3 定点复审（Codex 对 `fc2d093`）**BLOCK**：微信重试边界、投递与回收独立性（含共享池满载时专属 reaper 池）均通过；新问题为异步归属检查返回旧“仍有效”后，在 await 恢复前完成的取消仍让旧 Run 启动工具/创建提醒（“先检查后写入”挂起窗口）。
+- v4 定点修复（见报告 §7.3）：`agent_runtime.py` 抽出 `_state_stop_reason()`，`_owner_lost` 遇到 awaitable 挂起后在 `_is_cancelled` 中同步重读权威 Run 状态并判定，非 running 立即停止；`model_loop.py` 取消探针统一 async 并 await，保留原有检查点与同步回调兼容。`generate_reply.py` 提醒分支 `_reminder_owner_lost()` 挂起返回后再确认一次，`create_schedule` 写入边界新增 `claim_turn_id/claim_run_id/claim_lease_generation`，在 `postgres_repository.py` 内的同一事务、任何 INSERT 之前对 `chat_turn_jobs` 行 `FOR UPDATE` 校验状态、代次、绑定 Run 与租约，不满足抛 `ScheduleOwnerLostError` 回滚（零提醒、零 Job），应用层记录日志并转为 `RuntimeError`，不再落入 Agent 分支。
+- v4 状态：等待 Codex 定点复审；尚未 Push。PASS 后由 DeepSeek Push；BLOCK 则继续修复产生新 Commit。
 
 ### 6.4 测试结果（v3 最终代码）
 
@@ -366,6 +369,13 @@
 - 全量后端测试（v3 最终代码，本地隔离 PostgreSQL，`ECHO_A1_TEST_DATABASE_URL` 指向 `echo-a1-pg` 容器临时库）：`898 passed, 43 skipped, 27 warnings in 268.81s`，0 failed（v2 历史：891 passed, 43 skipped；skip：35 项 A4 DB 环境变量未设 + 8 项 speaker_lab 隔离实验室库未开启，均为既有 skip）。
 - `python -B scripts/check_architecture.py` → `Architecture check passed`。
 - 未做真实微信桥/真实客户端 SSE 设备验收；未连接生产库、未部署生产迁移；未改客户端代码。
+
+### 6.5 测试结果（v4 最终代码）
+
+- 新增 8 个用例：`test_agent_feature.py` 2 个（归属检查挂起后取消不再执行工具；有效归属正常执行）、`test_chat_feature.py` 3 个（提醒归属挂起后取消零创建；有效归属正常创建并传 claim 守卫；写入边界归属丢失不被吞）、`test_a2_a3_delivery.py` 3 个真实 DB 用例（`ReminderWriteBoundaryTests`：有效领取创建 schedule+job；取消 Turn 拒绝零写入；旧代次/过期租约/换绑 Run/缺 Turn 均拒绝零写入）。
+- 相关回归（8 个文件，带 `ECHO_A1_TEST_DATABASE_URL`）：`224 passed, 1 warning in 103.11s`，0 failed。
+- 全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL`）：`906 passed, 43 skipped, 2 warnings, 211 subtests passed in 227.15s`，0 failed；skip 仍为 35 项 A4 DB 环境变量 + 8 项 speaker_lab 实验室库。
+- `python -B scripts/check_architecture.py` → `Architecture check passed`。
 
 ---
 

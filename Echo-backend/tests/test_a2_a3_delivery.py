@@ -18,7 +18,7 @@ import threading
 import time
 import unittest
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -55,6 +55,10 @@ from features.chat.infrastructure.events import (
     ChatEvent,
     ChatEventBroker,
     get_chat_event_broker,
+)
+from features.proactive_chat.domain.entities import ScheduleOwnerLostError
+from features.proactive_chat.infrastructure.postgres_repository import (
+    PostgresProactiveChatRepository,
 )
 from shared.config.settings import settings
 
@@ -735,6 +739,135 @@ class A2DeliveryReaperTests(_DeliveryDatabaseTestCase):
         self.assertIsNone(row["delivered_at"])
         self.assertEqual(row["attempt_count"], 2)
         self.assertIsNone(row["last_error"])
+
+
+class ReminderWriteBoundaryTests(_DeliveryDatabaseTestCase):
+    """提醒创建写入边界：在同一个 Turn 行上校验领取状态、代次与租约。"""
+
+    def _insert_running_turn(
+        self,
+        turn_id: str,
+        *,
+        run_id: str,
+        generation: int = 1,
+        lease_seconds: int = 120,
+    ) -> None:
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_turn_jobs (
+                    turn_id, user_id, conversation_id, channel, status,
+                    input_first_message_id, input_last_message_id,
+                    collect_until, collect_deadline, attempt_count, max_attempts,
+                    max_recoveries, attempt_count_known, counter_migration_version,
+                    lease_generation, agent_run_id, lease_expires_at, started_at
+                ) VALUES (
+                    %s, 'u_remind', 'conv_remind', 'app_chat', 'running', 1, 1,
+                    NOW() - INTERVAL '1 second', NOW() + INTERVAL '10 seconds',
+                    0, 2, 5, TRUE, 3,
+                    %s, %s, NOW() + (%s * INTERVAL '1 second'), NOW()
+                )
+                """,
+                (turn_id, generation, run_id, lease_seconds),
+            )
+
+    def _create_reminder(self, **claim):
+        return PostgresProactiveChatRepository().create_schedule(
+            user_id="u_remind",
+            conversation_id="conv_remind",
+            created_by="user_request",
+            schedule_type="once",
+            intent="带伞",
+            user_visible_label="带伞",
+            local_datetime=datetime.now(UTC) + timedelta(minutes=10),
+            timezone="Asia/Shanghai",
+            **claim,
+        )
+
+    def _counts(self) -> tuple[int, int]:
+        schedules = self._fetch(
+            "SELECT COUNT(*) FROM chat_schedules WHERE user_id = 'u_remind'"
+        )[0][0]
+        jobs = self._fetch(
+            "SELECT COUNT(*) FROM proactive_chat_jobs WHERE user_id = 'u_remind'"
+        )[0][0]
+        return schedules, jobs
+
+    def test_valid_claim_creates_schedule_and_pending_job(self):
+        self._insert_running_turn(
+            "turn_valid", run_id="run_valid", generation=2, lease_seconds=120
+        )
+        schedule = self._create_reminder(
+            claim_turn_id="turn_valid",
+            claim_run_id="run_valid",
+            claim_lease_generation=2,
+        )
+        self.assertIsNotNone(schedule.schedule_id)
+        self.assertEqual(self._counts(), (1, 1))
+
+    def test_claim_guard_rejects_cancelled_turn_and_creates_nothing(self):
+        self._insert_running_turn("turn_cancel", run_id="run_cancel")
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                "UPDATE chat_turn_jobs SET status = 'cancelled', "
+                "error_code = 'conversation_cleared' WHERE turn_id = 'turn_cancel'"
+            )
+        with self.assertRaises(ScheduleOwnerLostError):
+            self._create_reminder(
+                claim_turn_id="turn_cancel",
+                claim_run_id="run_cancel",
+                claim_lease_generation=1,
+            )
+        self.assertEqual(self._counts(), (0, 0))
+
+    def test_claim_guard_rejects_stale_generation_expired_lease_and_reassigned_run(self):
+        turn_id = "turn_guard"
+        self._insert_running_turn(
+            turn_id, run_id="run_guard", generation=2, lease_seconds=120
+        )
+        with self.assertRaises(ScheduleOwnerLostError):
+            self._create_reminder(
+                claim_turn_id=turn_id,
+                claim_run_id="run_guard",
+                claim_lease_generation=1,
+            )
+        self.assertEqual(self._counts(), (0, 0))
+
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                "UPDATE chat_turn_jobs SET lease_expires_at = NOW() - INTERVAL '1 minute' "
+                "WHERE turn_id = %s",
+                (turn_id,),
+            )
+        with self.assertRaises(ScheduleOwnerLostError):
+            self._create_reminder(
+                claim_turn_id=turn_id,
+                claim_run_id="run_guard",
+                claim_lease_generation=2,
+            )
+        self.assertEqual(self._counts(), (0, 0))
+
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                "UPDATE chat_turn_jobs SET lease_expires_at = NOW() + INTERVAL '1 minute', "
+                "agent_run_id = 'run_other' WHERE turn_id = %s",
+                (turn_id,),
+            )
+        with self.assertRaises(ScheduleOwnerLostError):
+            self._create_reminder(
+                claim_turn_id=turn_id,
+                claim_run_id="run_guard",
+                claim_lease_generation=2,
+            )
+        self.assertEqual(self._counts(), (0, 0))
+
+        with self.assertRaises(ScheduleOwnerLostError):
+            self._create_reminder(
+                claim_turn_id="turn_missing",
+                claim_run_id="run_guard",
+                claim_lease_generation=1,
+            )
+        self.assertEqual(self._counts(), (0, 0))
 
 
 class _LoopFakeRepository:

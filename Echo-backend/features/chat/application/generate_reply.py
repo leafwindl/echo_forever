@@ -46,6 +46,7 @@ from features.conversation_events.public import (
 from features.proactive_chat.application.explicit_reminders import (
     parse_explicit_relative_reminder,
 )
+from features.proactive_chat.domain.entities import ScheduleOwnerLostError
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,44 @@ def _speaker_guidance(
         "用户本轮明确询问身份，匹配较接近但尚未达到确定称呼的门槛，用“听起来像……”保守表达，"
         "必要时轻声确认一次，不断言身份，不主动反复追问。"
     ) + privacy
+
+
+async def _reminder_owner_lost(
+    owner_check: Callable[[], str | None | Awaitable[str | None]] | None,
+    user_id: str,
+) -> str | None:
+    """返回 None 表示归属仍有效；失效或检查异常返回原因，调用方不得落库。"""
+    if owner_check is None:
+        return None
+
+    async def _check() -> tuple[str | None, bool]:
+        try:
+            reason = owner_check()
+            suspended = inspect.isawaitable(reason)
+            if suspended:
+                reason = await reason
+        except Exception:
+            logger.warning(
+                "Reminder owner check failed user_id=%s",
+                user_id,
+                exc_info=True,
+            )
+            return "owner_check_failed", False
+        if reason is not None:
+            logger.info(
+                "Reminder skipped: claim no longer valid user_id=%s reason=%s",
+                user_id,
+                reason,
+            )
+        return reason, suspended
+
+    reason, suspended = await _check()
+    if reason is not None or not suspended:
+        return reason
+    # 归属查询挂起过：它返回的“仍有效”可能取自取消完成之前。落库前再确认一次；
+    # 与取消真正串行的原子校验由 create_schedule 在同一 Turn 行上的领取检查完成。
+    reason, _ = await _check()
+    return reason
 
 
 class GenerateChatReply:
@@ -369,25 +408,21 @@ class GenerateChatReply:
             )
             if reminder is not None:
                 # 创建提醒前先确认本次领取仍归属本 Run；失效或检查异常都不落库。
-                if owner_check is not None:
-                    try:
-                        owner_reason = owner_check()
-                        if inspect.isawaitable(owner_reason):
-                            owner_reason = await owner_reason
-                    except Exception:
-                        logger.warning(
-                            "Reminder owner check failed user_id=%s",
-                            clean_user_id,
-                            exc_info=True,
-                        )
-                        owner_reason = "owner_check_failed"
-                    if owner_reason is not None:
-                        logger.info(
-                            "Reminder skipped: claim no longer valid user_id=%s reason=%s",
-                            clean_user_id,
-                            owner_reason,
-                        )
-                        raise RuntimeError(f"reminder owner lost: {owner_reason}")
+                owner_reason = await _reminder_owner_lost(owner_check, clean_user_id)
+                if owner_reason is not None:
+                    raise RuntimeError(f"reminder owner lost: {owner_reason}")
+                claim_guard: dict[str, object] = {}
+                if (
+                    owner_kind in (None, "chat_turn")
+                    and owner_ref
+                    and run_id
+                    and claim_attempt is not None
+                ):
+                    claim_guard = {
+                        "claim_turn_id": owner_ref,
+                        "claim_run_id": run_id,
+                        "claim_lease_generation": claim_attempt,
+                    }
                 try:
                     schedule = self.schedule_repository.create_schedule(
                         user_id=clean_user_id,
@@ -398,7 +433,15 @@ class GenerateChatReply:
                         user_visible_label=reminder.user_visible_label,
                         local_datetime=reminder.local_datetime,
                         timezone=reminder.timezone,
+                        **claim_guard,
                     )
+                except ScheduleOwnerLostError as exc:
+                    logger.info(
+                        "Reminder skipped: claim lost at write boundary user_id=%s reason=%s",
+                        clean_user_id,
+                        exc,
+                    )
+                    raise RuntimeError(f"reminder owner lost: {exc}") from exc
                 except (ValueError, RuntimeError):
                     logger.exception("Explicit relative reminder creation failed")
                 else:

@@ -180,9 +180,12 @@ class AgentTurnRuntime:
 
         stop_reason: str | None = None
         executed_steps = 0
+        owner_check_suspended = False
 
         async def _owner_lost() -> str | None:
             """返回 None 表示归属仍有效；否则返回失效原因。"""
+            nonlocal owner_check_suspended
+            owner_check_suspended = False
             if turn.owner_check is None:
                 return None
             try:
@@ -190,6 +193,7 @@ class AgentTurnRuntime:
                 # 回调可以是同步的归属查询（如主动消息 Worker），也可以返回 Awaitable
                 # （如聊天 Worker 把同步仓储查询放到受限线程池后返回的协程）。
                 if inspect.isawaitable(reason):
+                    owner_check_suspended = True
                     reason = await reason
                 return reason
             except Exception:
@@ -199,25 +203,36 @@ class AgentTurnRuntime:
                 # 无法确认归属时保守停止，不产生新副作用。
                 return "owner_check_failed"
 
-        async def _is_cancelled() -> bool:
-            nonlocal stop_reason
-            stored = self._read_state(run_id)
+        def _state_stop_reason(stored: dict | None) -> str | None:
             if stored is None:
                 # 无法确认 Run 仍是 running：保守停止，不产生新副作用。
-                stop_reason = stop_reason or "run_state_unavailable"
-                return True
+                return "run_state_unavailable"
             status = str(stored.get("status") or "")
             if status == AgentRunStatus.CANCELLED.value:
-                stop_reason = stop_reason or "agent_cancelled"
-                return True
+                return "agent_cancelled"
             if status and status != AgentRunStatus.RUNNING.value:
                 # 已被恢复器/并发请求终结：立即停止，最终以持久化终态为准。
-                stop_reason = stop_reason or "run_terminated"
+                return "run_terminated"
+            return None
+
+        async def _is_cancelled() -> bool:
+            nonlocal stop_reason
+            state_reason = _state_stop_reason(self._read_state(run_id))
+            if state_reason is not None:
+                stop_reason = stop_reason or state_reason
                 return True
             reason = await _owner_lost()
             if reason is not None:
                 stop_reason = f"owner_lost:{reason}"
                 return True
+            if owner_check_suspended:
+                # 归属查询挂起过：它返回的“仍有效”可能取自取消完成之前。
+                # 放行下一次模型/工具调用前同步重读权威状态；这里不再 await，
+                # 返回 False 之后并发取消无法再插入模型或工具调用之前。
+                state_reason = _state_stop_reason(self._read_state(run_id))
+                if state_reason is not None:
+                    stop_reason = stop_reason or state_reason
+                    return True
             return False
 
         # 启动确认：必须在任何模型/工具调用之前完成。

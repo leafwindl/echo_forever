@@ -2247,6 +2247,90 @@ class AgentRunLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model.calls, [])
         self.assertEqual(repository.finish_statuses, ["failed"])
 
+    async def test_stale_owner_check_result_cannot_execute_tool_after_clear_context(self):
+        """取消已完成但 owner_check 返回挂起前读到的“仍有效”：不得再执行工具。"""
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        holder = {"tool_call_ready": False}
+
+        async def owner_check():
+            if not holder["tool_call_ready"]:
+                return None
+            # 挂起前读到的旧快照仍然“归属有效”；恢复时取消已经完成。
+            entered.set()
+            await release.wait()
+            return None
+
+        class _ProbeModel(SequenceAgentModel):
+            async def complete(self, messages, tools, **kwargs):
+                response = await super().complete(messages, tools, **kwargs)
+                holder["tool_call_ready"] = True
+                return response
+
+        probe = _ProbeModel(
+            [
+                AgentModelResponse(
+                    tool_calls=(
+                        AgentToolCall(
+                            call_id="c1",
+                            tool_name="search_web",
+                            arguments={"query": "x"},
+                        ),
+                    )
+                ),
+            ]
+        )
+        orchestrator, repository, _ = _build_orchestrator(probe)
+        task = asyncio.create_task(
+            orchestrator.execute(
+                "u1",
+                "在吗",
+                [{"role": "user", "content": "在吗"}],
+                owner_ref="turn_stale_owner",
+                owner_kind="chat_turn",
+                run_id="run_stale_owner",
+                claim_attempt=1,
+                owner_check=owner_check,
+            )
+        )
+        await entered.wait()
+        # 模拟 clear_context 在 owner_check 挂起期间完成取消（权威状态已为 cancelled）。
+        repository.cancel("run_stale_owner", "conversation_cleared")
+        release.set()
+        result = await asyncio.wait_for(task, timeout=5)
+        self.assertEqual(result.status, AgentRunStatus.CANCELLED)
+        self.assertEqual(len(probe.calls), 1)
+        self.assertEqual(repository.tool_calls, [])
+
+    async def test_async_owner_check_valid_keeps_normal_execution(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def owner_check():
+            entered.set()
+            await release.wait()
+            return None
+
+        model = SequenceAgentModel([AgentModelResponse(text="好")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        task = asyncio.create_task(
+            orchestrator.execute(
+                "u1",
+                "在吗",
+                [{"role": "user", "content": "在吗"}],
+                owner_ref="turn_async_ok",
+                owner_kind="chat_turn",
+                run_id="run_async_ok",
+                claim_attempt=1,
+                owner_check=owner_check,
+            )
+        )
+        await entered.wait()
+        release.set()
+        result = await asyncio.wait_for(task, timeout=5)
+        self.assertEqual(result.status, AgentRunStatus.COMPLETED)
+        self.assertEqual(len(model.calls), 1)
+
 
 class ClearContextCancellationTests(unittest.TestCase):
     def test_clear_context_cancels_linked_runs(self):
