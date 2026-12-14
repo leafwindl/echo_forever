@@ -73,6 +73,15 @@ class ProcessPendingChatTurns:
         failed_owner = False
         try:
             batch = await self._offload(lambda: self.repository.load_batch(turn))
+
+            async def _owner_check() -> str | None:
+                # 归属查询是同步仓储调用，必须离事件循环：否则运行期检查会卡住投递/回收。
+                return await self._offload(
+                    lambda: self.repository.turn_run_owner_state(
+                        turn.turn_id, run_id, turn.lease_generation
+                    )
+                )
+
             prepared = await self.reply_generator.prepare(
                 user_id=turn.user_id,
                 message=batch.combined_content,
@@ -85,9 +94,7 @@ class ProcessPendingChatTurns:
                 run_id=run_id,
                 claim_attempt=turn.lease_generation,
                 # 启动确认与运行期归属检查：队列行是唯一事实源。
-                owner_check=lambda: self.repository.turn_run_owner_state(
-                    turn.turn_id, run_id, turn.lease_generation
-                ),
+                owner_check=_owner_check,
             )
             elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             delivery_types = [

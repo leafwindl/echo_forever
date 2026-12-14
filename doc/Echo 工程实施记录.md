@@ -21,8 +21,8 @@
 | --- | --- | --- | --- |
 | A-1 | A4 Run 状态机（不含租约） | ✅ **已独立验收（PASS）** | 见 `doc/A4_IMPLEMENTATION_REPORT.md`；独立验收记录见 `doc/review/A4_INDEPENDENT_REVIEW_ACCEPTANCE*.md` |
 | A-1 | A1 Fencing 与三字段迁移 | ✅ **完成，独立审查 PASS，已提交 Push（`28c2dd4`）** | 见 `doc/A1_IMPLEMENTATION_REPORT.md`；迁移演练见 `doc/A1_MIGRATION_REHEARSAL.md` |
-| A-1 | A2 `sending` 回收与 `unknown` | 🟡 **已实现（v2 修订），等待 Codex 独立审查** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md`；v1 送审 `8a014af` 被 BLOCK，v2 定点修复中；PASS 前不 Push |
-| A-1 | A3 投递独立调度 | 🟡 **已实现（v2 修订），等待 Codex 独立审查** | 同上 |
+| A-1 | A2 `sending` 回收与 `unknown` | 🟡 **已实现（v3 修订），等待 Codex 独立审查** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md`；v1 `8a014af`、v2 `d366079` 均被 BLOCK；v3 修复剩余 B1/B3 后送审；PASS 前不 Push |
+| A-1 | A3 投递独立调度 | 🟡 **已实现（v3 修订），等待 Codex 独立审查** | 同上 |
 | A-2 | A5/A6/A7/A8 | ⬜ 未开始 | — |
 | A-3 | A10/A11/A12/A13/A9 | ⬜ 未开始 | 安全门槛 |
 
@@ -344,24 +344,26 @@
 | A2 可观测 | `UnknownDeliveryReport(count, oldest_since, longest_age_seconds)`；`public.get_unknown_chat_delivery_report()`；reaper 日志含回收计数与 unknown 数量/最长滞留 |
 | A3 调度 | 生成循环 `run_chat_turn_loop`、投递 worker 池 `chat_delivery_max_concurrency`（默认 3）个 `_run_chat_delivery_worker`（`run_chat_delivery_loop`）、回收循环 `run_chat_delivery_reaper_loop` 各自独立 asyncio Task；投递异常与 reaper 异常互不影响 |
 | A3 租约/退避 | 生成队列与投递队列各自领取、租约（`chat_turn_lease_seconds` / `chat_delivery_lease_seconds`）、轮询（`chat_worker_poll_interval_ms` / `chat_delivery_poll_interval_ms`）；投递 `mark_delivery_retry` 指数退避（`chat_delivery_retry_delay_seconds` 默认 30、`chat_delivery_retry_max_delay_seconds` 默认 600）；投递回写沿用 A1 `lease_generation` CAS |
-| A3 资源 | 同步 PostgreSQL 调用统一经 `application/blocking.py: run_in_thread` → `shared/infrastructure/blocking.py: ThreadPoolBlockingRunner`（共享线程池 `chat_db_max_workers` 默认 4），生成与投递不阻塞事件循环；当前 `db/postgres_connection.py` 无连接池（每次查询独立建连），不新增连接池；APP publish 在事件循环直接执行 |
-| A3 微信桥重试边界 | `_run_remote_command` 只在 `result.job_id is None` 且 `status == "desktop_offline"`（可证明提交前未送达节点）时重试；已有 `job_id` 后的离线/超时/结果不明不重发，投递层保守记 `unknown` |
+| A3 资源 | 同步 PostgreSQL 调用统一经 `application/blocking.py: run_in_thread` → `features/chat/infrastructure/blocking.py: ThreadPoolBlockingRunner`（共享线程池 `chat_db_max_workers` 默认 4），生成与投递不阻塞事件循环；生成期 `owner_check` 经 async 闭包移到共享线程池，`GenerateChatReply`/`AgentTurnRuntime`/`ModelToolLoop` 支持 awaitable 回调；reaper 使用专属单线程池 `get_chat_reaper_blocking_runner()`（`max_workers=1`），通过 `run_chat_reaper_db_call` 执行，不被共享池满载拖住；当前 `db/postgres_connection.py` 无连接池（每次查询独立建连），不新增连接池；APP publish 在事件循环直接执行 |
+| A3 微信桥重试边界 | `_run_remote_command` 只在 `status == "desktop_offline"` 且无 `job_id`（`_select` 阶段离线，能确认尚未调用 `channel.send()`）时重试；`channel.send` 后节点在返回 `job_id` 前断线由 Hub 抛 `DesktopOutcomeUnknownError`（`desktop_outcome_unknown`）；已有 `job_id` 后或发送后回执丢失均不重发，投递层保守记 `unknown` |
 
 ### 6.2 新增文件与配置
 
-- 新增：`Echo-backend/features/chat/domain/delivery.py`、`application/deliver_replies.py`、`application/reap_deliveries.py`、`application/blocking.py`、`Echo-backend/shared/infrastructure/blocking.py`、`Echo-backend/tests/test_a2_a3_delivery.py`、`doc/A2_A3_IMPLEMENTATION_REPORT.md`。
+- 新增：`Echo-backend/features/chat/domain/delivery.py`、`application/deliver_replies.py`、`application/reap_deliveries.py`、`application/blocking.py`、`infrastructure/blocking.py`、`Echo-backend/tests/test_a2_a3_delivery.py`、`doc/A2_A3_IMPLEMENTATION_REPORT.md`。
 - 配置：`CHAT_DELIVERY_POLL_INTERVAL_MS`（默认 200，50–5000）、`CHAT_DELIVERY_LEASE_SECONDS`（默认 180，30–900）、`CHAT_DELIVERY_RETRY_DELAY_SECONDS`（默认 30，1–3600）、`CHAT_DELIVERY_RETRY_MAX_DELAY_SECONDS`（默认 600，1–3600）、`CHAT_DELIVERY_REAPER_INTERVAL_SECONDS`（默认 30，1–3600）、`CHAT_DELIVERY_REAP_BATCH_SIZE`（默认 50，1–500）、`CHAT_DELIVERY_MAX_CONCURRENCY`（默认 3，1–16）、`CHAT_DB_MAX_WORKERS`（默认 4，1–16）。
 
 ### 6.3 独立审查与修订
 
 - v1 提交 `8a014af7e85a24ff57caa42da366228aa6a4093c`（A2+A3 首版实现、测试与报告），送 Codex 独立审查 → **BLOCK**：3 个 Blocker（B1 微信桥在 `job_id` 后重试越权；B2 APP 零订阅仍记 submitted；B3 同步 DB 调用阻塞事件循环导致投递轮询停顿、渠道挂起时 reaper 不能推进）与 FOLLOW-UP 建议。
 - v2 定点修复（见报告 §7）：B1 微信桥仅在无 `job_id` 且提交前离线时重试；B2 `ChatEventBroker.publish` 返回是否写入至少一个订阅队列，零订阅者不记 submitted 而走 retry；B3 同步 DB 调用移到共享线程池、拆出独立 reaper 循环与投递 worker 池。未扩大范围，未改 A4/A1 已验收实现。
-- v2 状态：等待 Codex 定点复审；尚未 Push。PASS 后由 DeepSeek Push；BLOCK 则继续修复产生新 Commit。
+- v2 提交 `d366079e6108c32db211cbfc324054c7a88a76c3`，Codex 定点复审 **BLOCK**：B2 已关闭；B1 剩余“发送后、返回 job_id 前断线仍重发”（`DesktopOfflineError` 判据不足）；B3 剩余“生成期同步 `owner_check` 仍阻塞投递与回收”，且共享池 4 线程全占时 reaper 无法开始扫描。
+- v3 定点修复（见报告 §7.2）：B1 新增 `DesktopOutcomeUnknownError`，Hub 在节点断线时对已发出 pending future 设该异常（不再误报 `DesktopOfflineError`）；`_run_remote_command` 只重试“选节点阶段离线”这一可确认尚未发送的分支，发送后回执丢失交由投递层记 `unknown`。B3 `owner_check` 改为 async 闭包经共享线程池查询，Agent/模型取消探针支持 awaitable 回调；reaper 使用独立单线程池（`get_chat_reaper_blocking_runner()` / `run_chat_reaper_db_call`），共享池满载不影响回收。未扩大范围，未改 A4/A1 已验收实现。
+- v3 状态：等待 Codex 定点复审；尚未 Push。PASS 后由 DeepSeek Push；BLOCK 则继续修复产生新 Commit。
 
-### 6.4 测试结果（v2 最终代码）
+### 6.4 测试结果（v3 最终代码）
 
-- 专项：`tests/test_a2_a3_delivery.py`（27 例）+ `tests/test_async_chat_feature.py`（42 例）→ `69 passed`；`tests/test_wechat_delivery.py` → `17 passed`。
-- 全量后端测试（本地隔离 PostgreSQL，`ECHO_A1_TEST_DATABASE_URL` 指向 `echo-a1-pg` 容器临时库）：`891 passed, 43 skipped, 27 warnings`，0 failed（skip：35 项 A4 DB 环境变量未设 + 8 项 speaker_lab 隔离实验室库未开启，均为既有 skip）。
+- 专项：`tests/test_a2_a3_delivery.py`（30 例）+ `tests/test_async_chat_feature.py`（42 例）+ `tests/test_wechat_delivery.py`（19 例）+ `tests/test_agent_feature.py`（79 例）→ `170 passed, 2 warnings in 40.71s`（含隔离 PostgreSQL 的 A2/A3 集成用例；v2 历史：`test_a2_a3_delivery.py` + `test_async_chat_feature.py` 69 passed，`test_wechat_delivery.py` 17 passed）。
+- 全量后端测试（v3 最终代码，本地隔离 PostgreSQL，`ECHO_A1_TEST_DATABASE_URL` 指向 `echo-a1-pg` 容器临时库）：`898 passed, 43 skipped, 27 warnings in 268.81s`，0 failed（v2 历史：891 passed, 43 skipped；skip：35 项 A4 DB 环境变量未设 + 8 项 speaker_lab 隔离实验室库未开启，均为既有 skip）。
 - `python -B scripts/check_architecture.py` → `Architecture check passed`。
 - 未做真实微信桥/真实客户端 SSE 设备验收；未连接生产库、未部署生产迁移；未改客户端代码。
 

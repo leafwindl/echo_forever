@@ -2189,6 +2189,64 @@ class AgentRunLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repository.started_run_id, "run_startup_ok")
         self.assertEqual(len(model.calls), 1)
 
+    async def test_async_owner_check_stops_loop_before_next_tool(self):
+        """A3：异步 owner_check（离事件循环查询）同样在运行期失效时停止执行。"""
+        calls = {"count": 0}
+
+        async def owner_check():
+            await asyncio.sleep(0)
+            calls["count"] += 1
+            return None if calls["count"] <= 2 else "owner_reassigned"
+
+        model = SequenceAgentModel(
+            [
+                AgentModelResponse(
+                    tool_calls=(
+                        AgentToolCall(
+                            call_id="c1",
+                            tool_name="search_web",
+                            arguments={"query": "x"},
+                        ),
+                    )
+                ),
+            ]
+        )
+        orchestrator, repository, _ = _build_orchestrator(model)
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_async_lost",
+            owner_kind="chat_turn",
+            run_id="run_async_owner_lost",
+            claim_attempt=1,
+            owner_check=owner_check,
+        )
+        self.assertEqual(result.status, AgentRunStatus.CANCELLED)
+        self.assertEqual(repository.tool_calls, [])
+
+    async def test_async_owner_check_exception_aborts_before_any_model_call(self):
+        async def boom():
+            await asyncio.sleep(0)
+            raise TimeoutError("owner check timeout")
+
+        model = SequenceAgentModel([AgentModelResponse(text="不该走到这里")])
+        orchestrator, repository, _ = _build_orchestrator(model)
+        result = await orchestrator.execute(
+            "u1",
+            "在吗",
+            [{"role": "user", "content": "在吗"}],
+            owner_ref="turn_async_check_fail",
+            owner_kind="chat_turn",
+            run_id="run_async_check_exc",
+            claim_attempt=1,
+            owner_check=boom,
+        )
+        self.assertEqual(result.status, AgentRunStatus.FAILED)
+        self.assertEqual(result.error_code, "startup_aborted_owner_check_failed")
+        self.assertEqual(model.calls, [])
+        self.assertEqual(repository.finish_statuses, ["failed"])
+
 
 class ClearContextCancellationTests(unittest.TestCase):
     def test_clear_context_cancels_linked_runs(self):

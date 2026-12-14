@@ -18,7 +18,7 @@ from features.chat.public import (
     process_pending_chat_delivery_once,
     process_pending_chat_turn_once,
     reap_expired_chat_deliveries_once,
-    run_chat_db_call,
+    run_chat_reaper_db_call,
 )
 from features.desktop.infrastructure.bili_scan_worker import run_bili_scan_loop
 from features.desktop.interface.router import router as desktop_router
@@ -147,19 +147,20 @@ async def run_chat_delivery_loop() -> None:
 
     与 run_chat_turn_loop 是两个独立 Task，互不 await。worker 数量受
     CHAT_DELIVERY_MAX_CONCURRENCY 限制；慢渠道调用只占住自己的协程，其它
-    worker 继续推进。同步数据库调用经专用线程池（CHAT_DB_MAX_WORKERS）执行，
-    不会阻塞事件循环；回收由独立的 run_chat_delivery_reaper_loop 调度。
+    worker 继续推进。同步数据库调用经与生成共用的受限线程池
+    （CHAT_DB_MAX_WORKERS）执行，不会阻塞事件循环；回收由独立的
+    run_chat_delivery_reaper_loop 调度，并使用自己的单线程池。
     """
     worker_count = max(1, settings.chat_delivery_max_concurrency)
     await asyncio.gather(*(_run_chat_delivery_worker() for _ in range(worker_count)))
 
 
 async def run_chat_delivery_reaper_loop() -> None:
-    """A2：租约过期 sending 的回收独立调度，不依赖投递 worker 是否空闲。"""
+    """A2：租约过期 sending 的回收独立调度，不依赖投递 worker 或共享池是否空闲。"""
     interval = max(0.01, settings.chat_delivery_reaper_interval_seconds)
     while True:
         try:
-            await run_chat_db_call(reap_expired_chat_deliveries_once)
+            await run_chat_reaper_db_call(reap_expired_chat_deliveries_once)
         except Exception:
             logger.warning("Chat delivery reaper failed", exc_info=True)
         await asyncio.sleep(interval)

@@ -19,6 +19,7 @@ A4 两阶段启动（见 doc/A4_BINDING_REDESIGN.md）：
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
@@ -62,7 +63,7 @@ class AgentTurn:
     # 本次领取身份快照（A1 会替换为 lease_generation）。
     claim_attempt: int | None = None
     # 启动确认 + 运行期归属检查；返回 None 表示仍有效，否则返回失效原因。
-    owner_check: Callable[[], str | None] | None = None
+    owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None
 
 
 def _persisted_status(state: dict | None) -> AgentRunStatus | None:
@@ -180,12 +181,17 @@ class AgentTurnRuntime:
         stop_reason: str | None = None
         executed_steps = 0
 
-        def _owner_lost() -> str | None:
+        async def _owner_lost() -> str | None:
             """返回 None 表示归属仍有效；否则返回失效原因。"""
             if turn.owner_check is None:
                 return None
             try:
-                return turn.owner_check()
+                reason = turn.owner_check()
+                # 回调可以是同步的归属查询（如主动消息 Worker），也可以返回 Awaitable
+                # （如聊天 Worker 把同步仓储查询放到受限线程池后返回的协程）。
+                if inspect.isawaitable(reason):
+                    reason = await reason
+                return reason
             except Exception:
                 logger.warning(
                     "Agent run owner check failed run_id=%s", run_id, exc_info=True
@@ -193,7 +199,7 @@ class AgentTurnRuntime:
                 # 无法确认归属时保守停止，不产生新副作用。
                 return "owner_check_failed"
 
-        def _is_cancelled() -> bool:
+        async def _is_cancelled() -> bool:
             nonlocal stop_reason
             stored = self._read_state(run_id)
             if stored is None:
@@ -208,14 +214,14 @@ class AgentTurnRuntime:
                 # 已被恢复器/并发请求终结：立即停止，最终以持久化终态为准。
                 stop_reason = stop_reason or "run_terminated"
                 return True
-            reason = _owner_lost()
+            reason = await _owner_lost()
             if reason is not None:
                 stop_reason = f"owner_lost:{reason}"
                 return True
             return False
 
         # 启动确认：必须在任何模型/工具调用之前完成。
-        startup_reason = _owner_lost()
+        startup_reason = await _owner_lost()
         if startup_reason is not None:
             self._finish_safely(
                 run_id, 0, AgentRunStatus.FAILED, f"startup_aborted_{startup_reason}"

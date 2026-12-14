@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import uuid
@@ -51,6 +52,16 @@ from features.agent.domain.tools import ToolExecutionContext, ToolRegistry
 from features.agent.domain.turn_policy import TurnPolicy, TurnProfile
 
 logger = logging.getLogger(__name__)
+
+# 取消/归属探针：既兼容同步回调，也支持返回 Awaitable 的异步回调（离事件循环的查询）。
+CancelProbe = Callable[[], bool | Awaitable[bool]]
+
+
+async def _resolve_cancel_probe(is_cancelled: CancelProbe) -> bool:
+    cancelled = is_cancelled()
+    if inspect.isawaitable(cancelled):
+        cancelled = await cancelled
+    return bool(cancelled)
 
 # 普通聊天超过这个长度且没有走 emit_chat_beats，就要求重写成短消息。
 CHAT_MAX_REPLY_CHARS = 60
@@ -113,7 +124,7 @@ class ModelToolLoop:
         require_tool: bool = False,
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_progress_text: Callable[[str], Awaitable[None]] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
+        is_cancelled: CancelProbe | None = None,
     ) -> LoopOutcome:
         agent_messages = [dict(item) for item in messages]
         tool_results: list[AgentToolResult] = []
@@ -137,11 +148,11 @@ class ModelToolLoop:
         maximum_tool_calls = profile.max_tool_calls
         final_error: str | None = None
 
-        def _cancelled() -> bool:
+        async def _cancelled() -> bool:
             if is_cancelled is None:
                 return False
             try:
-                return bool(is_cancelled())
+                return await _resolve_cancel_probe(is_cancelled)
             except Exception:
                 logger.warning(
                     "Agent run cancel probe failed run_id=%s", run_id, exc_info=True
@@ -171,7 +182,7 @@ class ModelToolLoop:
 
         try:
             while model_steps < profile.max_steps:
-                if _cancelled():
+                if await _cancelled():
                     return _cancelled_outcome()
                 model_steps += 1
                 tool_choice = (
@@ -243,7 +254,7 @@ class ModelToolLoop:
                         self._assistant_tool_call_message(response.text, normalized_calls)
                     )
                     for call in normalized_calls:
-                        if _cancelled():
+                        if await _cancelled():
                             return _cancelled_outcome()
                         definition = self.registry.get(call.tool_name)
                         if (
@@ -264,7 +275,7 @@ class ModelToolLoop:
                                     progress_reported = True
                                     # 回调是可挂起点：返回后必须重新确认取消，
                                     # 否则已取消的 Run 仍会进入下面的工具执行。
-                                    if _cancelled():
+                                    if await _cancelled():
                                         return _cancelled_outcome()
                         if call.tool_name not in step_tool_names:
                             route_error = (
@@ -326,7 +337,7 @@ class ModelToolLoop:
                         if tool_result.published_segments:
                             emitted_beats = tool_result.published_segments
                         self._touch_heartbeat(run_id)
-                        if _cancelled():
+                        if await _cancelled():
                             # 工具副作用已发生且结果已记录；此处不再发起新的工具调用。
                             return _cancelled_outcome()
                         next_scope = self.policy.next_tool_scope(
@@ -557,7 +568,7 @@ class ModelToolLoop:
                 )
             if final_error is None:
                 final_error = "agent_step_limit"
-                if _cancelled():
+                if await _cancelled():
                     # 步数用尽后的补答也是一次模型调用，环节点必须尊重取消。
                     return _cancelled_outcome()
                 fallback, _ = await self._try_final_response(
@@ -696,7 +707,7 @@ class ModelToolLoop:
         run_id: str,
         timeout_retries_remaining: int,
         profile: TurnProfile,
-        is_cancelled: Callable[[], bool] | None = None,
+        is_cancelled: CancelProbe | None = None,
     ) -> tuple[str, int]:
         try:
             response, timeout_retries_remaining = await self._complete_model(
@@ -735,7 +746,7 @@ class ModelToolLoop:
         timeout_retries_remaining: int,
         tool_choice: str | dict[str, Any] = "auto",
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
+        is_cancelled: CancelProbe | None = None,
     ) -> tuple[AgentModelResponse | None, int]:
         retried = False
         while True:
@@ -782,7 +793,9 @@ class ModelToolLoop:
                 )
                 if not can_retry:
                     raise
-                if is_cancelled is not None and is_cancelled():
+                if is_cancelled is not None and await _resolve_cancel_probe(
+                    is_cancelled
+                ):
                     # 归属已失效：不得在重试里再发起模型调用。
                     logger.info(
                         "Unified Agent cancelled before timeout retry run_id=%s", run_id

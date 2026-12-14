@@ -29,6 +29,7 @@ from features.chat.application.reap_deliveries import DeliveryReaperRun
 from features.chat.infrastructure.container import (
     get_accept_chat_message_use_case,
     get_chat_blocking_runner,
+    get_chat_reaper_blocking_runner,
     get_clear_chat_context_use_case,
     get_confirm_chat_delivery_receipt_use_case,
     get_generate_chat_reply_use_case,
@@ -102,9 +103,9 @@ def reap_expired_chat_deliveries_once() -> DeliveryReaperRun:
     return get_reap_expired_chat_deliveries_use_case().run_once()
 
 
-async def run_chat_db_call(func: Callable[[], _T]) -> _T:
-    """A3：在线程池上执行聊天队列的同步数据库调用，并计入统一并发上限。"""
-    return await get_chat_blocking_runner()(func)
+async def run_chat_reaper_db_call(func: Callable[[], _T]) -> _T:
+    """A2/A3：回收扫描走独立单线程池，共享池满载时仍能推进租约回收。"""
+    return await get_chat_reaper_blocking_runner()(func)
 
 
 def get_unknown_chat_delivery_report() -> UnknownDeliveryReport:
@@ -495,5 +496,6 @@ __all__ = [
     "process_pending_chat_turn_once",
     "reap_expired_chat_deliveries_once",
     "record_internal_assistant_note",
+    "run_chat_reaper_db_call",
     "send_chat_message",
 ]

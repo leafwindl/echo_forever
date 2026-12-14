@@ -93,6 +93,8 @@ async def _run_remote_command(
 
     已经拿到 job_id 后的离线或结果不明不能重发：第一次提交可能已进入微信，
     重发会重复发送同一批 item。此时直接返回失败，由投递层按 unknown 处理。
+    channel.send 已发出但节点在返回 job_id 前断线时，Hub 抛 DesktopOutcomeUnknownError，
+    这里得到的 status 是 desktop_outcome_unknown，同样不重发、按 unknown 处理。
     """
     result = None
     for attempt in range(3):
@@ -108,6 +110,8 @@ async def _run_remote_command(
             or result.status != "desktop_offline"
             or result.job_id is not None
         ):
+            # 发送后回执丢失（desktop_outcome_unknown / desktop_send_failed /
+            # 带 job_id 的离线）都走这里直接返回，只有“选择节点时离线”才是安全重试。
             return result.ok, result.output
         if attempt < 2:
             await asyncio.sleep(3)

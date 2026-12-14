@@ -60,6 +60,16 @@ class DesktopTimeoutError(DesktopError):
         super().__init__("desktop_timeout", "电脑上的操作没有及时完成")
 
 
+class DesktopOutcomeUnknownError(DesktopError):
+    """命令已交给节点但回执丢失：无法确认操作是否生效。"""
+
+    def __init__(self):
+        super().__init__(
+            "desktop_outcome_unknown",
+            "电脑节点在返回结果前断开，操作是否生效未知",
+        )
+
+
 class DesktopActionError(DesktopError):
     def __init__(self, code: str, message: str = ""):
         super().__init__(code, message)

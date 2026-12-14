@@ -53,6 +53,7 @@ _reap_expired_chat_deliveries_use_case: ReapExpiredChatDeliveries | None = None
 _confirm_chat_delivery_receipt_use_case: ConfirmChatDeliveryReceipt | None = None
 _delivery_timing_policy: DeliveryTimingPolicy | None = None
 _chat_blocking_runner: ThreadPoolBlockingRunner | None = None
+_chat_reaper_blocking_runner: ThreadPoolBlockingRunner | None = None
 
 
 def _presence_cue(user_id: str) -> str:
@@ -74,13 +75,24 @@ def get_delivery_timing_policy() -> DeliveryTimingPolicy:
 
 
 def get_chat_blocking_runner() -> ThreadPoolBlockingRunner:
-    """聊天队列共用的受限线程池：生成/投递/回收的同步仓储调用都经它执行。"""
+    """聊天队列共用的受限线程池：生成/投递的同步仓储调用经它执行。"""
     global _chat_blocking_runner
     if _chat_blocking_runner is None:
         _chat_blocking_runner = ThreadPoolBlockingRunner(
             max_workers=settings.chat_db_max_workers
         )
     return _chat_blocking_runner
+
+
+def get_chat_reaper_blocking_runner() -> ThreadPoolBlockingRunner:
+    """租约回收的专用线程池：只有单线程，不与生成/投递争抢共享池名额。"""
+    global _chat_reaper_blocking_runner
+    if _chat_reaper_blocking_runner is None:
+        _chat_reaper_blocking_runner = ThreadPoolBlockingRunner(
+            max_workers=1,
+            thread_name_prefix="echo-chat-reaper",
+        )
+    return _chat_reaper_blocking_runner
 
 
 def get_generate_chat_reply_use_case() -> GenerateChatReply:

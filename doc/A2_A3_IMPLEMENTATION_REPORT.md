@@ -6,16 +6,16 @@
 
 数据库：只在本地隔离 PostgreSQL（容器 `echo-a1-pg`，`127.0.0.1:55433/echo_a1_test`）演练与测试；每个测试创建临时库后 DROP。
 
-修订记录：**v2（2026-12-14，Codex 定点复审轮）**——针对 Codex 对送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c` 的 BLOCK 反馈，修复 3 个 Blocker 并补齐对应测试，详见 §7；v1 为首轮实现报告。
+修订记录：**v3（2026-12-14，Codex 第二轮定点复审轮）**——针对 Codex 对送审提交 `d366079e6108c32db211cbfc324054c7a88a76c3` 的 BLOCK 反馈（B1、B3 各一个剩余 P1），补齐发送后回执前断线的 unknown 语义与 owner_check/reaper 的事件循环隔离，详见 §7；**v2（2026-12-14，Codex 定点复审轮）**——针对首轮送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c` 的 BLOCK 反馈修复 3 个 Blocker，详见 §7；v1 为首轮实现报告。
 
 ---
 
 ## 1. 结论摘要
 
-- **A2 已实现**：`outbound_deliveries` 七态状态机（`pending/sending/submitted/delivered/unknown/retry/failed`）落地；租约过期的 `sending` 由 reaper 按“回执 → delivered / 幂等渠道 → retry / 其余 → unknown”分流；`unknown` 不被自动领取、重试或改判，只接受明确回执确认；提供 unknown 滞留数量与时长报表；APP SSE 至少写入一个订阅队列才记录为 `submitted`（不是 `delivered`），零订阅者不记 `submitted`；微信桥在拿到 `job_id` 后结果不明绝不重新提交发送命令。
-- **A3 已实现**：生成循环、投递 worker 池、回收循环各自独立调度（独立 asyncio Task）；生成循环只生成，投递 worker 只投递；各自拥有独立轮询间隔、租约与退避；任一循环异常不影响其它循环；同步 PostgreSQL 仓储调用统一移入受限共享线程池，不阻塞事件循环；同一时刻渠道调用并发数 ≤ `chat_delivery_max_concurrency`（默认 3）；回收循环独立推进，不被慢渠道调用或投递领取拖住。
+- **A2 已实现**：`outbound_deliveries` 七态状态机（`pending/sending/submitted/delivered/unknown/retry/failed`）落地；租约过期的 `sending` 由 reaper 按“回执 → delivered / 幂等渠道 → retry / 其余 → unknown”分流；`unknown` 不被自动领取、重试或改判，只接受明确回执确认；提供 unknown 滞留数量与时长报表；APP SSE 至少写入一个订阅队列才记录为 `submitted`（不是 `delivered`），零订阅者不记 `submitted`；微信桥只在能确认尚未调用 `channel.send()`（选节点时 `desktop_offline`）才重试，拿到 `job_id` 后或发送后回执前断线（`DesktopOutcomeUnknownError`）均不重发发送命令、由投递层记 `unknown`。
+- **A3 已实现**：生成循环、投递 worker 池、回收循环各自独立调度（独立 asyncio Task）；生成循环只生成，投递 worker 只投递；各自拥有独立轮询间隔、租约与退避；任一循环异常不影响其它循环；同步 PostgreSQL 仓储调用（含生成期 `owner_check` 归属查询）统一移入受限共享线程池，不阻塞事件循环；同一时刻渠道调用并发数 ≤ `chat_delivery_max_concurrency`（默认 3）；回收循环独立推进，使用专属单线程池，不被慢渠道调用、投递领取或共享池满载拖住。
 - **数据库迁移**：扩展 `outbound_deliveries_status_check` 以允许 `submitted`（`unknown` 已在 A1 加入，本次未重复添加）。`init_db` 中幂等执行，只做 DDL、不改数据行。
-- **测试**：新增 `tests/test_a2_a3_delivery.py`（27 例，含隔离 PostgreSQL 集成测试）、`test_wechat_delivery.py` 新增 2 个走真实 `send_wechat_delivery` + `run_remote_command` 链的重试用例；更新 `test_async_chat_feature.py`、`test_history_source_labels.py` 以匹配已变更的行为/函数位置。结果见 §4。
+- **测试**：`tests/test_a2_a3_delivery.py`（30 例，含隔离 PostgreSQL 集成测试）、`test_wechat_delivery.py`（19 例，新增 4 个微信桥重试边界用例，其中 2 个走真实 `DesktopService` + `DesktopNodeHub` + `send_wechat_delivery`/`run_remote_command` 链路）、`test_agent_feature.py`（79 例，新增 2 个 async `owner_check` 用例）；更新 `test_async_chat_feature.py`、`test_history_source_labels.py` 以匹配已变更的行为/函数位置。结果见 §4。
 
 ---
 
@@ -47,7 +47,7 @@
 
 | 渠道 | 实际实现证据 | 是否有稳定幂等键 / 结果查询 | 登记值 |
 | --- | --- | --- | --- |
-| `wechat` | `send_wechat_delivery`：把文字/贴纸编成一条序列命令，经 `_run_remote_command` 后只解析 `ok`；无 `operation_id` / 幂等键，无按投递 ID 查询接口；超时/失联无法区分“未发出”与“已发出但回执丢失”。**`_run_remote_command` 只在能证明请求尚未提交时（提交前 `desktop_offline` 且无 `job_id`）重试发送命令；拿到 `job_id` 后的离线/超时/结果不明一律不重试**，返回失败交由投递层记 `unknown` | 无 | `False` |
+| `wechat` | `send_wechat_delivery`：把文字/贴纸编成一条序列命令，经 `_run_remote_command` 后只解析 `ok`；无 `operation_id` / 幂等键，无按投递 ID 查询接口；超时/失联无法区分“未发出”与“已发出但回执丢失”。**`_run_remote_command` 只在能证明尚未调用 `channel.send()` 时（选节点阶段 `desktop_offline` 且无 `job_id`）重试发送命令；拿到 `job_id` 后的离线/超时，以及发送后、返回 `job_id` 前断线（Hub 抛 `DesktopOutcomeUnknownError`，status=`desktop_outcome_unknown`）一律不重试**，返回失败交由投递层记 `unknown` | 无 | `False` |
 | `app_chat` | `ChatEventBroker.publish` 是进程内 SSE 队列写入，不是平台幂等投递；无 operation_id，无客户端送达回执。零订阅者时 `publish` 返回 `False`（未写入任何队列）→ `retry` | 无 | `False` |
 | 其它/未登记 | 无实现 | 无 | 一律 `False`（`channel_supports_idempotent_retry(...).get(channel, False)`） |
 
@@ -84,7 +84,9 @@
 | `Echo-backend/features/chat/public.py` | 导出 `process_pending_chat_delivery_once`、`reap_expired_chat_deliveries_once`、`get_unknown_chat_delivery_report`、`confirm_chat_delivery_receipt` |
 | `Echo-backend/db/postgres_schema.py` | 新库 CHECK 七态；`ensure_a2_delivery_status_check` 与 `init_db` 接入 |
 | `Echo-backend/features/chat/infrastructure/events.py` | `ChatEventBroker.publish` 返回 `bool`：事件至少写入一个订阅队列才为 `True`，零订阅者为 `False` |
-| `Echo-backend/features/desktop/application/wechat_events.py` | `_run_remote_command` 重试边界收紧：仅在无 `job_id` 且提交前 `desktop_offline` 时重试，已有 `job_id` 的结果不明不再重发发送命令 |
+| `Echo-backend/features/desktop/domain/entities.py`、`public.py` | 新增并导出 `DesktopOutcomeUnknownError`（code `desktop_outcome_unknown`）：命令已交给节点但回执丢失 |
+| `Echo-backend/features/desktop/application/node_hub.py` | 节点断线时对未完成 pending future 设 `DesktopOutcomeUnknownError`（此前为 `DesktopOfflineError`，会被误当作发送前离线） |
+| `Echo-backend/features/desktop/application/wechat_events.py` | `_run_remote_command` 重试边界收紧：仅在无 `job_id` 且 `desktop_offline`（选节点阶段，能确认尚未 `channel.send()`）时重试；`desktop_outcome_unknown` 等发送后结果不明不再重发发送命令，返回失败交由投递层记 `unknown` |
 
 ---
 
@@ -94,7 +96,7 @@
 
 - **生成循环** `main.run_chat_turn_loop()`：只调用 `process_pending_chat_turn_once()`（`ProcessPendingChatTurns.run_once`）。`ProcessPendingChatTurns` 已移除 `channel_delivery`、`_deliver_once`、`_deliver_to_channel`、`_reply_group_payload` 以及 `chat.delivery.created` 的发布；没有 due turn 时返回 `False`，只按 `chat_worker_poll_interval_ms` 退避。
 - **投递 worker 池** `main.run_chat_delivery_loop()`：独立 asyncio Task，内部 `asyncio.gather` 启动 `chat_delivery_max_concurrency` 个 `_run_chat_delivery_worker()`（默认 3，配置 1–16）。每个 worker 循环调用 `process_pending_chat_delivery_once()`（`ProcessPendingChatDeliveries.run_once`）：领取、回写走共享线程池，渠道调用 / APP SSE 发布为 `await`；有进展立即继续（`sleep(0)`），无进展按 `chat_delivery_poll_interval_ms` 休眠；异常只记日志并继续。
-- **回收循环** `main.run_chat_delivery_reaper_loop()`：独立 asyncio Task，按 `chat_delivery_reaper_interval_seconds`（默认 30s）周期通过 `run_chat_db_call(reap_expired_chat_deliveries_once)` 在线程池执行回收；异常只记日志，不退出循环。它不等待、也不受任何渠道调用或投递 worker 领取的影响。
+- **回收循环** `main.run_chat_delivery_reaper_loop()`：独立 asyncio Task，按 `chat_delivery_reaper_interval_seconds`（默认 30s）周期通过 `run_chat_reaper_db_call(reap_expired_chat_deliveries_once)` 在**专属单线程池**（`get_chat_reaper_blocking_runner()`，`max_workers=1`）执行回收；异常只记日志，不退出循环。它不等待、也不受任何渠道调用、投递 worker 领取或共享池满载的影响。
 - **生命周期**：lifespan 启动时分别 `create_task(run_chat_turn_loop())`、`create_task(run_chat_delivery_loop())`、`create_task(run_chat_delivery_reaper_loop())`；关闭时各自 cancel 并 suppress 收尾。三者互不 await，生成任务抛异常不会取消投递/回收 Task，投递或回收失败也不会影响生成。
 
 ### 3.2 各自租约与退避
@@ -106,15 +108,16 @@
 | 租约 | `chat_turn_lease_seconds`（默认 180，30–900）；`claim_due_turn` + `lease_generation` | `chat_delivery_lease_seconds`（默认 180，30–900）；`claim_delivery` + `lease_generation`（`FOR UPDATE SKIP LOCKED`） |
 | 退避 | due/collect_until/reschedule 由生成队列控制 | `next_attempt_at` 指数退避：base `chat_delivery_retry_delay_seconds`（默认 30，1–3600）、上限 `chat_delivery_retry_max_delay_seconds`（默认 600，1–3600） |
 | 回收 | 生成队列原有 claim 内回收 | 独立 reaper Task：每轮最多 `chat_delivery_reap_batch_size`（默认 50，1–500）条 |
-| 并发 | 单 Task 顺序执行 | `chat_delivery_max_concurrency`（默认 3，1–16）个 worker；同步 DB 调用共享线程池 `chat_db_max_workers`（默认 4，1–16） |
+| 并发 | 单 Task 顺序执行；同步仓储与 `owner_check` 走共享线程池 `chat_db_max_workers`（默认 4，1–16） | `chat_delivery_max_concurrency`（默认 3，1–16）个 worker；同步 DB 调用共享线程池 `chat_db_max_workers`；回收循环用专属单线程池（1 线程，与共享池隔离） |
 
 生成循环不再领取、投递、也不发布投递事件；投递/回收循环不做生成、不触碰 `chat_turn_jobs`。三者仅通过既有数据库与 `ChatEventBroker` 协作。
 
 ### 3.3 并发与资源限制
 
-- **同步 PostgreSQL 仓储不再在事件循环上运行**：新增 `application/blocking.py` 的 `run_in_thread(fn)` 端口与 `infrastructure/blocking.py` 的 `ThreadPoolBlockingRunner`（单例 `get_chat_blocking_runner()`，`max_workers = chat_db_max_workers`，默认 4，1–16）。生成用例与投递用例的同步仓储调用（`claim_due_turn`、`claim_delivery`、`complete_turn`、`mark_delivery_*`、`load_reply_group_by_id` 等）全部通过 `await self._offload(...)` 提交到共享线程池执行；生成任务阻塞在一个 150ms 的同步 DB 调用时，投递轮询照常运行（测试 `test_delivery_loop_advances_while_generation_blocks_in_sync_repository` / `test_delivery_loop_advances_while_generation_loop_is_blocked`）。
+- **同步 PostgreSQL 仓储不再在事件循环上运行**：新增 `application/blocking.py` 的 `run_in_thread(fn)` 端口与 `infrastructure/blocking.py` 的 `ThreadPoolBlockingRunner`（`max_workers = chat_db_max_workers`，默认 4，1–16）。生成用例与投递用例的同步仓储调用（`claim_due_turn`、`claim_delivery`、`complete_turn`、`mark_delivery_*`、`load_reply_group_by_id` 等）全部通过 `await self._offload(...)` 提交到共享线程池执行；生成任务阻塞在一个 150ms 的同步 DB 调用时，投递轮询照常运行（测试 `test_delivery_loop_advances_while_generation_blocks_in_sync_repository` / `test_delivery_loop_advances_while_generation_loop_is_blocked`）。
+- **生成期归属查询也离开事件循环**：`ProcessPendingChatTurns` 传给 `reply_generator.prepare` 的 `owner_check` 改为 async 闭包 `_owner_check()`，内部 `await self._offload(lambda: repository.turn_run_owner_state(...))`；`GenerateChatReply.prepare`（含 reminder 主动消息分支）、`AgentTurnRuntime`（`_owner_lost` / `_is_cancelled`）与 `ModelToolLoop` 的取消/归属探针均支持 awaitable 回调并 `await`，每次检查的语义（失败时停止、启动中止 `startup_aborted_owner_check_failed`）保持不变；同步回调（如主动消息 Worker）仍兼容。测试 `test_delivery_and_reaper_advance_while_generation_owner_check_blocks`（真实 Chat Worker + 真实循环，仓储替身的 `turn_run_owner_state` 阻塞在 Event 上）断言 owner_check 未释放时投递与回收都在推进；`test_async_owner_check_stops_loop_before_next_tool` / `test_async_owner_check_exception_aborts_before_any_model_call` 断言 agent 运行期归属失效与异常仍能停止执行。
 - **渠道调用并发有上界**：投递 worker 数 = `chat_delivery_max_concurrency`（默认 3），每 worker 同一时刻只持有一条已领取的投递；慢渠道调用只占住自己的协程，不阻塞其他 worker 的领取与回写（测试 `test_delivery_loop_advances_other_deliveries_while_one_channel_call_hangs`）。`claim_delivery` 使用 `FOR UPDATE SKIP LOCKED`，不同 worker 不会领到同一行；单 worker 下 `max_active == 1`、每条投递只被消费一次（测试 `test_single_worker_loop_consumes_each_delivery_once_with_lease`）。
-- **回收不依赖渠道调用返回**：回收在独立 Task + 独立周期执行，渠道调用悬挂跨多个回收周期时 reaper 仍持续执行（测试 `test_reaper_loop_runs_independently_when_channel_call_hangs_and_fails`）。
+- **回收不依赖渠道调用返回，也不与共享池争抢**：回收在独立 Task + 独立周期 + 专属单线程池（`get_chat_reaper_blocking_runner()`，`max_workers=1`，独立于 `get_chat_blocking_runner()` 的共享池）执行；渠道调用悬挂跨多个回收周期时 reaper 仍持续执行（测试 `test_reaper_loop_runs_independently_when_channel_call_hangs_and_fails`）；共享池 4 线程全部被占用且共享池任务在排队时，真实 `run_chat_delivery_reaper_loop` 仍持续完成扫描（测试 `test_reaper_loop_advances_when_shared_chat_pool_is_saturated`），`A3ContainerWiringTests.test_reaper_uses_dedicated_single_thread_runner` 断言专属 runner 为单线程且与共享 runner 不同实例。
 - **连接压力**：当前 `db/postgres_connection.py` 每次 `get_connection()/transaction()` 独立 `psycopg.connect`（无共享连接池）；同时在途的同步 DB 调用数受 `chat_db_max_workers` 限制，渠道 `await` 期间不持有连接/事务；每轮投递的 DB 次数固定有界。
 - 不新增第二套队列/租约：投递以 `outbound_deliveries` 为唯一事实源，沿用 A1 的 `lease_generation` fencing 语义。
 
@@ -122,14 +125,15 @@
 
 | 文件 | 改动 |
 | --- | --- |
-| `Echo-backend/features/chat/application/process_turns.py` | 移除投递逻辑与 `channel_delivery` 依赖，仅保留生成；同步仓储调 `_offload` |
+| `Echo-backend/features/chat/application/process_turns.py` | 移除投递逻辑与 `channel_delivery` 依赖，仅保留生成；同步仓储调 `_offload`；`owner_check` 改为 async 闭包并经 `_offload` 查询归属 |
 | `Echo-backend/features/chat/application/deliver_replies.py`（新增） | 独立投递用例；同步仓储调 `_offload`；回执缺失时报 retry |
 | `Echo-backend/features/chat/application/reap_deliveries.py`（新增） | 独立回收/回执用例 |
 | `Echo-backend/features/chat/application/blocking.py`（新增） | `run_in_thread` 阻塞调用端口 |
-| `Echo-backend/features/chat/infrastructure/blocking.py`（新增） | 共享线程池 `ThreadPoolBlockingRunner` 与单例 |
-| `Echo-backend/features/chat/infrastructure/container.py` | 渠道注册表、投递/回收/回执 getter、共享 runner 注入 |
-| `Echo-backend/features/chat/public.py` | 导出投递/回收/报告/回执与 `run_chat_db_call` |
-| `Echo-backend/main.py` | 新增 `run_chat_delivery_loop` / `_run_chat_delivery_worker` / `run_chat_delivery_reaper_loop`，lifespan 启停独立 Task |
+| `Echo-backend/features/chat/infrastructure/blocking.py`（新增） | `ThreadPoolBlockingRunner(max_workers=..., thread_name_prefix=...)`：共享池与 reaper 专属池共用该类，单例由容器持有 |
+| `Echo-backend/features/chat/infrastructure/container.py` | 渠道注册表、投递/回收/回执 getter、共享 runner 与 reaper 专属单线程 runner 注入 |
+| `Echo-backend/features/chat/public.py` | 导出投递/回收/报告/回执与 `run_chat_reaper_db_call` |
+| `Echo-backend/main.py` | 新增 `run_chat_delivery_loop` / `_run_chat_delivery_worker` / `run_chat_delivery_reaper_loop`，lifespan 启停独立 Task；reaper 循环通过 `run_chat_reaper_db_call` 使用专属单线程池 |
+| `Echo-backend/features/agent/application/agent_runtime.py`、`model_loop.py`、`generate_reply.py`、`orchestrate_chat.py`、`agent/public.py`、`chat/domain/services.py`、`chat/infrastructure/adapters.py` | `owner_check` / 取消探针类型签名扩展为可返回 Awaitable，运行期支持 `await`；保留同步回调兼容与失败/异常时保守停止语义 |
 | `Echo-backend/shared/config/settings.py` | 新增 8 个 `CHAT_DELIVERY_*` / `CHAT_DB_*` 配置（见 §3.2） |
 
 ---
@@ -157,7 +161,7 @@
 | unknown 报表 | `test_unknown_delivery_report_reports_count_and_longest_age`：空报表 (0, None, None)；两条 unknown 按最老 updated_at 计算数量与滞留秒数、`oldest_since` 时间；reaper 返回的 `DeliveryReaperRun.unknown_report` 一致 |
 | submitted CHECK 迁移与状态约束 | `test_status_check_accepts_submitted_and_old_a1_check_is_upgraded`：模拟 A1 旧 CHECK（含 unknown、不含 submitted）；`init_db` 升级后可插入 submitted；重复 `init_db` 幂等；约束定义含 submitted；七态全部可插入、非法状态被 CHECK 拒绝 |
 | 微信桥结果语义 | `A3ContainerWiringTests.test_wechat_bridge_outcomes_stay_conservative`：桥 ok→submitted、False→unknown、异常→unknown、空内容→retry 且不调用桥 |
-| 微信桥重试边界 | `tests/test_wechat_delivery.py::WechatBridgeRetrySafetyTests.test_result_unknown_after_job_submitted_is_not_resubmitted`：exec 返回 `job_id`、`job_result` 离线 → `send_wechat_delivery` 返回 False，且 exec 只发生一次（发送命令只提交一次，由投递层记 unknown）；`test_submit_offline_before_any_job_id_is_retried_and_then_succeeds`：首次 exec 离线（无 job_id、可证明未提交）→ 重试 exec 成功 → True |
+| 微信桥重试边界 | `tests/test_wechat_delivery.py::WechatBridgeRetrySafetyTests.test_result_unknown_after_job_submitted_is_not_resubmitted`：exec 返回 `job_id`、`job_result` 离线 → `send_wechat_delivery` 返回 False，且 exec 只发生一次（发送命令只提交一次，由投递层记 unknown）；`test_submit_offline_before_any_job_id_is_retried_and_then_succeeds`：首次 exec 离线（无 job_id、可证明未提交）→ 重试 exec 成功 → True。**v3 新增（真实 `DesktopNodeHub` + `DesktopService`）**：`test_node_disconnect_after_exec_received_is_not_resubmitted`：节点收到 `send_sequence` exec 后、返回 `job_id` 前断线 → `run_remote_command` 得到 `desktop_outcome_unknown`、`send_wechat_delivery` 返回 False、重连后 exec payload 仍只有 1 条（不重发），桌面动作记录为 `failed/desktop_outcome_unknown`，最终由投递层记 `unknown`；`test_offline_before_send_is_retried_and_recovers_with_real_hub`：未注册节点（选节点阶段离线、未调用 `channel.send`）→ 重试并在节点出现后成功发送 1 次 → True |
 
 ### 4.3 A3 覆盖
 
@@ -168,23 +172,25 @@
 | 回收独立于渠道调用 | `test_reaper_loop_runs_independently_when_channel_call_hangs_and_fails`：投递渠道调用悬挂、reaper 调用本身抛错时，独立 `run_chat_delivery_reaper_loop` 仍持续被调度（≥3 次），投递 Task 未退出 |
 | 慢渠道不拖住其它投递 | `test_delivery_loop_advances_other_deliveries_while_one_channel_call_hangs`：`max_concurrency=2`，一条渠道调用挂起时另一条仍完成 submitted；挂起那条只被 claim 一次、未被重复领取 |
 | 并发限制与租约 | `test_single_worker_loop_consumes_each_delivery_once_with_lease`：单 worker、4 条投递，断言每条被领取一次（claimed_ids 为全部 4 条）、每次 claim 的租约为 7s、4 条全部 submitted、渠道 `max_active==1`；`test_delivery_and_reaper_use_cases_use_their_own_limits` 与 `test_chat_blocking_runner_is_shared_between_generation_and_delivery`：投递/回收使用各自 lease、retry、batch 配置，共享线程池为单例且 `max_workers==chat_db_max_workers` |
+| 生成期 owner_check 阻塞不拖住投递/回收（v3） | `test_delivery_and_reaper_advance_while_generation_owner_check_blocks`：真实 `ProcessPendingChatTurns` 通过 `_owner_check` 调用仓储 `turn_run_owner_state`（同步阻塞在 Event 上），同时运行真实 `run_chat_turn_loop`、`run_chat_delivery_loop`、`run_chat_delivery_reaper_loop`；在 owner_check 未释放时投递 2 条全部 submitted、回收执行 ≥2 次、三个任务均存活 |
+| 共享池满载时回收仍推进（v3） | `test_reaper_loop_advances_when_shared_chat_pool_is_saturated`：用全部 `shared.max_workers`（=4）个线程占满共享池并让一个任务在共享池排队未启动，真实 `run_chat_delivery_reaper_loop` 仍完成 ≥2 次回收扫描；`A3ContainerWiringTests.test_reaper_uses_dedicated_single_thread_runner`：`get_chat_reaper_blocking_runner()` 是独立的 `ThreadPoolBlockingRunner`（`max_workers==1`）且与共享 runner 不是同一实例 |
+| agent 运行期异步归属检查（v3） | `test_agent_feature.py::test_async_owner_check_stops_loop_before_next_tool`：async `owner_check` 运行期返回失效原因 → 运行 CANCELLED，后续工具调用数为 0；`test_async_owner_check_exception_aborts_before_any_model_call`：async `owner_check` 抛异常 → 启动中止 `startup_aborted_owner_check_failed`，未调用模型，运行记录落 failed |
 | 未登记渠道不发调用 | `A3ContainerWiringTests.test_unregistered_channel_is_not_called`：返回 RETRY |
 
 ### 4.4 运行结果（2026-12-14）
 
 - 环境：`ECHO_A1_TEST_DATABASE_URL=postgresql://echo:<本地测试密码>@127.0.0.1:55433/echo_a1_test`（本地隔离容器 `echo-a1-pg`，非生产）。
-- 专项（v2 最终代码状态）：
-  - `pytest tests/test_a2_a3_delivery.py tests/test_async_chat_feature.py -q` → `69 passed, 2 warnings in 42.21s`（`test_a2_a3_delivery.py` 27 例 + `test_async_chat_feature.py` 42 例；含隔离 PostgreSQL 的 A2/A3 集成用例）。
-  - `pytest tests/test_wechat_delivery.py -q` → `17 passed in 2.87s`（含 2 个新增的微信桥重试边界用例）。
+- 专项（**v3 最终代码状态**，带 `ECHO_A1_TEST_DATABASE_URL`）：`pytest tests/test_a2_a3_delivery.py tests/test_async_chat_feature.py tests/test_wechat_delivery.py tests/test_agent_feature.py -q` → **`170 passed, 2 warnings in 40.71s`**（`test_a2_a3_delivery.py` 30 例 + `test_async_chat_feature.py` 42 例 + `test_wechat_delivery.py` 19 例 + `test_agent_feature.py` 79 例；含隔离 PostgreSQL 的 A2/A3 集成用例，0 failed、0 skipped）。
+- v2 阶段历史记录（`d366079`）：`pytest tests/test_a2_a3_delivery.py tests/test_async_chat_feature.py -q` → 69 passed；`pytest tests/test_wechat_delivery.py -q` → 17 passed；Codex 独立验证为 108 项通过、22 个子测试通过、15 项跳过（其环境只读，隔离库用例未运行）。
 - A2/A3 直接相关的 A1 回归（隔离数据库集成测试）在 v1 与 v2 均通过（v2 全量测试中包含且无失败）：`tests/test_a1_chat_fencing.py`、`tests/test_a1_schema_startup.py`、`tests/test_a1_migration.py`、`tests/test_a1_proactive_fencing.py`、`tests/test_a1_proactive_worker_integration.py`、`tests/test_postgres_schema.py`。
-- **全量后端测试**（v2 最终代码状态，带 `ECHO_A1_TEST_DATABASE_URL` 跑 `pytest Echo-backend/tests -q`，耗时 199.23s）：**`891 passed, 43 skipped, 27 warnings`，0 failed**。
+- **全量后端测试**（**v3 最终代码状态**，带 `ECHO_A1_TEST_DATABASE_URL` 跑 `pytest Echo-backend/tests -q`，耗时 268.81s）：**`898 passed, 43 skipped, 27 warnings`，0 failed**（v2 历史：`891 passed, 43 skipped`）。
   - 43 项跳过：35 项为 `ECHO_A4_TEST_DATABASE_URL not set`（A4 既有数据库集成/并发测试；本次未配置该变量，也未重审 A4），8 项为 `tests/test_speaker_lab.py` 的 `isolated lab DB only`（需 `ECHO_LAB_DB_TEST=1` 的隔离实验室数据库，本次未开启）。本次未删除、弱化或新增任何 skip。
 - `python -B scripts/check_architecture.py` → `Architecture check passed`。
 - 客户端（Flutter/Harmony）未改，未执行客户端检查；未做真实微信桥/真实 APP 设备验收（见 §4.5）。
 
 ### 4.5 未覆盖 / 未验证（如实声明）
 
-- 未连接真实微信桥、真实客户端 SSE 订阅做端到端设备验收（本次只做单元/应用层/隔离数据库集成测试）；微信桥重试边界用 fake `RemoteCommandService` 走真实 `send_wechat_delivery`/`run_remote_command` 代码链验证。
+- 未连接真实微信桥、真实客户端 SSE 订阅做端到端设备验收（本次只做单元/应用层/隔离数据库集成测试）；微信桥重试边界：v2 用 fake `RemoteCommandService` 走真实 `send_wechat_delivery`/`run_remote_command` 代码链，v3 另用真实 `DesktopNodeHub` + `DesktopService` + 测试 channel 覆盖“发送后回执前断线”与“发送前离线恢复”，未向真实微信发送消息。
 - 未做长稳压测、多进程/多实例并发压测（投递并发上界由 `chat_delivery_max_concurrency` worker 数与共享线程池 `chat_db_max_workers` 限制保证，已由 fake 观测 `max_active==1`、真实库推进测试与并发挂起测试佐证）。
 - 未执行生产数据库迁移、备份或回滚演练（只做了隔离库旧 CHECK 升级测试）。
 
@@ -202,20 +208,23 @@
 | F6 | 长时间稳定性压测 | 真实 DB 下持续生成 + 投递并行的长稳压测、慢渠道/慢查询下两循环延迟分布观测。 | P2 |
 | F7 | 渠道幂等声明随实现演进 | 将来渠道提供幂等键/operation_id 或结果查询接口时，需在 `CHANNEL_IDEMPOTENT_RETRY` 中登记并补对应实现（当前全部为 False）。 | P3 |
 | F8 | 连接池并发预算 | 当前无连接池；若后续引入共享连接池，需要为生成、投递 worker、reaper 分配并发预算并做压测验证。 | P3 |
+| F9 | Agent 运行时自身同步仓储调用 | `AgentTurnRuntime._read_state`（`get_run_state`）、`ModelToolLoop` 的 `touch_heartbeat` / `record_tool_call` 等仍是 A4 既有同步调用，运行在事件循环上；极端慢 DB 下仍可能短暂阻塞事件循环。本次按“不重新修改已验收 A4”的边界未改动，建议后续统一移到受限线程池。 | P2 |
 
 ---
 
 ## 6. 交付与边界确认
 
 - 交付：A2 实现、A3 实现、CHECK 扩展迁移逻辑、自动化测试、本报告、路线图进度更新。
-- 未改：A4 契约与测试、A1 已验收的 fencing 实现与迁移步骤（仅 `init_db` 末尾追加 A2 的幂等 CHECK 扩展调用；A1 相关测试全部通过）。
-- Git：v1 送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c`；v2 修复在 `feat/gateway-v1-conversation-channel` 分支新建独立 Commit，**等待 Codex 定点复审**；PASS 前不 Push；未合并 main、未强制 Push、未部署生产数据库迁移。
+- 未改：A4 既有契约语义与测试断言、A1 已验收的 fencing 实现与迁移步骤（仅 `init_db` 末尾追加 A2 的幂等 CHECK 扩展调用；A1 相关测试全部通过）。为 B3 仅在 `agent_runtime.py` / `model_loop.py` 对 `owner_check` 与取消探针做了最小 awaitable 兼容（同步回调行为不变，A4 相关测试全部通过）。
+- Git：v1 送审提交 `8a014af7e85a24ff57caa42da366228aa6a4093c`；v2 修复提交 `d366079e6108c32db211cbfc324054c7a88a76c3`；v3 修复基于 `d366079` 在 `feat/gateway-v1-conversation-channel` 分支新建独立 Commit（本报告随该提交），**等待 Codex 定点复审**；PASS 前不 Push；未合并 main、未强制 Push、未部署生产数据库迁移。
 
 ---
 
-## 7. Codex BLOCK 修订记录（v2）
+## 7. Codex BLOCK 修订记录（v2 / v3）
 
-背景：Codex 对送审提交 `8a014af` 的独立审查结论为 **BLOCK**（3 个 Blocker），本次只做定点修复，未扩大范围。
+### 7.1 v2（针对 `8a014af`）
+
+背景：Codex 对送审提交 `8a014af` 的独立审查结论为 **BLOCK**（3 个 Blocker），只做定点修复，未扩大范围。
 
 | Blocker | 问题 | 修复 | 验证 |
 | --- | --- | --- | --- |
@@ -226,3 +235,14 @@
 同时按 FOLLOW-UP 建议更新了 A3 串行消费测试：`test_single_worker_loop_consumes_each_delivery_once_with_lease` 不再断言空轮询次数，改为断言四条投递各被领取一次、全部 submitted、最大渠道并发 1、每次领取租约为 7s。
 
 新增配置：`CHAT_DELIVERY_MAX_CONCURRENCY`（默认 3，1–16）、`CHAT_DB_MAX_WORKERS`（默认 4，1–16）。
+
+### 7.2 v3（针对 `d366079`）
+
+背景：Codex 对 `d366079` 的定点复审结论为 **BLOCK**：B2 已关闭（零订阅者不再误记 `submitted`）；B1、B3 各有一个可复现的剩余 P1。v3 只修这两项，不扩大范围、不改 A1/A4。
+
+| 上轮阻断项 | 剩余问题（Codex 复验） | v3 修复 | 验证 |
+| --- | --- | --- | --- |
+| B1 微信重复提交 | 已收到 `job_id` 后失联已修复；但命令已发送、节点在返回 `job_id` 前断线时，Hub 也抛 `DesktopOfflineError`，`_run_remote_command` 仍重试并换了命令 ID 再次提交 `send_sequence`。报告 §7 将“没有 `job_id`”视为未提交证据不充分 | `node_hub.py` 的 `unregister()` 对已注册 pending 的 future 改设 `DesktopOutcomeUnknownError`（新异常，code `desktop_outcome_unknown`）；`DesktopService` 记录 `failed/desktop_outcome_unknown` 并上抛，`run_remote_command` 返回该 status；`_run_remote_command` 只对 `status == "desktop_offline" and job_id is None`（`_select` 阶段离线，可确认尚未调用 `channel.send()`）重试；发送后回执丢失直接返回失败，投递层记 `unknown` | `test_wechat_delivery.py::WechatBridgeRetrySafetyTests.test_node_disconnect_after_exec_received_is_not_resubmitted`（真实 Hub+Service：exec 收到后断线，重连后 exec 仍只有 1 条、桌面记录 `desktop_outcome_unknown`）；`test_offline_before_send_is_retried_and_recovers_with_real_hub`（发送前离线重试恢复，成功发送 1 次）；原有 2 例仍通过 |
+| B3 生成期归属查询阻塞事件循环 / 共享池满载时回收无法开始 | 领取查询已移出事件循环，但生成过程中同步 `owner_check` 回调（生产 Agent 同步调用）仍同时阻塞投递与回收；默认 4 线程全部占用时独立 Reaper 也无法开始扫描 | `process_turns.py` 的 `owner_check` 改为 async 闭包，内部 `await self._offload(repository.turn_run_owner_state(...))`；`generate_reply.py`（reminder 分支）、`agent_runtime.py`（`_owner_lost`/`_is_cancelled`）、`model_loop.py` 取消探针统一支持 awaitable 回调，每次检查与失败停止语义保留，同步回调兼容；`container.py` 为 reaper 新建独立单线程 runner（`get_chat_reaper_blocking_runner()`，与共享池不共享线程），`public.py` 提供 `run_chat_reaper_db_call`（移除已无消费者的 `run_chat_db_call`），`main.py` 的 `run_chat_delivery_reaper_loop` 使用专属池 | `test_a2_a3_delivery.py::A3DeliveryLoopIsolationTests.test_delivery_and_reaper_advance_while_generation_owner_check_blocks`（真实 Chat Worker，仓储 `turn_run_owner_state` 阻塞时投递 2 条 submitted、回收 ≥2 轮）；`test_reaper_loop_advances_when_shared_chat_pool_is_saturated`（共享池 4 线程全占 + 排队任务未启动时，真实 reaper loop 完成 ≥2 轮扫描）；`A3ContainerWiringTests.test_reaper_uses_dedicated_single_thread_runner`；`test_agent_feature.py` 的 2 个 async `owner_check` 用例 |
+
+v3 无新增配置项（reaper 专属池固定 `max_workers=1`）。v3 回归结果：专项 170 passed（见 §4.4）；架构检查 `Architecture check passed`；全量结果见 §4.4。

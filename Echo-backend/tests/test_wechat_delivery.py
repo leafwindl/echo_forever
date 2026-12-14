@@ -13,9 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from features.agent.domain.entities import ContentPart, SourceReference
 from features.chat.public import build_chat_delivery_items, compose_reply_text
+from features.desktop.application.desktop_service import DesktopService
+from features.desktop.application.node_hub import DesktopNodeHub
 from features.desktop.application import wechat_events
 from features.desktop.application.remote_command import RemoteCommandResult
-from features.desktop.domain.entities import DesktopOfflineError
+from features.desktop.domain.entities import DesktopNode, DesktopOfflineError
 
 
 class ComposeReplyTextTests(unittest.TestCase):
@@ -305,6 +307,162 @@ class WechatBridgeRetrySafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(service.actions.count("exec"), 2)
         self.assertEqual(service.actions.count("job_result"), 1)
+
+    async def test_node_disconnect_after_exec_received_is_not_resubmitted(self):
+        """真实 Hub+Service：exec 已发到节点、job_id 回执前断线，只提交一次且按 unknown 处理。"""
+        node = DesktopNode(
+            node_id="dnode_1",
+            user_id="user_1",
+            name="测试电脑",
+            capabilities=("exec",),
+            owner_type="echo",
+        )
+        hub = DesktopNodeHub()
+        sent: list[dict] = []
+
+        class RecordingRepository:
+            def __init__(self):
+                self.finished: list[tuple[str, str | None]] = []
+
+            def record_action_start(self, **kwargs):
+                return None
+
+            def record_action_finish(self, **kwargs):
+                self.finished.append((kwargs["status"], kwargs["error_code"]))
+
+        class HealthyReconnectChannel:
+            node_id = node.node_id
+            user_id = node.user_id
+            capabilities = node.capabilities
+
+            async def send(self, payload):
+                sent.append(payload)
+                if payload["action"] == "exec":
+                    data = {"job_id": 9001}
+                else:
+                    data = {
+                        "status": "done",
+                        "output": '{"ok": true}',
+                        "exit_code": 0,
+                    }
+                hub.handle_message(
+                    node,
+                    {
+                        "type": "result",
+                        "command_id": payload["command_id"],
+                        "data": data,
+                    },
+                )
+
+            async def close(self):
+                return None
+
+        reconnect = HealthyReconnectChannel()
+
+        class DisconnectingChannel:
+            node_id = node.node_id
+            user_id = node.user_id
+            capabilities = node.capabilities
+
+            async def send(self, payload):
+                sent.append(payload)
+                # 节点已收到命令，但在回执带 job_id 返回前断线并立即重连。
+                hub.unregister(node, self)
+                hub.register(node, reconnect)
+
+            async def close(self):
+                return None
+
+        hub.register(node, DisconnectingChannel())
+        repository = RecordingRepository()
+        service = DesktopService(
+            repository=repository,
+            hub=hub,
+            management=SimpleNamespace(),
+            command_timeout_seconds=5,
+        )
+        items = build_chat_delivery_items(("只发一次",), (), "after_text")
+
+        with patch.object(asyncio, "sleep", WechatBridgeRetrySafetyTests._instant_sleep):
+            ok = await wechat_events.send_wechat_delivery(
+                service=service,
+                user_id="user_1",
+                items=items,
+            )
+
+        self.assertFalse(ok)
+        exec_payloads = [payload for payload in sent if payload["action"] == "exec"]
+        self.assertEqual(len(exec_payloads), 1)
+        self.assertIn("/send_sequence", exec_payloads[0]["arguments"]["command"])
+        self.assertIn(("failed", "desktop_outcome_unknown"), repository.finished)
+
+    async def test_offline_before_send_is_retried_and_recovers_with_real_hub(self):
+        """真实 Hub+Service：选节点时离线（尚未调用 channel.send）可安全重试并恢复。"""
+        node = DesktopNode(
+            node_id="dnode_2",
+            user_id="user_1",
+            name="测试电脑",
+            capabilities=("exec",),
+            owner_type="echo",
+        )
+        hub = DesktopNodeHub()
+        sent: list[dict] = []
+
+        class Channel:
+            node_id = node.node_id
+            user_id = node.user_id
+            capabilities = node.capabilities
+
+            async def send(self, payload):
+                sent.append(payload)
+                if payload["action"] == "exec":
+                    data = {"job_id": "9002"}
+                else:
+                    data = {
+                        "status": "done",
+                        "output": '{"ok": true}',
+                        "exit_code": 0,
+                    }
+                hub.handle_message(
+                    node,
+                    {
+                        "type": "result",
+                        "command_id": payload["command_id"],
+                        "data": data,
+                    },
+                )
+
+            async def close(self):
+                return None
+
+        channel = Channel()
+
+        async def attach_node_on_retry(_seconds):
+            if not hub.is_online("user_1"):
+                hub.register(node, channel)
+
+        service = DesktopService(
+            repository=SimpleNamespace(
+                record_action_start=lambda **kwargs: None,
+                record_action_finish=lambda **kwargs: None,
+            ),
+            hub=hub,
+            management=SimpleNamespace(),
+            command_timeout_seconds=5,
+        )
+        items = build_chat_delivery_items(("重连后发送",), (), "after_text")
+
+        with patch.object(asyncio, "sleep", attach_node_on_retry):
+            ok = await wechat_events.send_wechat_delivery(
+                service=service,
+                user_id="user_1",
+                items=items,
+            )
+
+        self.assertTrue(ok)
+        exec_payloads = [payload for payload in sent if payload["action"] == "exec"]
+        self.assertEqual(len(exec_payloads), 1)
+        self.assertIn("/send_sequence", exec_payloads[0]["arguments"]["command"])
 
 
 if __name__ == "__main__":

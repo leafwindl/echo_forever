@@ -36,7 +36,7 @@ class ChatAgentOrchestrator(Protocol):
         owner_kind: str | None = None,
         run_id: str | None = None,
         claim_attempt: int | None = None,
-        owner_check: Callable[[], str | None] | None = None,
+        owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
     ) -> AgentTurnResult: ...
 
 

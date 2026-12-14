@@ -13,6 +13,7 @@ from features.desktop.domain.entities import (
     DesktopCommandResult,
     DesktopNode,
     DesktopOfflineError,
+    DesktopOutcomeUnknownError,
     DesktopTimeoutError,
 )
 
@@ -64,7 +65,8 @@ class DesktopNodeHub:
             if command_id.startswith(node.node_id + ":"):
                 self._pending.pop(command_id, None)
                 if not future.done():
-                    future.set_exception(DesktopOfflineError())
+                    # 命令可能已经通过 channel.send 发出；只能说明回执丢了，不能当作离线未提交。
+                    future.set_exception(DesktopOutcomeUnknownError())
 
     async def disconnect_node(self, node_id: str) -> None:
         for key, connection in list(self._connections.items()):

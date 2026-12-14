@@ -15,6 +15,7 @@ from features.desktop.domain.entities import (
     DesktopError,
     DesktopNode,
     DesktopOfflineError,
+    DesktopOutcomeUnknownError,
     DesktopPairingError,
     DesktopTimeoutError,
 )
@@ -223,6 +224,7 @@ __all__ = [
     "DesktopError",
     "DesktopNode",
     "DesktopOfflineError",
+    "DesktopOutcomeUnknownError",
     "DesktopPairingError",
     "DesktopTimeoutError",
     "PairingCode",

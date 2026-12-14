@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import threading
 import time
@@ -1063,6 +1064,195 @@ class A3DeliveryLoopIsolationTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await _cancel_tasks([delivery_task])
 
+    async def test_delivery_and_reaper_advance_while_generation_owner_check_blocks(self):
+        """真实 Chat Worker：owner_check 的同步仓储查询阻塞时，投递与回收仍在推进。"""
+        owner_check_entered = threading.Event()
+        release_owner_check = threading.Event()
+
+        class OwnerCheckBlockingRepository:
+            def __init__(self):
+                self.claimed = False
+
+            def claim_due_turn(self, lease_seconds, run_id):
+                if self.claimed:
+                    return None
+                self.claimed = True
+                return SimpleNamespace(
+                    turn_id="turn_owner",
+                    user_id="u_owner",
+                    conversation_id="conv_owner",
+                    channel="app_chat",
+                    input_first_message_id=1,
+                    input_last_message_id=1,
+                    message_count=1,
+                    lease_generation=1,
+                )
+
+            def load_batch(self, turn):
+                return SimpleNamespace(combined_content="hello", sticker_intent="none")
+
+            def turn_run_owner_state(self, turn_id, run_id, lease_generation):
+                owner_check_entered.set()
+                release_owner_check.wait(timeout=5)
+                return None
+
+            def complete_turn(self, turn, prepared, presentation):
+                return None
+
+            def fail_turn(self, turn_id, error_code, lease_generation):
+                return False
+
+        class ReplyGeneratorProbe:
+            async def prepare(self, **kwargs):
+                # 生产 Agent 也是通过 owner_check 回调查询归属。
+                reason = kwargs["owner_check"]()
+                if inspect.isawaitable(reason):
+                    reason = await reason
+                self.reason = reason
+                return _reply("run_owner")
+
+        async def publish(user_id, event):
+            return True
+
+        class Guard:
+            def try_acquire(self, user_id):
+                return True
+
+            def release(self, user_id):
+                return None
+
+        shared_runner = chat_container.get_chat_blocking_runner()
+        generator = ReplyGeneratorProbe()
+        turn_case = ProcessPendingChatTurns(
+            repository=OwnerCheckBlockingRepository(),
+            reply_generator=generator,
+            request_guard=Guard(),
+            event_broker=SimpleNamespace(publish=publish),
+            timing_policy=SimpleNamespace(build=lambda **kwargs: object()),
+            lease_seconds=180,
+            offload=shared_runner,
+        )
+
+        delivery_repo = _LoopFakeRepository(count=2)
+        submitted_at: list[float] = []
+
+        async def channel_delivery(user_id, channel, prepared, group):
+            submitted_at.append(time.monotonic())
+            return ChatDeliveryOutcome.SUBMITTED
+
+        delivery_case = ProcessPendingChatDeliveries(
+            repository=delivery_repo,
+            event_broker=_NoopBroker(),
+            lease_seconds=7,
+            channel_delivery=channel_delivery,
+            retry_delay_seconds=3,
+            offload=shared_runner,
+        )
+        reaped = 0
+
+        def reap_once():
+            nonlocal reaped
+            reaped += 1
+
+        with (
+            mock.patch.object(
+                main_module,
+                "settings",
+                _loop_settings(poll_ms=1, reaper_interval=0.01),
+            ),
+            mock.patch.object(
+                main_module, "process_pending_chat_turn_once", turn_case.run_once
+            ),
+            mock.patch.object(
+                main_module, "process_pending_chat_delivery_once", delivery_case.run_once
+            ),
+            mock.patch.object(
+                main_module, "reap_expired_chat_deliveries_once", reap_once
+            ),
+        ):
+            turn_task = asyncio.create_task(main_module.run_chat_turn_loop())
+            delivery_task = asyncio.create_task(main_module.run_chat_delivery_loop())
+            reaper_task = asyncio.create_task(main_module.run_chat_delivery_reaper_loop())
+            try:
+                await _wait_until(owner_check_entered.is_set)
+                await _wait_until(
+                    lambda: len(submitted_at) >= 2 and reaped >= 2, timeout=1.0
+                )
+                # 生成仍卡在 owner_check 的同步查询上，投递与回收已各自完成。
+                self.assertFalse(release_owner_check.is_set())
+                self.assertFalse(turn_task.done())
+                self.assertFalse(delivery_task.done())
+                self.assertFalse(reaper_task.done())
+                self.assertGreaterEqual(len(submitted_at), 2)
+                self.assertGreaterEqual(reaped, 2)
+                self.assertEqual(
+                    sorted(delivery_repo.submitted_ids), ["dlv_0", "dlv_1"]
+                )
+            finally:
+                release_owner_check.set()
+                await _cancel_tasks([turn_task, delivery_task, reaper_task])
+
+    async def test_reaper_loop_advances_when_shared_chat_pool_is_saturated(self):
+        """共享池四个线程全被占用时，独立 Reaper 仍能开始并完成扫描。"""
+        shared = chat_container.get_chat_blocking_runner()
+        self.assertEqual(shared.max_workers, settings.chat_db_max_workers)
+        release = threading.Event()
+        all_busy = threading.Event()
+        lock = threading.Lock()
+        active = 0
+
+        def occupy():
+            nonlocal active
+            with lock:
+                active += 1
+                if active >= shared.max_workers:
+                    all_busy.set()
+            release.wait(timeout=5)
+
+        occupy_tasks = [
+            asyncio.create_task(shared(occupy)) for _ in range(shared.max_workers)
+        ]
+        queued_started = threading.Event()
+        queued_task = None
+        reaper_task = None
+        reaped = 0
+
+        def reap_once():
+            nonlocal reaped
+            reaped += 1
+
+        try:
+            await _wait_until(all_busy.is_set, timeout=2.0)
+            queued_task = asyncio.create_task(shared(lambda: queued_started.set()))
+            await asyncio.sleep(0.02)
+            self.assertFalse(queued_started.is_set())
+            with (
+                mock.patch.object(
+                    main_module, "settings", _loop_settings(reaper_interval=0.01)
+                ),
+                mock.patch.object(
+                    main_module, "reap_expired_chat_deliveries_once", reap_once
+                ),
+            ):
+                reaper_task = asyncio.create_task(
+                    main_module.run_chat_delivery_reaper_loop()
+                )
+                await _wait_until(lambda: reaped >= 2, timeout=1.0)
+                self.assertGreaterEqual(reaped, 2)
+                # 共享池里的排队任务仍未开始（池确实满载），Reaper 已完成多轮扫描。
+                self.assertFalse(queued_started.is_set())
+                self.assertFalse(reaper_task.done())
+        finally:
+            if reaper_task is not None and not reaper_task.done():
+                reaper_task.cancel()
+                await asyncio.gather(reaper_task, return_exceptions=True)
+            release.set()
+            results = await asyncio.gather(*occupy_tasks, return_exceptions=True)
+            for result in results:
+                self.assertNotIsInstance(result, BaseException)
+            if queued_task is not None:
+                await queued_task
+
 
 class A3DatabaseDeliveryLoopTests(unittest.IsolatedAsyncioTestCase):
     """真实 PostgreSQL 上的独立投递循环：生成循环卡住时，pending 记录仍推进到 submitted。"""
@@ -1194,6 +1384,14 @@ class A3ContainerWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(deliveries._offload, runner)
         self.assertGreaterEqual(settings.chat_delivery_max_concurrency, 1)
         self.assertGreaterEqual(settings.chat_db_max_workers, 1)
+
+    def test_reaper_uses_dedicated_single_thread_runner(self):
+        shared = chat_container.get_chat_blocking_runner()
+        reaper = chat_container.get_chat_reaper_blocking_runner()
+        self.assertIsInstance(reaper, ThreadPoolBlockingRunner)
+        self.assertIsNot(reaper, shared)
+        self.assertEqual(reaper.max_workers, 1)
+        self.assertIs(chat_container.get_chat_reaper_blocking_runner(), reaper)
 
     async def test_unregistered_channel_is_not_called(self):
         outcome = await chat_container.deliver_reply_to_channel(

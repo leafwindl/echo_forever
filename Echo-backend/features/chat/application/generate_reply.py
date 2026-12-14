@@ -353,7 +353,7 @@ class GenerateChatReply:
         owner_kind: str | None = None,
         run_id: str | None = None,
         claim_attempt: int | None = None,
-        owner_check: Callable[[], str | None] | None = None,
+        owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
     ) -> PreparedChatReply:
         clean_user_id = user_id.strip()
         clean_message = message.strip()
@@ -372,6 +372,8 @@ class GenerateChatReply:
                 if owner_check is not None:
                     try:
                         owner_reason = owner_check()
+                        if inspect.isawaitable(owner_reason):
+                            owner_reason = await owner_reason
                     except Exception:
                         logger.warning(
                             "Reminder owner check failed user_id=%s",

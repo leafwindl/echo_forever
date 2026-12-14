@@ -45,7 +45,7 @@ async def run_chat_agent(
     owner_kind: str | None = None,
     run_id: str | None = None,
     claim_attempt: int | None = None,
-    owner_check: Callable[[], str | None] | None = None,
+    owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
 ) -> AgentTurnResult:
     agent = get_call_agent() if conversation_mode == "call" else get_chat_agent()
     allowed_tool_names: tuple[str, ...] | None = None
