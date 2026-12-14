@@ -19,8 +19,8 @@
 
 | 阶段 | 任务 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| A-1 | A4 Run 状态机（不含租约） | ✅ **完成（待用户验收）** | 见 `doc/A4_IMPLEMENTATION_REPORT.md` |
-| A-1 | A1 Fencing 与三字段迁移 | ⬜ 未开始 | 等待用户确认 A4 后进入 |
+| A-1 | A4 Run 状态机（不含租约） | ✅ **已独立验收（PASS）** | 见 `doc/A4_IMPLEMENTATION_REPORT.md`；独立验收记录见 `doc/review/A4_INDEPENDENT_REVIEW_ACCEPTANCE*.md` |
+| A-1 | A1 Fencing 与三字段迁移 | ✅ **完成，独立审查 PASS，已提交 Push（`28c2dd4`）** | 见 `doc/A1_IMPLEMENTATION_REPORT.md`；迁移演练见 `doc/A1_MIGRATION_REHEARSAL.md` |
 | A-1 | A2 `sending` 回收与 `unknown` | ⬜ 未开始 | — |
 | A-1 | A3 投递独立调度 | ⬜ 未开始 | — |
 | A-2 | A5/A6/A7/A8 | ⬜ 未开始 | — |
