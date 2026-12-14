@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime
 
 from db.postgres_connection import get_connection, transaction
@@ -11,6 +13,10 @@ from features.agent.domain.delivery import (
     validate_agent_delivery_segments,
 )
 from features.agent.domain.entities import ContentPart
+from features.chat.domain.delivery import (
+    DeliveryReapResult,
+    UnknownDeliveryReport,
+)
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
     ChatAcceptedTurn,
@@ -25,6 +31,8 @@ from features.chat.domain.entities import (
     PreparedChatReply,
 )
 from features.chat.infrastructure import postgres_repositories
+
+logger = logging.getLogger(__name__)
 
 
 def _lease_is_live(row) -> bool:
@@ -586,7 +594,7 @@ class PostgresAsyncChatRepository:
                 if cursor.rowcount != 1:
                     raise RuntimeError("Chat turn completion lost its running lease")
                 # 回复与待投递记录同事务提交：进程中断后仍有任务可以接手。
-                if source_channel and source_channel != CHAT_CHANNEL_APP:
+                if source_channel:
                     cursor.execute(
                         """
                         INSERT INTO outbound_deliveries (
@@ -763,6 +771,256 @@ class PostgresAsyncChatRepository:
                 ),
             )
             return cursor.rowcount == 1
+
+    def mark_delivery_unknown(
+        self, delivery_id: str, error_code: str, lease_generation: int
+    ) -> bool:
+        """传输层调用结果不确定（超时/异常）：留作 unknown 等待人工核查或回执确认。"""
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM outbound_deliveries
+                WHERE delivery_id = %s
+                FOR UPDATE
+                """,
+                (delivery_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "sending"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
+            cursor.execute(
+                """
+                UPDATE outbound_deliveries
+                SET status = 'unknown',
+                    attempt_count = attempt_count + 1,
+                    attempt_count_known = TRUE,
+                    lease_expires_at = NULL,
+                    last_error = %s,
+                    updated_at = NOW()
+                WHERE delivery_id = %s AND status = 'sending'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                """,
+                (error_code[:200], delivery_id, max(int(lease_generation), 0)),
+            )
+            return cursor.rowcount == 1
+
+    def mark_delivery_submitted(
+        self, delivery_id: str, lease_generation: int
+    ) -> bool:
+        """传输层已接受（APP SSE 发布成功 / 渠道仅返回 ok），不代表客户端收到。"""
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT status, lease_generation, lease_expires_at,
+                       (lease_expires_at IS NOT NULL
+                        AND lease_expires_at > clock_timestamp()) AS lease_valid
+                FROM outbound_deliveries
+                WHERE delivery_id = %s
+                FOR UPDATE
+                """,
+                (delivery_id,),
+            )
+            current = cursor.fetchone()
+            if (
+                current is None
+                or current["status"] != "sending"
+                or int(current["lease_generation"]) != max(int(lease_generation), 0)
+                or not _lease_is_live(current)
+            ):
+                return False
+            cursor.execute(
+                """
+                UPDATE outbound_deliveries
+                SET status = 'submitted',
+                    attempt_count = attempt_count + 1,
+                    attempt_count_known = TRUE,
+                    lease_expires_at = NULL, last_error = NULL, updated_at = NOW()
+                WHERE delivery_id = %s AND status = 'sending'
+                  AND lease_generation = %s
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > clock_timestamp()
+                """,
+                (delivery_id, max(int(lease_generation), 0)),
+            )
+            return cursor.rowcount == 1
+
+    def confirm_delivery_delivered(self, delivery_id: str) -> bool:
+        """明确送达回执（客户端 / 平台确认），可从任意未送达状态直接确认。"""
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT status FROM outbound_deliveries
+                WHERE delivery_id = %s
+                FOR UPDATE
+                """,
+                (delivery_id,),
+            )
+            current = cursor.fetchone()
+            if current is None:
+                return False
+            if current["status"] == "delivered":
+                return True
+            cursor.execute(
+                """
+                UPDATE outbound_deliveries
+                SET status = 'delivered',
+                    attempt_count_known = TRUE,
+                    delivered_at = COALESCE(delivered_at, NOW()),
+                    lease_expires_at = NULL, last_error = NULL, updated_at = NOW()
+                WHERE delivery_id = %s AND status <> 'delivered'
+                """,
+                (delivery_id,),
+            )
+            return cursor.rowcount == 1
+
+    def reap_expired_deliveries(
+        self,
+        idempotent_channels: Collection[str],
+        batch_size: int,
+    ) -> DeliveryReapResult:
+        """回收租约过期的 sending：回执→delivered，幂等渠道→retry，否则→unknown。
+
+        只处理 status='sending' 且数据库时钟确认过期的行；每行都用
+        lease_generation 做 CAS，避免与刚写回的 submitted/delivered 竞争。
+        unknown 只是终态，本方法永不把它改回 retry。
+        """
+        retried = 0
+        unknown = 0
+        delivered = 0
+        idempotent = {
+            str(channel).strip().lower()
+            for channel in idempotent_channels
+            if str(channel).strip()
+        }
+        with transaction() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT delivery_id, channel, lease_generation, attempt_count,
+                       max_attempts, recovery_count, max_recoveries,
+                       (delivered_at IS NOT NULL) AS has_receipt
+                FROM outbound_deliveries
+                WHERE status = 'sending'
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at < clock_timestamp()
+                ORDER BY lease_expires_at ASC, delivery_id ASC
+                LIMIT %s
+                FOR UPDATE SKIP LOCKED
+                """,
+                (max(int(batch_size), 1),),
+            )
+            rows = cursor.fetchall()
+            for row in rows:
+                delivery_id = str(row["delivery_id"])
+                lease_generation = int(row["lease_generation"])
+                attempt_count = int(row["attempt_count"])
+                max_attempts = int(row["max_attempts"])
+                recovery_count = int(row["recovery_count"])
+                max_recoveries = int(row["max_recoveries"])
+                channel = str(row["channel"]).strip().lower()
+                if bool(row["has_receipt"]):
+                    target = "delivered"
+                    cursor.execute(
+                        """
+                        UPDATE outbound_deliveries
+                        SET status = 'delivered',
+                            delivered_at = COALESCE(delivered_at, NOW()),
+                            lease_expires_at = NULL, last_error = NULL,
+                            updated_at = NOW()
+                        WHERE delivery_id = %s AND status = 'sending'
+                          AND lease_generation = %s
+                          AND lease_expires_at < clock_timestamp()
+                        """,
+                        (delivery_id, lease_generation),
+                    )
+                    if cursor.rowcount == 1:
+                        delivered += 1
+                    continue
+                can_retry = (
+                    channel in idempotent
+                    and recovery_count + 1 < max_recoveries
+                    and attempt_count < max_attempts
+                )
+                if can_retry:
+                    target = "retry"
+                    cursor.execute(
+                        """
+                        UPDATE outbound_deliveries
+                        SET status = 'retry',
+                            recovery_count = recovery_count + 1,
+                            attempt_count_known = FALSE,
+                            next_attempt_at = clock_timestamp(),
+                            lease_expires_at = NULL,
+                            last_error = 'sending_lease_expired',
+                            updated_at = NOW()
+                        WHERE delivery_id = %s AND status = 'sending'
+                          AND lease_generation = %s
+                          AND lease_expires_at < clock_timestamp()
+                        """,
+                        (delivery_id, lease_generation),
+                    )
+                    if cursor.rowcount == 1:
+                        retried += 1
+                else:
+                    target = "unknown"
+                    cursor.execute(
+                        """
+                        UPDATE outbound_deliveries
+                        SET status = 'unknown',
+                            recovery_count = recovery_count + 1,
+                            attempt_count_known = FALSE,
+                            lease_expires_at = NULL,
+                            last_error = 'sending_lease_expired',
+                            updated_at = NOW()
+                        WHERE delivery_id = %s AND status = 'sending'
+                          AND lease_generation = %s
+                          AND lease_expires_at < clock_timestamp()
+                        """,
+                        (delivery_id, lease_generation),
+                    )
+                    if cursor.rowcount == 1:
+                        unknown += 1
+                if cursor.rowcount != 1:
+                    logger.warning(
+                        "Chat delivery reaper CAS lost delivery_id=%s target=%s",
+                        delivery_id,
+                        target,
+                    )
+        return DeliveryReapResult(
+            retried=retried, unknown=unknown, delivered=delivered
+        )
+
+    def get_unknown_delivery_report(self) -> UnknownDeliveryReport:
+        with get_connection() as conn, conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COUNT(*)::int AS total,
+                       MIN(updated_at) AS oldest_since,
+                       MAX(GREATEST(
+                           EXTRACT(EPOCH FROM (clock_timestamp() - updated_at)), 0
+                       )) AS longest_age_seconds
+                FROM outbound_deliveries
+                WHERE status = 'unknown'
+                """
+            )
+            row = cursor.fetchone()
+        if row is None or int(row["total"] or 0) == 0:
+            return UnknownDeliveryReport(count=0)
+        longest = row["longest_age_seconds"]
+        return UnknownDeliveryReport(
+            count=int(row["total"]),
+            oldest_since=row["oldest_since"],
+            longest_age_seconds=float(longest) if longest is not None else None,
+        )
 
     def load_reply_group_by_id(
         self,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from psycopg import sql
+
 from shared.config import settings
 
 from db.postgres_connection import transaction
@@ -888,7 +890,7 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
             channel VARCHAR(24) NOT NULL,
             reply_group_id TEXT NOT NULL,
             status VARCHAR(16) NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending', 'sending', 'delivered', 'unknown', 'retry', 'failed')),
+                CHECK (status IN ('pending', 'sending', 'submitted', 'delivered', 'unknown', 'retry', 'failed')),
             attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
             max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
             lease_generation BIGINT NOT NULL DEFAULT 0,
@@ -1668,9 +1670,57 @@ def init_db(
         mode = prepare_schema_startup(cursor)
         for statement in build_postgres_schema_sql(vector_dimension):
             cursor.execute(statement)
+        ensure_a2_delivery_status_check(cursor)
         if mode == "new_database":
             cursor.execute(
                 "INSERT INTO schema_migrations (version) VALUES (%s) "
                 "ON CONFLICT (version) DO NOTHING",
                 (A1_MIGRATION_VERSION,),
             )
+
+
+A2_DELIVERY_STATUS_CHECK_NAME = "outbound_deliveries_status_check"
+A2_DELIVERY_STATUS_CHECK_SQL = (
+    "ALTER TABLE outbound_deliveries ADD CONSTRAINT "
+    "outbound_deliveries_status_check "
+    "CHECK (status IN ('pending','sending','submitted','delivered','unknown','retry','failed'))"
+)
+
+
+def ensure_a2_delivery_status_check(cursor) -> None:
+    """A2：把 outbound_deliveries 的 status CHECK 幂等扩展到 submitted。
+
+    只扩展状态枚举，不动任何数据行；已包含 submitted（新建库或已迁移）时不做 DDL。
+    旧库里 A1 留下的 CHECK 只允许 unknown 而没有 submitted，这里替换它。
+    """
+    cursor.execute(
+        """
+        SELECT c.conname, pg_get_constraintdef(c.oid) AS definition
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'outbound_deliveries'
+          AND c.contype = 'c'
+          AND position('status' in pg_get_constraintdef(c.oid)) > 0
+        """
+    )
+    constraints = [
+        (
+            str(row["conname"] if isinstance(row, dict) else row[0]),
+            str(row["definition"] if isinstance(row, dict) else row[1]),
+        )
+        for row in cursor.fetchall()
+    ]
+    status_checks = [
+        (name, definition)
+        for name, definition in constraints
+        if "'pending'" in definition and "'delivered'" in definition
+    ]
+    if status_checks and all("'submitted'" in definition for _, definition in status_checks):
+        return
+    for name, _definition in status_checks:
+        cursor.execute(
+            sql.SQL("ALTER TABLE outbound_deliveries DROP CONSTRAINT {}").format(
+                sql.Identifier(name)
+            )
+        )
+    cursor.execute(A2_DELIVERY_STATUS_CHECK_SQL)

@@ -796,6 +796,43 @@ class Settings(BaseSettings):
         ge=30,
         le=900,
     )
+    # A3：投递循环独立轮询、租约与退避；与生成循环的参数互不复用。
+    chat_delivery_poll_interval_ms: int = Field(
+        default=200,
+        validation_alias="CHAT_DELIVERY_POLL_INTERVAL_MS",
+        ge=50,
+        le=5000,
+    )
+    chat_delivery_lease_seconds: int = Field(
+        default=180,
+        validation_alias="CHAT_DELIVERY_LEASE_SECONDS",
+        ge=30,
+        le=900,
+    )
+    chat_delivery_retry_delay_seconds: int = Field(
+        default=30,
+        validation_alias="CHAT_DELIVERY_RETRY_DELAY_SECONDS",
+        ge=1,
+        le=3600,
+    )
+    chat_delivery_retry_max_delay_seconds: int = Field(
+        default=600,
+        validation_alias="CHAT_DELIVERY_RETRY_MAX_DELAY_SECONDS",
+        ge=1,
+        le=3600,
+    )
+    chat_delivery_reaper_interval_seconds: int = Field(
+        default=30,
+        validation_alias="CHAT_DELIVERY_REAPER_INTERVAL_SECONDS",
+        ge=1,
+        le=3600,
+    )
+    chat_delivery_reap_batch_size: int = Field(
+        default=50,
+        validation_alias="CHAT_DELIVERY_REAP_BATCH_SIZE",
+        ge=1,
+        le=500,
+    )
     chat_sse_heartbeat_seconds: int = Field(
         default=15,
         validation_alias="CHAT_SSE_HEARTBEAT_SECONDS",

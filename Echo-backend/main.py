@@ -13,7 +13,12 @@ from features.agent.infrastructure.postgres_repository import PostgresAgentRunRe
 from features.assistant_persona.public import get_assistant_persona
 from features.auth.interface.router import router as auth_router
 from features.chat.interface.router import router as chat_router
-from features.chat.public import get_turn_owner_state, process_pending_chat_turn_once
+from features.chat.public import (
+    get_turn_owner_state,
+    process_pending_chat_delivery_once,
+    process_pending_chat_turn_once,
+    reap_expired_chat_deliveries_once,
+)
 from features.desktop.infrastructure.bili_scan_worker import run_bili_scan_loop
 from features.desktop.interface.router import router as desktop_router
 from features.devices.interface.router import router as devices_router
@@ -115,6 +120,34 @@ async def run_chat_turn_loop() -> None:
             processed = await process_pending_chat_turn_once()
         except Exception:
             logger.warning("Async chat worker failed", exc_info=True)
+            processed = False
+        if not processed:
+            await asyncio.sleep(idle_delay)
+        else:
+            await asyncio.sleep(0)
+
+
+async def run_chat_delivery_loop() -> None:
+    """A3：独立投递循环，只领取 outbound_deliveries 的 pending/retry。
+
+    与 run_chat_turn_loop 是两个独立 Task，互不 await；生成繁忙或抛异常
+    都不会让本循环停下。每轮最多领取一条投递，回收在线程中执行，因此
+    同一时刻最多一个投递调用加一次回收，共享连接池压力有上界。
+    """
+    idle_delay = settings.chat_delivery_poll_interval_ms / 1000
+    next_reap_at = 0.0
+    while True:
+        now = time.monotonic()
+        if now >= next_reap_at:
+            next_reap_at = now + settings.chat_delivery_reaper_interval_seconds
+            try:
+                await asyncio.to_thread(reap_expired_chat_deliveries_once)
+            except Exception:
+                logger.warning("Chat delivery reaper failed", exc_info=True)
+        try:
+            processed = await process_pending_chat_delivery_once()
+        except Exception:
+            logger.warning("Async chat delivery worker failed", exc_info=True)
             processed = False
         if not processed:
             await asyncio.sleep(idle_delay)
@@ -253,6 +286,7 @@ async def lifespan(_app: FastAPI):
     daily_letter_task: asyncio.Task[None] | None = None
     sticker_generation_task: asyncio.Task[None] | None = None
     chat_turn_task: asyncio.Task[None] | None = None
+    chat_delivery_task: asyncio.Task[None] | None = None
     proactive_chat_task: asyncio.Task[None] | None = None
     presence_task: asyncio.Task[None] | None = None
     bili_share_task: asyncio.Task[None] | None = None
@@ -270,6 +304,7 @@ async def lifespan(_app: FastAPI):
         sticker_generation_task = asyncio.create_task(run_sticker_generation_loop())
     if settings.chat_async_enabled:
         chat_turn_task = asyncio.create_task(run_chat_turn_loop())
+        chat_delivery_task = asyncio.create_task(run_chat_delivery_loop())
     if settings.proactive_chat_enabled:
         proactive_chat_task = asyncio.create_task(run_proactive_chat_loop())
     if settings.presence_enabled:
@@ -301,6 +336,10 @@ async def lifespan(_app: FastAPI):
             chat_turn_task.cancel()
             with suppress(asyncio.CancelledError):
                 await chat_turn_task
+        if chat_delivery_task:
+            chat_delivery_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await chat_delivery_task
         if proactive_chat_task:
             proactive_chat_task.cancel()
             with suppress(asyncio.CancelledError):

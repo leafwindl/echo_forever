@@ -3,12 +3,11 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
 
 from features.agent.domain.delivery import build_delivery_items
 from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.delivery_timing import DeliveryTimingPolicy
-from features.chat.domain.entities import CHAT_CHANNEL_APP, ChatReplyGroup, PreparedChatReply
+from features.chat.domain.entities import CHAT_CHANNEL_APP
 from features.chat.domain.repositories import ChatTurnRepository
 from features.chat.domain.services import ChatRequestGuard
 from features.chat.infrastructure.events import ChatEvent, ChatEventBroker
@@ -32,9 +31,6 @@ class ProcessPendingChatTurns:
         event_broker: ChatEventBroker,
         timing_policy: DeliveryTimingPolicy,
         lease_seconds: int,
-        channel_delivery: (
-            Callable[[str, str, PreparedChatReply, ChatReplyGroup], Awaitable[bool]] | None
-        ) = None,
     ):
         self.repository = repository
         self.reply_generator = reply_generator
@@ -42,14 +38,13 @@ class ProcessPendingChatTurns:
         self.event_broker = event_broker
         self.timing_policy = timing_policy
         self.lease_seconds = lease_seconds
-        self.channel_delivery = channel_delivery
 
     async def run_once(self) -> bool:
         # Run ID 在 claim 前生成，由 claim 原子写入队列行；整条链路只用一个 ID。
         run_id = f"run_{uuid.uuid4().hex}"
         turn = self.repository.claim_due_turn(self.lease_seconds, run_id)
         if turn is None:
-            return await self._deliver_once()
+            return False
         if not self.request_guard.try_acquire(turn.user_id):
             self.repository.reschedule_turn(turn.turn_id, 250, turn.lease_generation)
             return True
@@ -124,13 +119,8 @@ class ProcessPendingChatTurns:
                     turn.turn_id,
                     exc_info=True,
                 )
-            await self._publish_app_event(
-                turn,
-                ChatEvent(
-                    event="chat.delivery.created",
-                    data=self._reply_group_payload(group),
-                ),
-            )
+            # APP 回复的实时发布归独立投递循环（outbound_deliveries），
+            # 生成循环只负责产出并落库，不因投递或事件发布阻塞。
             logger.info(
                 "Queued chat turn completed turn_id=%s message_count=%s deliveries=%s "
                 "duration_ms=%s",
@@ -181,85 +171,6 @@ class ProcessPendingChatTurns:
             return
         await self.event_broker.publish(turn.user_id, event)
 
-    async def _deliver_to_channel(
-        self,
-        turn,
-        group: ChatReplyGroup,
-    ) -> bool:
-        """把队列里生成的回复投递回来源渠道。
-
-        APP 走 SSE（上面已经发布），其余渠道由注入的投递端口处理。
-        返回 False 表示需要重试投递。
-        """
-        if self.channel_delivery is None:
-            return True
-        channel = turn.channel
-        if not channel or channel == CHAT_CHANNEL_APP:
-            return True
-        try:
-            ok = bool(await self.channel_delivery(turn.user_id, channel, None, group))
-            logger.info(
-                "Channel delivery dispatched channel=%s turn_id=%s ok=%s",
-                channel,
-                turn.turn_id,
-                ok,
-            )
-            return ok
-        except Exception:
-            logger.warning(
-                "Channel delivery failed channel=%s turn_id=%s",
-                channel,
-                turn.turn_id,
-                exc_info=True,
-            )
-            return False
-
-    async def _deliver_once(self) -> bool:
-        """领取一条待投递记录并投递；与生成任务使用独立状态和租约。"""
-        delivery = self.repository.claim_delivery(self.lease_seconds)
-        if delivery is None:
-            return False
-        delivery_id = str(delivery["delivery_id"])
-        lease_generation = int(delivery["lease_generation"])
-        group = self.repository.load_reply_group_by_id(
-            str(delivery["user_id"]),
-            str(delivery["reply_group_id"]),
-        )
-        if group is None:
-            self.repository.mark_delivery_retry(
-                delivery_id, "reply_group_missing", 30, lease_generation
-            )
-            logger.warning("Delivery reply group missing delivery_id=%s", delivery_id)
-            return True
-        # 读取回复组期间租约可能过期；发起任何渠道调用前必须重新确认。
-        if not self.repository.delivery_claim_is_live(delivery_id, lease_generation):
-            logger.warning(
-                "Delivery claim expired before channel call delivery_id=%s", delivery_id
-            )
-            return True
-        ok = False
-        if self.channel_delivery is not None:
-            try:
-                ok = bool(
-                    await self.channel_delivery(
-                        str(delivery["user_id"]),
-                        str(delivery["channel"]),
-                        None,
-                        group,
-                    )
-                )
-            except Exception:
-                logger.warning("Delivery raised delivery_id=%s", delivery_id, exc_info=True)
-        if ok:
-            self.repository.mark_delivery_delivered(delivery_id, lease_generation)
-            logger.info("Delivery succeeded delivery_id=%s", delivery_id)
-        else:
-            self.repository.mark_delivery_retry(
-                delivery_id, "channel_delivery_failed", 30, lease_generation
-            )
-            logger.warning("Delivery retry scheduled delivery_id=%s", delivery_id)
-        return True
-
     @staticmethod
     def _record_turn_events(turn, batch, group) -> None:
         """把队列处理完的一轮写进统一事件流；失败只记日志。"""
@@ -295,52 +206,3 @@ class ProcessPendingChatTurns:
                 )
         except Exception:
             logger.warning("record queued chat events failed", exc_info=True)
-
-    @staticmethod
-    def _reply_group_payload(group) -> dict[str, object]:
-        return {
-            "turn_id": group.turn_id,
-            "reply_group_id": group.reply_group_id,
-            "conversation_id": group.conversation_id,
-            "presentation": {
-                "agent_elapsed_ms": group.presentation.agent_elapsed_ms,
-                "initial_delay_ms": group.presentation.initial_delay_ms,
-                "message_delays_ms": list(group.presentation.message_delays_ms),
-            },
-            "messages": [
-                {
-                    "message_id": message.message_id,
-                    "stable_message_id": message.stable_message_id,
-                    "client_message_id": message.client_message_id,
-                    "role": message.role,
-                    "message_type": message.message_type,
-                    "content": message.content,
-                    "content_parts": [
-                        {
-                            "type": part.type,
-                            "text": part.text,
-                            "sticker_id": part.sticker_id,
-                            "url": part.url,
-                        }
-                        for part in message.content_parts
-                    ],
-                    "sources": [
-                        {
-                            "title": source.title,
-                            "url": source.url,
-                            "snippet": source.snippet,
-                            "published_at": source.published_at,
-                        }
-                        for source in message.sources
-                    ],
-                    "agent_turn_id": message.agent_turn_id,
-                    "reply_group_id": message.reply_group_id,
-                    "sequence_in_group": message.sequence_in_group,
-                    "in_reply_to_message_id": message.in_reply_to_message_id,
-                    "conversation_channel": message.conversation_channel,
-                    "producer": message.producer,
-                    "created_at": message.created_at.isoformat(),
-                }
-                for message in group.messages
-            ],
-        }

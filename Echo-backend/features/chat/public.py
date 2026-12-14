@@ -23,12 +23,17 @@ from features.chat.domain.entities import (
     ChatValidationError,
     ExternalAssistantDelivery,
 )
+from features.chat.domain.delivery import UnknownDeliveryReport
+from features.chat.application.reap_deliveries import DeliveryReaperRun
 from features.chat.infrastructure.container import (
     get_accept_chat_message_use_case,
     get_clear_chat_context_use_case,
+    get_confirm_chat_delivery_receipt_use_case,
     get_generate_chat_reply_use_case,
     get_list_chat_messages_use_case,
+    get_process_pending_chat_deliveries_use_case,
     get_process_pending_chat_turns_use_case,
+    get_reap_expired_chat_deliveries_use_case,
     get_send_chat_message_use_case,
 )
 from features.chat.infrastructure.events import ChatEvent, get_chat_event_broker
@@ -82,6 +87,26 @@ def accept_chat_message(
 
 async def process_pending_chat_turn_once() -> bool:
     return await get_process_pending_chat_turns_use_case().run_once()
+
+
+async def process_pending_chat_delivery_once() -> bool:
+    """A3：独立投递循环的一步；与生成循环不共享 claim/busy 状态。"""
+    return await get_process_pending_chat_deliveries_use_case().run_once()
+
+
+def reap_expired_chat_deliveries_once() -> DeliveryReaperRun:
+    """A2：回收租约过期的 sending，并返回回收后的 unknown 滞留观测。"""
+    return get_reap_expired_chat_deliveries_use_case().run_once()
+
+
+def get_unknown_chat_delivery_report() -> UnknownDeliveryReport:
+    """A2：unknown 滞留数量与持续时间（最久一条的滞留秒数）。"""
+    return get_reap_expired_chat_deliveries_use_case().unknown_report()
+
+
+def confirm_chat_delivery_receipt(delivery_id: str) -> bool:
+    """A2：明确的送达回执使投递转为 delivered（已 delivered 时幂等）。"""
+    return get_confirm_chat_delivery_receipt_use_case().execute(delivery_id)
 
 
 def list_recent_assistant_contents_for_guard(
@@ -443,10 +468,13 @@ __all__ = [
     "ChatTurnResult",
     "ChatValidationError",
     "DeliveryItem",
+    "DeliveryReaperRun",
     "ExternalAssistantDelivery",
+    "UnknownDeliveryReport",
     "build_chat_delivery_items",
     "compose_reply_text",
     "clear_chat_context",
+    "confirm_chat_delivery_receipt",
     "deliver_external_assistant_message",
     "accept_chat_message",
     "build_proactive_writer_messages",
@@ -454,7 +482,10 @@ __all__ = [
     "generate_proactive_action",
     "list_chat_messages",
     "list_recent_chat_user_ids",
+    "get_unknown_chat_delivery_report",
+    "process_pending_chat_delivery_once",
     "process_pending_chat_turn_once",
+    "reap_expired_chat_deliveries_once",
     "record_internal_assistant_note",
     "send_chat_message",
 ]

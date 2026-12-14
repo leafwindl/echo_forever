@@ -200,7 +200,7 @@ class RealtimePayloadTests(unittest.TestCase):
     """实时推送与重连补历史的字段必须一致。"""
 
     def test_reply_group_payload_includes_source_fields(self):
-        from features.chat.application.process_turns import ProcessPendingChatTurns
+        from features.chat.application.deliver_replies import reply_group_payload
         from features.chat.domain.entities import (
             ChatDeliveryPresentation,
             ChatReplyGroup,
@@ -228,7 +228,7 @@ class RealtimePayloadTests(unittest.TestCase):
             ),
         )
 
-        payload = ProcessPendingChatTurns._reply_group_payload(group)
+        payload = reply_group_payload(group)
 
         self.assertIsNone(payload["messages"][0]["conversation_channel"])
         self.assertEqual(payload["messages"][0]["producer"], "bili_worker")

@@ -11,7 +11,9 @@ from features.agent.domain.delivery import (
 )
 from features.agent.domain.entities import ContentPart
 from features.chat.application.accept_message import AcceptChatMessage, ChatIntakePolicy
+from features.chat.application.deliver_replies import ProcessPendingChatDeliveries
 from features.chat.application.process_turns import ProcessPendingChatTurns
+from features.chat.domain.delivery import ChatDeliveryOutcome
 from features.chat.domain.delivery_timing import DeliveryTimingPolicy
 from features.chat.domain.entities import (
     ChatAcceptedTurn,
@@ -390,6 +392,16 @@ class FakeTurnRepository:
         self.delivery_delivered_calls.append(delivery_id)
         return True
 
+    def mark_delivery_submitted(self, delivery_id, lease_generation):
+        self.delivery_submitted_calls = getattr(self, "delivery_submitted_calls", [])
+        self.delivery_submitted_calls.append(delivery_id)
+        return True
+
+    def mark_delivery_unknown(self, delivery_id, error_code, lease_generation):
+        self.delivery_unknown_calls = getattr(self, "delivery_unknown_calls", [])
+        self.delivery_unknown_calls.append((delivery_id, error_code))
+        return True
+
     def mark_delivery_retry(
         self, delivery_id, error_code, delay_seconds, lease_generation
     ):
@@ -484,7 +496,6 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
         *,
         guard_available=True,
         generator_error=None,
-        channel_delivery=None,
         turn_channel="app_chat",
     ):
         turn = _turn_fixture(turn_channel)
@@ -510,7 +521,6 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
             event_broker=broker,
             timing_policy=_timing_policy(),
             lease_seconds=180,
-            channel_delivery=channel_delivery,
         )
         return worker, repository, generator, guard, broker
 
@@ -539,7 +549,7 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(presentation.message_delays_ms, expected.message_delays_ms)
 
-    async def test_completes_one_turn_and_publishes_one_delivery_group(self):
+    async def test_completes_one_turn_and_keeps_delivery_for_delivery_loop(self):
         worker, repository, generator, guard, broker = self._build()
 
         self.assertTrue(await worker.run_once())
@@ -547,81 +557,36 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(repository.completed), 1)
         self.assertEqual(len(generator.finalized), 1)
         self.assertEqual(guard.released, ["user-1"])
+        # A2/A3：生成循环只发 typing 事件，投递记录留给独立投递循环。
         self.assertEqual(
             [event.event for _, event in broker.events],
-            ["chat.typing.started", "chat.delivery.created", "chat.typing.stopped"],
+            ["chat.typing.started", "chat.typing.stopped"],
         )
-        delivery = broker.events[1][1]
-        self.assertEqual(len(delivery.data["messages"]), 2)
+        self.assertEqual(
+            getattr(repository, "delivery_submitted_calls", []), []
+        )
+        self.assertEqual(
+            getattr(repository, "delivery_delivered_calls", []), []
+        )
 
 
     async def test_generation_defers_channel_delivery(self):
-        delivered = []
-
-        async def delivery(_user_id, channel, _prepared, _group):
-            delivered.append((_user_id, channel))
-            return True
-
-        worker, _, _, _, _ = self._build(
-            channel_delivery=delivery,
-            turn_channel="wechat",
-        )
+        worker, _, _, _, broker = self._build(turn_channel="wechat")
 
         self.assertTrue(await worker.run_once())
 
         # 生成阶段不投递；投递记录已随事务写入，由独立领取处理。
-        self.assertEqual(delivered, [])
+        self.assertEqual(broker.events, [])
 
-    async def test_delivery_claim_marks_delivered(self):
-        delivered = []
-
-        async def delivery(_user_id, channel, _prepared, group):
-            delivered.append((channel, len(group.messages)))
-            return True
-
-        worker, repository, _, _, _ = self._build(channel_delivery=delivery)
-        repository.delivery_queue = [
-            {
-                "delivery_id": "dlv_1",
-                "turn_id": "turn-1",
-                "user_id": "user-1",
-                "channel": "wechat",
-                "reply_group_id": "reply_fake",
-                "status": "sending",
-                "attempt_count": 1,
-                "max_attempts": 5,
-                "lease_generation": 1,
-            }
-        ]
-        repository.reply_group = repository.complete_turn(
-            _turn_fixture("wechat"),
-            PreparedChatReply(reply="one", reply_segments=("one",)),
-            _timing_policy().build(
-                delivery_types=("text",), agent_elapsed_ms=0, text_segments=("one",)
-            ),
-        )
-        repository.claim_due_turn = lambda _lease, _run_id: None
-
-        self.assertTrue(await worker.run_once())
-
-        self.assertEqual(len(delivered), 1)
-        self.assertEqual(repository.delivery_delivered_calls, ["dlv_1"])
-
-    async def test_app_turn_does_not_use_channel_delivery(self):
-        delivered = []
-
-        async def delivery(_user_id, channel, _prepared, _group):
-            delivered.append(channel)
-            return True
-
-        worker, _, _, _, _ = self._build(
-            channel_delivery=delivery,
-            turn_channel="app_chat",
-        )
+    async def test_app_turn_generation_does_not_publish_delivery(self):
+        worker, _, _, _, broker = self._build(turn_channel="app_chat")
 
         await worker.run_once()
 
-        self.assertEqual(delivered, [])
+        self.assertNotIn(
+            "chat.delivery.created",
+            [event.event for _, event in broker.events],
+        )
 
     async def test_busy_guard_reschedules_without_starting_agent(self):
         worker, repository, generator, guard, broker = self._build(guard_available=False)
@@ -663,36 +628,191 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(guard.released, ["user-1"])
 
-    async def test_expired_delivery_claim_skips_channel_call(self):
-        delivered = []
 
-        async def delivery(_user_id, channel, _prepared, _group):
-            delivered.append(channel)
-            return True
-
-        worker, repository, _, _, _ = self._build(channel_delivery=delivery)
-        repository.claim_due_turn = lambda _lease, _run_id: None
+class ProcessPendingChatDeliveriesTests(unittest.IsolatedAsyncioTestCase):
+    def _build(
+        self,
+        *,
+        channel="wechat",
+        channel_delivery=None,
+        attempt_count=0,
+        broker_error=None,
+    ):
+        turn = _turn_fixture(channel)
+        batch = ChatBatchInput(
+            turn=turn,
+            messages=(_message(1, "user", "hello"),),
+            combined_content="hello",
+        )
+        repository = FakeTurnRepository(turn, batch)
+        repository.reply_group = repository.complete_turn(
+            turn,
+            PreparedChatReply(reply="one", reply_segments=("one",)),
+            _timing_policy().build(
+                delivery_types=("text",), agent_elapsed_ms=0, text_segments=("one",)
+            ),
+        )
         repository.delivery_queue = [
             {
-                "delivery_id": "dlv_expired",
+                "delivery_id": "dlv_1",
                 "turn_id": "turn-1",
                 "user_id": "user-1",
-                "channel": "wechat",
+                "channel": channel,
                 "reply_group_id": "reply_fake",
                 "status": "sending",
-                "attempt_count": 0,
+                "attempt_count": attempt_count,
                 "max_attempts": 5,
                 "lease_generation": 1,
             }
         ]
+        broker = FakeEventBroker()
+        if broker_error is not None:
+            async def _fail_publish(_user_id, _event):
+                raise broker_error
+
+            broker.publish = _fail_publish
+        worker = ProcessPendingChatDeliveries(
+            repository=repository,
+            event_broker=broker,
+            lease_seconds=180,
+            channel_delivery=channel_delivery,
+            retry_delay_seconds=30,
+            max_retry_delay_seconds=600,
+        )
+        return worker, repository, broker
+
+    async def test_no_due_delivery_returns_false(self):
+        worker, repository, _ = self._build()
+        repository.delivery_queue = []
+
+        self.assertFalse(await worker.run_once())
+
+    async def test_channel_ok_is_submitted_not_delivered(self):
+        calls = []
+
+        async def delivery(_user_id, channel, _prepared, group):
+            calls.append((channel, len(group.messages)))
+            return True
+
+        worker, repository, _ = self._build(channel_delivery=delivery)
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(calls, [("wechat", 1)])
+        self.assertEqual(repository.delivery_submitted_calls, ["dlv_1"])
+        self.assertEqual(getattr(repository, "delivery_delivered_calls", []), [])
+
+    async def test_delivery_receipt_marks_delivered(self):
+        async def delivery(_user_id, _channel, _prepared, _group):
+            return ChatDeliveryOutcome.DELIVERED
+
+        worker, repository, _ = self._build(channel_delivery=delivery)
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(repository.delivery_delivered_calls, ["dlv_1"])
+        self.assertEqual(
+            getattr(repository, "delivery_submitted_calls", []), []
+        )
+
+    async def test_delivery_failure_schedules_exponential_backoff(self):
+        async def delivery(_user_id, _channel, _prepared, _group):
+            return ChatDeliveryOutcome.RETRY
+
+        worker, repository, _ = self._build(
+            channel_delivery=delivery, attempt_count=2
+        )
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(
+            repository.delivery_retry_calls,
+            [("dlv_1", "channel_delivery_failed", 120)],
+        )
+        self.assertEqual(
+            getattr(repository, "delivery_submitted_calls", []), []
+        )
+
+    async def test_delivery_exception_marks_unknown_without_retry(self):
+        async def delivery(_user_id, _channel, _prepared, _group):
+            raise RuntimeError("bridge unavailable")
+
+        worker, repository, _ = self._build(channel_delivery=delivery)
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(
+            repository.delivery_unknown_calls,
+            [("dlv_1", "channel_delivery_raised")],
+        )
+        self.assertEqual(getattr(repository, "delivery_retry_calls", []), [])
+        self.assertEqual(getattr(repository, "delivery_submitted_calls", []), [])
+
+    async def test_missing_reply_group_schedules_retry(self):
+        worker, repository, _ = self._build()
+        repository.reply_group = None
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(
+            repository.delivery_retry_calls,
+            [("dlv_1", "reply_group_missing", 30)],
+        )
+
+    async def test_expired_delivery_claim_skips_channel_call(self):
+        calls = []
+
+        async def delivery(_user_id, _channel, _prepared, _group):
+            calls.append("called")
+            return True
+
+        worker, repository, _ = self._build(channel_delivery=delivery)
         repository.reply_group = object()
         repository.delivery_claim_live = False
 
         self.assertTrue(await worker.run_once())
 
-        self.assertEqual(delivered, [])
+        self.assertEqual(calls, [])
         self.assertEqual(getattr(repository, "delivery_retry_calls", []), [])
+        self.assertEqual(
+            getattr(repository, "delivery_submitted_calls", []), []
+        )
         self.assertEqual(getattr(repository, "delivery_delivered_calls", []), [])
+
+    async def test_app_sse_publish_success_marks_submitted(self):
+        calls = []
+
+        async def delivery(_user_id, _channel, _prepared, _group):
+            calls.append("channel")
+            return ChatDeliveryOutcome.DELIVERED
+
+        worker, repository, broker = self._build(
+            channel="app_chat", channel_delivery=delivery
+        )
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(calls, [])
+        events = [event for _, event in broker.events]
+        self.assertEqual([event.event for event in events], ["chat.delivery.created"])
+        self.assertEqual(len(events[0].data["messages"]), 1)
+        self.assertEqual(repository.delivery_submitted_calls, ["dlv_1"])
+        self.assertEqual(getattr(repository, "delivery_delivered_calls", []), [])
+
+    async def test_app_sse_publish_failure_schedules_retry(self):
+        worker, repository, _ = self._build(
+            channel="app_chat", broker_error=RuntimeError("broker closed")
+        )
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(
+            repository.delivery_retry_calls,
+            [("dlv_1", "app_sse_publish_failed", 30)],
+        )
+        self.assertEqual(
+            getattr(repository, "delivery_submitted_calls", []), []
+        )
 
 
 class ChatStickerPersistenceTests(unittest.TestCase):

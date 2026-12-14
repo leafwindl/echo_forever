@@ -1,6 +1,8 @@
 from typing import Protocol
+from collections.abc import Collection
 
 from features.agent.domain.entities import ContentPart, ContextNote
+from features.chat.domain.delivery import DeliveryReapResult, UnknownDeliveryReport
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
     CHAT_VISIBILITY_MAIN,
@@ -124,6 +126,24 @@ class ChatTurnRepository(Protocol):
         delay_seconds: int,
         lease_generation: int,
     ) -> bool: ...
+
+    def mark_delivery_submitted(
+        self, delivery_id: str, lease_generation: int
+    ) -> bool: ...
+
+    def mark_delivery_unknown(
+        self, delivery_id: str, error_code: str, lease_generation: int
+    ) -> bool: ...
+
+    def confirm_delivery_delivered(self, delivery_id: str) -> bool: ...
+
+    def reap_expired_deliveries(
+        self,
+        idempotent_channels: Collection[str],
+        batch_size: int,
+    ) -> DeliveryReapResult: ...
+
+    def get_unknown_delivery_report(self) -> UnknownDeliveryReport: ...
 
     def load_reply_group_by_id(
         self, user_id: str, reply_group_id: str
