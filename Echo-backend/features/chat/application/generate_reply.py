@@ -17,6 +17,7 @@ from features.agent.domain.entities import (
 )
 from features.agent.domain.services import ProactiveDecisionPlanner, ProactivePlannerError
 from features.chat.application.call_reply_limiter import CallReplyStreamLimiter
+from features.chat.application.blocking import BlockingRunner, run_in_thread
 from features.chat.domain.dialogue_style import (
     apply_dialogue_fallback,
     find_dialogue_style_violations,
@@ -144,6 +145,7 @@ class GenerateChatReply:
         summary_update_in_background: bool = False,
         call_reply_max_chars: int = 80,
         presence_cue_provider: Callable[[str], str] | None = None,
+        offload: BlockingRunner | None = None,
     ):
         self.conversation_repository = conversation_repository
         self.context_provider = context_provider
@@ -156,6 +158,7 @@ class GenerateChatReply:
         self.summary_update_in_background = summary_update_in_background
         self.call_reply_max_chars = call_reply_max_chars
         self.presence_cue_provider = presence_cue_provider
+        self._offload = offload or run_in_thread
         self._summary_tasks: set[asyncio.Task[bool]] = set()
 
     async def _update_summary(self, user_id: str, conversation_id: str) -> bool:
@@ -424,17 +427,21 @@ class GenerateChatReply:
                         "claim_lease_generation": claim_attempt,
                     }
                 try:
-                    schedule = self.schedule_repository.create_schedule(
-                        user_id=clean_user_id,
-                        conversation_id=conversation_id,
-                        created_by="user_request",
-                        schedule_type="once",
-                        intent=reminder.intent,
-                        user_visible_label=reminder.user_visible_label,
-                        local_datetime=reminder.local_datetime,
-                        timezone=reminder.timezone,
-                        **claim_guard,
-                    )
+                    def _create_schedule():
+                        return self.schedule_repository.create_schedule(
+                            user_id=clean_user_id,
+                            conversation_id=conversation_id,
+                            created_by="user_request",
+                            schedule_type="once",
+                            intent=reminder.intent,
+                            user_visible_label=reminder.user_visible_label,
+                            local_datetime=reminder.local_datetime,
+                            timezone=reminder.timezone,
+                            **claim_guard,
+                        )
+
+                    # 写入事务含 Turn 行锁等待；交给受限线程池执行，不阻塞事件循环上的投递与回收。
+                    schedule = await self._offload(_create_schedule)
                 except ScheduleOwnerLostError as exc:
                     logger.info(
                         "Reminder skipped: claim lost at write boundary user_id=%s reason=%s",

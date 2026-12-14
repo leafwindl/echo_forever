@@ -21,8 +21,8 @@
 | --- | --- | --- | --- |
 | A-1 | A4 Run 状态机（不含租约） | ✅ **已独立验收（PASS）** | 见 `doc/A4_IMPLEMENTATION_REPORT.md`；独立验收记录见 `doc/review/A4_INDEPENDENT_REVIEW_ACCEPTANCE*.md` |
 | A-1 | A1 Fencing 与三字段迁移 | ✅ **完成，独立审查 PASS，已提交 Push（`28c2dd4`）** | 见 `doc/A1_IMPLEMENTATION_REPORT.md`；迁移演练见 `doc/A1_MIGRATION_REHEARSAL.md` |
-| A-1 | A2 `sending` 回收与 `unknown` | 🟡 **已实现（v4 修订），等待 Codex 独立审查** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md`；v1 `8a014af`、v2 `d366079`、v3 `fc2d093` 均被 BLOCK；v4 修复异步归属检查挂起窗口（Run 重读 + Turn 行同锁写入边界）后送审；PASS 前不 Push |
-| A-1 | A3 投递独立调度 | 🟡 **已实现（v4 修订），等待 Codex 独立审查** | 同上 |
+| A-1 | A2 `sending` 回收与 `unknown` | 🟡 **已实现（v5 修订），等待 Codex 独立审查** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md`；v1 `8a014af`、v2 `d366079`、v3 `fc2d093`、v4 `0b29a53` 均被 BLOCK；v5 修复提醒写入的行锁后租约复核与线程池隔离后送审；PASS 前不 Push |
+| A-1 | A3 投递独立调度 | 🟡 **已实现（v5 修订），等待 Codex 独立审查** | 同上 |
 | A-2 | A5/A6/A7/A8 | ⬜ 未开始 | — |
 | A-3 | A10/A11/A12/A13/A9 | ⬜ 未开始 | 安全门槛 |
 
@@ -344,7 +344,7 @@
 | A2 可观测 | `UnknownDeliveryReport(count, oldest_since, longest_age_seconds)`；`public.get_unknown_chat_delivery_report()`；reaper 日志含回收计数与 unknown 数量/最长滞留 |
 | A3 调度 | 生成循环 `run_chat_turn_loop`、投递 worker 池 `chat_delivery_max_concurrency`（默认 3）个 `_run_chat_delivery_worker`（`run_chat_delivery_loop`）、回收循环 `run_chat_delivery_reaper_loop` 各自独立 asyncio Task；投递异常与 reaper 异常互不影响 |
 | A3 租约/退避 | 生成队列与投递队列各自领取、租约（`chat_turn_lease_seconds` / `chat_delivery_lease_seconds`）、轮询（`chat_worker_poll_interval_ms` / `chat_delivery_poll_interval_ms`）；投递 `mark_delivery_retry` 指数退避（`chat_delivery_retry_delay_seconds` 默认 30、`chat_delivery_retry_max_delay_seconds` 默认 600）；投递回写沿用 A1 `lease_generation` CAS |
-| A3 资源 | 同步 PostgreSQL 调用统一经 `application/blocking.py: run_in_thread` → `features/chat/infrastructure/blocking.py: ThreadPoolBlockingRunner`（共享线程池 `chat_db_max_workers` 默认 4），生成与投递不阻塞事件循环；生成期 `owner_check` 经 async 闭包移到共享线程池，`GenerateChatReply`/`AgentTurnRuntime`/`ModelToolLoop` 支持 awaitable 回调；reaper 使用专属单线程池 `get_chat_reaper_blocking_runner()`（`max_workers=1`），通过 `run_chat_reaper_db_call` 执行，不被共享池满载拖住；当前 `db/postgres_connection.py` 无连接池（每次查询独立建连），不新增连接池；APP publish 在事件循环直接执行 |
+| A3 资源 | 同步 PostgreSQL 调用统一经 `application/blocking.py: run_in_thread` → `features/chat/infrastructure/blocking.py: ThreadPoolBlockingRunner`（共享线程池 `chat_db_max_workers` 默认 4），生成与投递不阻塞事件循环；生成期 `owner_check` 经 async 闭包移到共享线程池，`GenerateChatReply`/`AgentTurnRuntime`/`ModelToolLoop` 支持 awaitable 回调；`GenerateChatReply` 的提醒写入事务（`create_schedule`，含 Turn 行锁复核）也经该共享线程池执行（`offload` 注入 `get_chat_blocking_runner()`）；reaper 使用专属单线程池 `get_chat_reaper_blocking_runner()`（`max_workers=1`），通过 `run_chat_reaper_db_call` 执行，不被共享池满载拖住；当前 `db/postgres_connection.py` 无连接池（每次查询独立建连），不新增连接池；APP publish 在事件循环直接执行 |
 | A3 微信桥重试边界 | `_run_remote_command` 只在 `status == "desktop_offline"` 且无 `job_id`（`_select` 阶段离线，能确认尚未调用 `channel.send()`）时重试；`channel.send` 后节点在返回 `job_id` 前断线由 Hub 抛 `DesktopOutcomeUnknownError`（`desktop_outcome_unknown`）；已有 `job_id` 后或发送后回执丢失均不重发，投递层保守记 `unknown` |
 
 ### 6.2 新增文件与配置
@@ -362,6 +362,9 @@
 - v3 定点复审（Codex 对 `fc2d093`）**BLOCK**：微信重试边界、投递与回收独立性（含共享池满载时专属 reaper 池）均通过；新问题为异步归属检查返回旧“仍有效”后，在 await 恢复前完成的取消仍让旧 Run 启动工具/创建提醒（“先检查后写入”挂起窗口）。
 - v4 定点修复（见报告 §7.3）：`agent_runtime.py` 抽出 `_state_stop_reason()`，`_owner_lost` 遇到 awaitable 挂起后在 `_is_cancelled` 中同步重读权威 Run 状态并判定，非 running 立即停止；`model_loop.py` 取消探针统一 async 并 await，保留原有检查点与同步回调兼容。`generate_reply.py` 提醒分支 `_reminder_owner_lost()` 挂起返回后再确认一次，`create_schedule` 写入边界新增 `claim_turn_id/claim_run_id/claim_lease_generation`，在 `postgres_repository.py` 内的同一事务、任何 INSERT 之前对 `chat_turn_jobs` 行 `FOR UPDATE` 校验状态、代次、绑定 Run 与租约，不满足抛 `ScheduleOwnerLostError` 回滚（零提醒、零 Job），应用层记录日志并转为 `RuntimeError`，不再落入 Agent 分支。
 - v4 状态：等待 Codex 定点复审；尚未 Push。PASS 后由 DeepSeek Push；BLOCK 则继续修复产生新 Commit。
+- v4 提交 `0b29a5392196e0a7b853739516bfa1445c3b5def`，Codex 定点复审 **BLOCK**：Agent 取消竞态与 A2 投递回归通过；提醒写入两处阻断——`_require_turn_claim` 在 `SELECT ... FOR UPDATE` 结果列计算 `lease_valid`，另一事务只持锁不改行时等锁前快照为 true，等锁跨过数据库到期点旧 Worker 仍可能写入 1 条提醒 + 1 个 Job；`GenerateChatReply.prepare()` 在事件循环同步调用带行锁的 `create_schedule()`，等锁期间投递与 Reaper 不推进。
+- v5 定点修复（见报告 §7.4）：`postgres_repository.py::_require_turn_claim` 改为第一条 `SELECT ... FOR UPDATE` 只锁行读取状态/代次/绑定 Run，校验后再用独立语句 `SELECT (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp()) AS lease_valid` 复核租约（READ COMMITTED 每条语句新快照且本事务已持锁），否则抛 `ScheduleOwnerLostError("owner_lease_expired")`；`generate_reply.py` 的 `GenerateChatReply` 新增 `offload: BlockingRunner | None = None`（默认 `run_in_thread`），提醒的 `create_schedule` 包进 `await self._offload(_create_schedule)`，`container.get_generate_chat_reply_use_case` 注入共享 `get_chat_blocking_runner()`，保留 `ScheduleOwnerLostError` 先捕获转 `RuntimeError("reminder owner lost: ...")` 的语义。
+- v5 状态：已新增隔离 PostgreSQL 真实行锁回归用例 2 例（`ReminderWriteBoundaryTests.test_lease_expiring_while_waiting_for_row_lock_creates_nothing`、`test_delivery_and_reaper_advance_while_reminder_write_waits_for_row_lock`）并更新共享 runner 断言；等待 Codex 定点复审；尚未 Push。PASS 后由 DeepSeek Push；BLOCK 则继续修复产生新 Commit。
 
 ### 6.4 测试结果（v3 最终代码）
 
@@ -376,6 +379,14 @@
 - 相关回归（8 个文件，带 `ECHO_A1_TEST_DATABASE_URL`）：`224 passed, 1 warning in 103.11s`，0 failed。
 - 全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL`）：`906 passed, 43 skipped, 2 warnings, 211 subtests passed in 227.15s`，0 failed；skip 仍为 35 项 A4 DB 环境变量 + 8 项 speaker_lab 实验室库。
 - `python -B scripts/check_architecture.py` → `Architecture check passed`。
+
+### 6.6 测试结果（v5 最终代码）
+
+- 新增 2 个隔离 PostgreSQL 真实行锁用例（`test_a2_a3_delivery.py::ReminderWriteBoundaryTests` 由 3 例增至 5 例）：等锁跨过数据库到期点零提醒零 Job；等锁期间投递与 Reaper 推进、释放后有效租约恰好一条提醒 + 一个 Job。另在 `A3ContainerWiringTests.test_chat_blocking_runner_is_shared_between_generation_and_delivery` 增加 `GenerateChatReply._offload is runner` 断言。
+- 新回归用例定向运行（`-k "ReminderWriteBoundaryTests or shared_between_generation"`）：`6 passed, 29 deselected, 2 warnings in 18.81s`。旧代码对照：将 `_require_turn_claim` 替身为旧版合并 SELECT 查询后运行同用例 → `FAILED (failures=1)`（`AssertionError: None is not an instance of ScheduleOwnerLostError`，旧代码成功写入），证明新用例能捕获旧缺陷。
+- 相关回归（3 个文件，带 `ECHO_A1_TEST_DATABASE_URL`）：`test_a2_a3_delivery.py`（35 例）+ `test_chat_feature.py`（44 例）+ `test_agent_feature.py`（81 例）→ `160 passed, 2 warnings in 59.50s`，0 failed。
+- `python -B scripts/check_architecture.py` → `Architecture check passed`。
+- 全量后端测试（v5 最终代码，带 `ECHO_A1_TEST_DATABASE_URL`）：`908 passed, 43 skipped, 27 warnings in 308.76s`，0 failed；skip 仍为 35 项 A4 DB 环境变量 + 8 项 speaker_lab 实验室库。未做真实微信桥/APP 设备验收。
 
 ---
 

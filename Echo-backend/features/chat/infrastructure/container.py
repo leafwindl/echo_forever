@@ -110,6 +110,7 @@ def get_generate_chat_reply_use_case() -> GenerateChatReply:
             summary_update_in_background=True,
             call_reply_max_chars=settings.call_reply_max_chars,
             presence_cue_provider=_presence_cue,
+            offload=get_chat_blocking_runner(),
         )
     return _generate_chat_reply_use_case
 

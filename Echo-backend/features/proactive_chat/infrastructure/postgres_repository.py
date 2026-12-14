@@ -402,9 +402,7 @@ class PostgresProactiveChatRepository:
             raise ScheduleOwnerLostError("owner_missing")
         cursor.execute(
             """
-            SELECT status, lease_generation, agent_run_id,
-                   (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp())
-                       AS lease_valid
+            SELECT status, lease_generation, agent_run_id
             FROM chat_turn_jobs
             WHERE turn_id = %s
             FOR UPDATE
@@ -420,7 +418,21 @@ class PostgresProactiveChatRepository:
             raise ScheduleOwnerLostError("owner_reassigned")
         if str(row["agent_run_id"] or "") != run_id:
             raise ScheduleOwnerLostError("owner_reassigned")
-        if not bool(row["lease_valid"]):
+        # 取得行锁后再用单独语句按数据库当前时间复核租约：与 FOR UPDATE 写在同一条
+        # SELECT 里的表达式可能按等锁前的快照求值，另一事务只锁行不改行时，
+        # 等锁跨过到期点仍会返回旧的 true。独立语句（READ COMMITTED）拿新快照，
+        # 且此时本事务已持有该行锁，判定结果不会被并发修改。
+        cursor.execute(
+            """
+            SELECT (lease_expires_at IS NOT NULL AND lease_expires_at > clock_timestamp())
+                       AS lease_valid
+            FROM chat_turn_jobs
+            WHERE turn_id = %s
+            """,
+            (turn_id,),
+        )
+        lease_row = cursor.fetchone()
+        if lease_row is None or not bool(lease_row["lease_valid"]):
             raise ScheduleOwnerLostError("owner_lease_expired")
 
     def update_schedule(

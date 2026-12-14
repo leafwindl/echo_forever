@@ -30,6 +30,7 @@ import main as main_module
 from db.postgres_schema import init_db
 from features.chat.application.deliver_replies import ProcessPendingChatDeliveries
 from features.chat.application.blocking import run_in_thread
+from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.application.process_turns import ProcessPendingChatTurns
 from features.chat.application.reap_deliveries import (
     ConfirmChatDeliveryReceipt,
@@ -793,6 +794,17 @@ class ReminderWriteBoundaryTests(_DeliveryDatabaseTestCase):
         )[0][0]
         return schedules, jobs
 
+    def _turn_lock_is_waited_by_other_session(self) -> bool:
+        with psycopg.connect(self.url, autocommit=True) as probe:
+            row = probe.execute(
+                "SELECT 1 FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                "AND state = 'active' AND wait_event_type = 'Lock' "
+                "AND query LIKE '%FROM chat_turn_jobs%' AND query LIKE '%FOR UPDATE%' "
+                "LIMIT 1"
+            ).fetchone()
+        return row is not None
+
     def test_valid_claim_creates_schedule_and_pending_job(self):
         self._insert_running_turn(
             "turn_valid", run_id="run_valid", generation=2, lease_seconds=120
@@ -803,6 +815,184 @@ class ReminderWriteBoundaryTests(_DeliveryDatabaseTestCase):
             claim_lease_generation=2,
         )
         self.assertIsNotNone(schedule.schedule_id)
+        self.assertEqual(self._counts(), (1, 1))
+
+    def test_lease_expiring_while_waiting_for_row_lock_creates_nothing(self):
+        """另一事务只锁 Turn 行不改行：等锁跨过数据库到期点后写入必须被拒绝。"""
+        turn_id = "turn_wait_expire"
+        self._insert_running_turn(
+            turn_id, run_id="run_wait_expire", lease_seconds=3
+        )
+        outcome: dict[str, object] = {}
+
+        def write_reminder():
+            try:
+                self._create_reminder(
+                    claim_turn_id=turn_id,
+                    claim_run_id="run_wait_expire",
+                    claim_lease_generation=1,
+                )
+            except BaseException as exc:  # noqa: BLE001 - 线程内记录异常供主线程断言
+                outcome["error"] = exc
+            else:
+                outcome["error"] = None
+
+        with psycopg.connect(self.url) as holder:
+            holder.execute(
+                "SELECT turn_id FROM chat_turn_jobs WHERE turn_id = %s FOR UPDATE",
+                (turn_id,),
+            )
+            worker = threading.Thread(target=write_reminder, daemon=True)
+            worker.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if self._turn_lock_is_waited_by_other_session():
+                        break
+                    self.assertTrue(
+                        worker.is_alive(), "worker returned before blocking on the row lock"
+                    )
+                    time.sleep(0.01)
+                else:
+                    self.fail("worker did not block on the chat_turn_jobs row lock")
+
+                # 持有行锁的事务不改行，只让数据库时间走过 lease_expires_at。
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    expired = self._fetch(
+                        "SELECT lease_expires_at <= clock_timestamp() FROM chat_turn_jobs "
+                        "WHERE turn_id = %s",
+                        (turn_id,),
+                    )[0][0]
+                    if expired:
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("turn lease did not expire while waiting on the row lock")
+                # worker 仍阻塞在行锁上，此时等锁已跨过数据库到期点。
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(outcome, {})
+            finally:
+                holder.commit()
+        worker.join(timeout=5.0)
+        self.assertFalse(worker.is_alive())
+        error = outcome.get("error")
+        self.assertIsInstance(error, ScheduleOwnerLostError)
+        self.assertEqual(str(error), "owner_lease_expired")
+        self.assertEqual(self._counts(), (0, 0))
+
+    def test_delivery_and_reaper_advance_while_reminder_write_waits_for_row_lock(self):
+        """提醒写入在真实 Turn 行锁上等锁时，投递与 Reaper 仍独立推进。"""
+        asyncio.run(self._assert_reminder_lock_isolation())
+
+    async def _assert_reminder_lock_isolation(self):
+        turn_id = "turn_remind_lock"
+        run_id = "run_remind_lock"
+        self._insert_running_turn(turn_id, run_id=run_id, lease_seconds=120)
+        generator = GenerateChatReply(
+            conversation_repository=SimpleNamespace(),
+            context_provider=SimpleNamespace(),
+            summary_updater=SimpleNamespace(),
+            memory_scheduler=SimpleNamespace(),
+            schedule_repository=PostgresProactiveChatRepository(),
+            offload=chat_container.get_chat_blocking_runner(),
+        )
+
+        async def owner_check():
+            return None
+
+        delivery_repo = _LoopFakeRepository(count=2)
+        delivered_channels: list[str] = []
+
+        async def channel_delivery(user_id, channel, prepared, group):
+            delivered_channels.append(channel)
+            return ChatDeliveryOutcome.SUBMITTED
+
+        delivery_case = ProcessPendingChatDeliveries(
+            repository=delivery_repo,
+            event_broker=_NoopBroker(),
+            lease_seconds=7,
+            channel_delivery=channel_delivery,
+            retry_delay_seconds=3,
+            offload=chat_container.get_chat_blocking_runner(),
+        )
+        reaped = 0
+
+        def reap_once():
+            nonlocal reaped
+            reaped += 1
+
+        with psycopg.connect(self.url) as holder:
+            holder.execute(
+                "SELECT turn_id FROM chat_turn_jobs WHERE turn_id = %s FOR UPDATE",
+                (turn_id,),
+            )
+            prepare_task = asyncio.create_task(
+                generator.prepare(
+                    user_id="u_remind",
+                    message="10分钟后提醒我带伞",
+                    conversation_id="conv_remind",
+                    owner_ref=turn_id,
+                    owner_kind="chat_turn",
+                    run_id=run_id,
+                    claim_attempt=1,
+                    owner_check=owner_check,
+                )
+            )
+            delivery_task = None
+            reaper_task = None
+            try:
+                await _wait_until(
+                    lambda: self._turn_lock_is_waited_by_other_session(), timeout=5.0
+                )
+                self.assertFalse(prepare_task.done())
+                with (
+                    mock.patch.object(
+                        main_module,
+                        "settings",
+                        _loop_settings(poll_ms=1, reaper_interval=0.01),
+                    ),
+                    mock.patch.object(
+                        main_module,
+                        "process_pending_chat_delivery_once",
+                        delivery_case.run_once,
+                    ),
+                    mock.patch.object(
+                        main_module,
+                        "reap_expired_chat_deliveries_once",
+                        reap_once,
+                    ),
+                ):
+                    delivery_task = asyncio.create_task(
+                        main_module.run_chat_delivery_loop()
+                    )
+                    reaper_task = asyncio.create_task(
+                        main_module.run_chat_delivery_reaper_loop()
+                    )
+                    await _wait_until(
+                        lambda: len(delivery_repo.submitted_ids) >= 2 and reaped >= 2,
+                        timeout=2.0,
+                    )
+                # 提醒写入仍阻塞在真实行锁上，投递与回收已各自推进。
+                self.assertFalse(prepare_task.done())
+                self.assertEqual(
+                    sorted(delivery_repo.submitted_ids), ["dlv_0", "dlv_1"]
+                )
+                self.assertGreaterEqual(len(delivered_channels), 2)
+                self.assertGreaterEqual(reaped, 2)
+            finally:
+                holder.commit()
+                if delivery_task is not None and reaper_task is not None:
+                    await _cancel_tasks([delivery_task, reaper_task])
+            try:
+                reply = await asyncio.wait_for(prepare_task, timeout=5.0)
+            except BaseException:
+                if not prepare_task.done():
+                    prepare_task.cancel()
+                    await asyncio.gather(prepare_task, return_exceptions=True)
+                raise
+        self.assertIn("已经帮你设置好了", reply.reply)
+        self.assertEqual(reply.run_id, run_id)
         self.assertEqual(self._counts(), (1, 1))
 
     def test_claim_guard_rejects_cancelled_turn_and_creates_nothing(self):
@@ -1513,8 +1703,10 @@ class A3ContainerWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(chat_container.get_chat_blocking_runner(), runner)
         turns = chat_container.get_process_pending_chat_turns_use_case()
         deliveries = chat_container.get_process_pending_chat_deliveries_use_case()
+        reply_generator = chat_container.get_generate_chat_reply_use_case()
         self.assertIs(turns._offload, runner)
         self.assertIs(deliveries._offload, runner)
+        self.assertIs(reply_generator._offload, runner)
         self.assertGreaterEqual(settings.chat_delivery_max_concurrency, 1)
         self.assertGreaterEqual(settings.chat_db_max_workers, 1)
 
