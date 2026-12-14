@@ -5,6 +5,7 @@ import time
 import uuid
 
 from features.agent.domain.delivery import build_delivery_items
+from features.chat.application.blocking import BlockingRunner, run_in_thread
 from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.delivery_timing import DeliveryTimingPolicy
 from features.chat.domain.entities import CHAT_CHANNEL_APP
@@ -31,6 +32,7 @@ class ProcessPendingChatTurns:
         event_broker: ChatEventBroker,
         timing_policy: DeliveryTimingPolicy,
         lease_seconds: int,
+        offload: BlockingRunner | None = None,
     ):
         self.repository = repository
         self.reply_generator = reply_generator
@@ -38,15 +40,22 @@ class ProcessPendingChatTurns:
         self.event_broker = event_broker
         self.timing_policy = timing_policy
         self.lease_seconds = lease_seconds
+        self._offload = offload or run_in_thread
 
     async def run_once(self) -> bool:
         # Run ID 在 claim 前生成，由 claim 原子写入队列行；整条链路只用一个 ID。
         run_id = f"run_{uuid.uuid4().hex}"
-        turn = self.repository.claim_due_turn(self.lease_seconds, run_id)
+        turn = await self._offload(
+            lambda: self.repository.claim_due_turn(self.lease_seconds, run_id)
+        )
         if turn is None:
             return False
         if not self.request_guard.try_acquire(turn.user_id):
-            self.repository.reschedule_turn(turn.turn_id, 250, turn.lease_generation)
+            await self._offload(
+                lambda: self.repository.reschedule_turn(
+                    turn.turn_id, 250, turn.lease_generation
+                )
+            )
             return True
 
         await self._publish_app_event(
@@ -63,7 +72,7 @@ class ProcessPendingChatTurns:
         completed_owner = False
         failed_owner = False
         try:
-            batch = self.repository.load_batch(turn)
+            batch = await self._offload(lambda: self.repository.load_batch(turn))
             prepared = await self.reply_generator.prepare(
                 user_id=turn.user_id,
                 message=batch.combined_content,
@@ -100,11 +109,13 @@ class ProcessPendingChatTurns:
                 agent_elapsed_ms=elapsed_ms,
                 text_segments=prepared.reply_segments,
             )
-            group = self.repository.complete_turn(turn, prepared, presentation)
+            group = await self._offload(
+                lambda: self.repository.complete_turn(turn, prepared, presentation)
+            )
             if group is None:
                 return True
             completed_owner = True
-            self._record_turn_events(turn, batch, group)
+            await self._offload(lambda: self._record_turn_events(turn, batch, group))
             try:
                 await self.reply_generator.finalize_persisted_turn(
                     user_id=turn.user_id,
@@ -134,8 +145,10 @@ class ProcessPendingChatTurns:
             error_code = type(exc).__name__[:120]
             # 只有本次领取仍持有 Turn 时，失败事件才有效；旧 owner 不得
             # 用失败事件或 typing 收尾覆盖新领取。
-            failed_owner = self.repository.fail_turn(
-                turn.turn_id, error_code, turn.lease_generation
+            failed_owner = await self._offload(
+                lambda: self.repository.fail_turn(
+                    turn.turn_id, error_code, turn.lease_generation
+                )
             )
             logger.exception("Queued chat turn failed turn_id=%s", turn.turn_id)
             if failed_owner:

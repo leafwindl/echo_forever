@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
+import time
 import unittest
 import uuid
 from datetime import datetime
@@ -26,6 +28,8 @@ import db.postgres_connection as postgres_connection
 import main as main_module
 from db.postgres_schema import init_db
 from features.chat.application.deliver_replies import ProcessPendingChatDeliveries
+from features.chat.application.blocking import run_in_thread
+from features.chat.application.process_turns import ProcessPendingChatTurns
 from features.chat.application.reap_deliveries import (
     ConfirmChatDeliveryReceipt,
     ReapExpiredChatDeliveries,
@@ -44,6 +48,12 @@ from features.chat.domain.entities import (
 from features.chat.infrastructure import container as chat_container
 from features.chat.infrastructure.async_postgres_repository import (
     PostgresAsyncChatRepository,
+)
+from features.chat.infrastructure.blocking import ThreadPoolBlockingRunner
+from features.chat.infrastructure.events import (
+    ChatEvent,
+    ChatEventBroker,
+    get_chat_event_broker,
 )
 from shared.config.settings import settings
 
@@ -74,8 +84,9 @@ def _reply(run_id: str, text: str = "ok") -> PreparedChatReply:
 
 
 class _RecordingBroker:
-    def __init__(self, fail_until: int = 0):
+    def __init__(self, fail_until: int = 0, accepted: bool = True):
         self.fail_until = fail_until
+        self.accepted = accepted
         self.events: list[tuple[str, object]] = []
 
     async def publish(self, user_id, event):
@@ -83,6 +94,7 @@ class _RecordingBroker:
             self.fail_until -= 1
             raise RuntimeError("broker down")
         self.events.append((user_id, event))
+        return self.accepted
 
 
 class _DeliveryDatabaseTestCase(unittest.TestCase):
@@ -689,6 +701,40 @@ class A2DeliveryReaperTests(_DeliveryDatabaseTestCase):
         self.assertIsNone(self.repo.claim_delivery(180))
         self.assertFalse(asyncio.run(deliveries.run_once()))
 
+    def test_app_delivery_without_receiving_subscriber_is_not_submitted_and_retries(self):
+        self._complete_turn("turn_no_sub", "app_chat")
+        with psycopg.connect(self.url) as conn:
+            delivery_id = conn.execute(
+                "SELECT delivery_id FROM outbound_deliveries WHERE turn_id = 'turn_no_sub'"
+            ).fetchone()[0]
+
+        broker = get_chat_event_broker()
+        deliveries = self._deliveries_use_case(broker=broker, retry_delay_seconds=0)
+
+        # 零订阅者：实时事件没有被任何队列接收，不能记为 submitted。
+        self.assertTrue(asyncio.run(deliveries.run_once()))
+        row = self._delivery_row(delivery_id)
+        self.assertEqual(row["status"], "retry")
+        self.assertIsNone(row["delivered_at"])
+        self.assertEqual(row["last_error"], "app_sse_no_subscribers")
+        self.assertEqual(row["attempt_count"], 1)
+
+        # 有订阅者后重试：事件真实写入队列，才记 submitted。
+        async def receive_then_retry():
+            async with broker.subscribe("u_a2") as queue:
+                accepted = await deliveries.run_once()
+                event = await asyncio.wait_for(queue.get(), timeout=1.0)
+                return accepted, event
+
+        accepted, event = asyncio.run(receive_then_retry())
+        self.assertTrue(accepted)
+        self.assertEqual(event.event, "chat.delivery.created")
+        row = self._delivery_row(delivery_id)
+        self.assertEqual(row["status"], "submitted")
+        self.assertIsNone(row["delivered_at"])
+        self.assertEqual(row["attempt_count"], 2)
+        self.assertIsNone(row["last_error"])
+
 
 class _LoopFakeRepository:
     """投递循环隔离测试用：只模拟 outbound_deliveries 端口。"""
@@ -696,34 +742,42 @@ class _LoopFakeRepository:
     def __init__(self, count: int):
         self.count = count
         self.claim_leases: list[int] = []
+        self.claimed_ids: list[str] = []
+        self.submitted_ids: list[str] = []
+        self._lock = threading.Lock()
 
     def claim_delivery(self, lease_seconds: int):
-        self.claim_leases.append(lease_seconds)
-        if self.count <= 0:
-            return None
-        self.count -= 1
-        return {
-            "delivery_id": f"dlv_{self.count}",
-            "lease_generation": 1,
-            "attempt_count": 0,
-            "user_id": "u_loop",
-            "channel": "wechat",
-            "reply_group_id": "rg_loop",
-        }
+        with self._lock:
+            if self.count <= 0:
+                return None
+            self.count -= 1
+            delivery_id = f"dlv_{self.count}"
+            self.claim_leases.append(lease_seconds)
+            self.claimed_ids.append(delivery_id)
+            return {
+                "delivery_id": delivery_id,
+                "lease_generation": 1,
+                "attempt_count": 0,
+                "user_id": "u_loop",
+                "channel": "wechat",
+                "reply_group_id": delivery_id,
+            }
 
     def load_reply_group_by_id(self, user_id: str, reply_group_id: str):
-        return object()
+        return SimpleNamespace(reply_group_id=reply_group_id)
 
     def delivery_claim_is_live(self, delivery_id: str, lease_generation: int) -> bool:
         return True
 
     def mark_delivery_submitted(self, delivery_id: str, lease_generation: int) -> bool:
+        with self._lock:
+            self.submitted_ids.append(delivery_id)
         return True
 
 
 class _NoopBroker:
     async def publish(self, user_id, event):
-        return None
+        return True
 
 
 async def _wait_until(predicate, timeout: float = 3.0) -> None:
@@ -745,12 +799,15 @@ async def _cancel_tasks(tasks: list[asyncio.Task]) -> None:
         assert isinstance(result, asyncio.CancelledError), result
 
 
-def _loop_settings(poll_ms: int = 2, reaper_interval: float = 3600.0) -> SimpleNamespace:
+def _loop_settings(
+    poll_ms: int = 2, reaper_interval: float = 3600.0, max_concurrency: int = 1
+) -> SimpleNamespace:
     return SimpleNamespace(
         chat_worker_poll_interval_ms=poll_ms,
         chat_turn_lease_seconds=180,
         chat_delivery_poll_interval_ms=poll_ms,
         chat_delivery_reaper_interval_seconds=reaper_interval,
+        chat_delivery_max_concurrency=max_concurrency,
     )
 
 
@@ -817,39 +874,42 @@ class A3DeliveryLoopIsolationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await _cancel_tasks([turn_task, delivery_task])
 
-    async def test_reaper_failure_does_not_stop_delivery_loop(self):
+    async def test_reaper_loop_runs_independently_when_channel_call_hangs_and_fails(self):
+        started = asyncio.Event()
         reap_calls = 0
-        delivery_calls = 0
 
         def failing_reap():
             nonlocal reap_calls
             reap_calls += 1
             raise RuntimeError("reaper down")
 
-        async def delivery_once():
-            nonlocal delivery_calls
-            delivery_calls += 1
+        async def hanging_delivery_once():
+            started.set()
+            await asyncio.Event().wait()
             return False
 
         with (
             mock.patch.object(
-                main_module, "settings", _loop_settings(poll_ms=2, reaper_interval=0.01)
+                main_module, "settings", _loop_settings(reaper_interval=0.01)
             ),
-            mock.patch.object(main_module, "process_pending_chat_delivery_once", delivery_once),
+            mock.patch.object(
+                main_module, "process_pending_chat_delivery_once", hanging_delivery_once
+            ),
             mock.patch.object(
                 main_module, "reap_expired_chat_deliveries_once", failing_reap
             ),
         ):
             delivery_task = asyncio.create_task(main_module.run_chat_delivery_loop())
+            reaper_task = asyncio.create_task(main_module.run_chat_delivery_reaper_loop())
             try:
-                await _wait_until(lambda: delivery_calls >= 3 and reap_calls >= 2)
-                self.assertGreaterEqual(delivery_calls, 3)
-                self.assertGreaterEqual(reap_calls, 2)
-                self.assertFalse(delivery_task.done())
+                await _wait_until(lambda: started.is_set() and reap_calls >= 3)
+                self.assertFalse(delivery_task.done())  # 渠道调用仍悬挂在 await 上
+                self.assertFalse(reaper_task.done())
+                self.assertGreaterEqual(reap_calls, 3)
             finally:
-                await _cancel_tasks([delivery_task])
+                await _cancel_tasks([delivery_task, reaper_task])
 
-    async def test_single_delivery_loop_keeps_one_channel_call_in_flight(self):
+    async def test_single_worker_loop_consumes_each_delivery_once_with_lease(self):
         repository = _LoopFakeRepository(count=4)
         active = 0
         max_active = 0
@@ -877,20 +937,131 @@ class A3DeliveryLoopIsolationTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(main_module, "settings", _loop_settings(poll_ms=1)),
             mock.patch.object(main_module, "process_pending_chat_delivery_once", use_case.run_once),
-            mock.patch.object(
-                main_module, "reap_expired_chat_deliveries_once", lambda: None
-            ),
         ):
             delivery_task = asyncio.create_task(main_module.run_chat_delivery_loop())
             try:
-                await _wait_until(lambda: completed >= 4)
+                await _wait_until(
+                    lambda: completed >= 4 and len(repository.submitted_ids) >= 4
+                )
                 self.assertEqual(completed, 4)
                 self.assertEqual(max_active, 1)  # 同一时刻最多一个渠道调用在途
             finally:
                 await _cancel_tasks([delivery_task])
 
-        self.assertEqual(repository.claim_leases, [7, 7, 7, 7, 7])
+        # 四条任务各领取一次，使用投递配置的租约；空轮询次数不断言（随调度时序变化）。
+        self.assertEqual(
+            sorted(repository.claimed_ids), ["dlv_0", "dlv_1", "dlv_2", "dlv_3"]
+        )
+        self.assertEqual(repository.claim_leases, [7, 7, 7, 7])
+        self.assertEqual(len(repository.submitted_ids), 4)
         self.assertEqual(max_active, 1)
+
+    async def test_delivery_loop_advances_while_generation_blocks_in_sync_repository(self):
+        claim_entered = threading.Event()
+        release_claim = threading.Event()
+        claim_entered_at: list[float] = []
+
+        class BlockingTurnRepository:
+            def claim_due_turn(self, *args, **kwargs):
+                claim_entered_at.append(time.monotonic())
+                claim_entered.set()
+                release_claim.wait(timeout=5)
+                return None
+
+        turn_case = ProcessPendingChatTurns(
+            repository=BlockingTurnRepository(),
+            reply_generator=SimpleNamespace(),
+            request_guard=SimpleNamespace(),
+            event_broker=_NoopBroker(),
+            timing_policy=SimpleNamespace(),
+            lease_seconds=180,
+            offload=run_in_thread,
+        )
+
+        repository = _LoopFakeRepository(count=3)
+        submitted_at: list[float] = []
+
+        async def channel_delivery(user_id, channel, prepared, group):
+            submitted_at.append(time.monotonic())
+            return ChatDeliveryOutcome.SUBMITTED
+
+        delivery_case = ProcessPendingChatDeliveries(
+            repository=repository,
+            event_broker=_NoopBroker(),
+            lease_seconds=7,
+            channel_delivery=channel_delivery,
+            retry_delay_seconds=3,
+        )
+
+        with (
+            mock.patch.object(main_module, "settings", _loop_settings(poll_ms=1)),
+            mock.patch.object(
+                main_module, "process_pending_chat_turn_once", turn_case.run_once
+            ),
+            mock.patch.object(
+                main_module, "process_pending_chat_delivery_once", delivery_case.run_once
+            ),
+        ):
+            turn_task = asyncio.create_task(main_module.run_chat_turn_loop())
+            delivery_task = asyncio.create_task(main_module.run_chat_delivery_loop())
+            try:
+                await _wait_until(lambda: bool(claim_entered_at) and claim_entered.is_set())
+                await _wait_until(lambda: len(submitted_at) >= 3, timeout=1.0)
+                self.assertFalse(turn_task.done())
+                self.assertFalse(release_claim.is_set())  # 生成线程仍阻塞在同步仓储里
+                # 投递是在生成同步阻塞期间完成的，而不是等它返回之后。
+                self.assertLess(submitted_at[0] - claim_entered_at[0], 1.0)
+            finally:
+                release_claim.set()
+                await _cancel_tasks([turn_task, delivery_task])
+        self.assertEqual(len(submitted_at), 3)
+
+    async def test_delivery_loop_advances_other_deliveries_while_one_channel_call_hangs(self):
+        repository = _LoopFakeRepository(count=2)
+        hanging: list[str] = []
+        finished: list[str] = []
+        first_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def channel_delivery(user_id, channel, prepared, group):
+            delivery_id = group.reply_group_id
+            if not hanging:
+                hanging.append(delivery_id)
+                first_started.set()
+                await release.wait()
+                return ChatDeliveryOutcome.SUBMITTED
+            finished.append(delivery_id)
+            return ChatDeliveryOutcome.SUBMITTED
+
+        use_case = ProcessPendingChatDeliveries(
+            repository=repository,
+            event_broker=_NoopBroker(),
+            lease_seconds=7,
+            channel_delivery=channel_delivery,
+            retry_delay_seconds=3,
+        )
+
+        with (
+            mock.patch.object(
+                main_module, "settings", _loop_settings(poll_ms=1, max_concurrency=2)
+            ),
+            mock.patch.object(
+                main_module, "process_pending_chat_delivery_once", use_case.run_once
+            ),
+        ):
+            delivery_task = asyncio.create_task(main_module.run_chat_delivery_loop())
+            try:
+                await asyncio.wait_for(first_started.wait(), timeout=2.0)
+                hanging_id = hanging[0]
+                await _wait_until(lambda: len(finished) >= 1, timeout=1.0)
+                self.assertEqual(finished.count(hanging_id), 0)
+                self.assertEqual(repository.claimed_ids.count(hanging_id), 1)
+                self.assertEqual(repository.claimed_ids.count(finished[0]), 1)
+                self.assertNotIn(hanging_id, repository.submitted_ids)
+                self.assertIn(finished[0], repository.submitted_ids)
+            finally:
+                release.set()
+                await _cancel_tasks([delivery_task])
 
 
 class A3DatabaseDeliveryLoopTests(unittest.IsolatedAsyncioTestCase):
@@ -916,8 +1087,10 @@ class A3DatabaseDeliveryLoopTests(unittest.IsolatedAsyncioTestCase):
             conn.execute(f'CREATE DATABASE "{self.dbname}"')
         init_db(self.url)
         self.repo = PostgresAsyncChatRepository()
+        chat_container.reset_generate_chat_reply_use_case_for_tests()
 
     def tearDown(self):
+        chat_container.reset_generate_chat_reply_use_case_for_tests()
         postgres_connection.get_database_url = self._original_get_database_url
         with psycopg.connect(self.admin_url, autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{self.dbname}" WITH (FORCE)')
@@ -964,26 +1137,28 @@ class A3DatabaseDeliveryLoopTests(unittest.IsolatedAsyncioTestCase):
             await block.wait()
             return False
 
-        with (
-            mock.patch.object(main_module, "settings", _loop_settings(poll_ms=5)),
-            mock.patch.object(main_module, "process_pending_chat_turn_once", blocked_turn_once),
-            mock.patch.object(
-                main_module, "reap_expired_chat_deliveries_once", lambda: None
-            ),
-        ):
-            turn_task = asyncio.create_task(main_module.run_chat_turn_loop())
-            delivery_task = asyncio.create_task(main_module.run_chat_delivery_loop())
-            try:
-                await _wait_until(
-                    lambda: self._delivery_row(delivery_id)["status"] == "submitted"
-                )
-                self.assertFalse(turn_task.done())
-                row = self._delivery_row(delivery_id)
-                self.assertEqual(row["status"], "submitted")
-                self.assertIsNone(row["delivered_at"])
-                self.assertEqual(row["attempt_count"], 1)
-            finally:
-                await _cancel_tasks([turn_task, delivery_task])
+        broker = get_chat_event_broker()
+        self.assertIs(chat_container.get_process_pending_chat_deliveries_use_case().event_broker, broker)
+        async with broker.subscribe("u_a3") as queue:
+            with (
+                mock.patch.object(main_module, "settings", _loop_settings(poll_ms=5)),
+                mock.patch.object(main_module, "process_pending_chat_turn_once", blocked_turn_once),
+            ):
+                turn_task = asyncio.create_task(main_module.run_chat_turn_loop())
+                delivery_task = asyncio.create_task(main_module.run_chat_delivery_loop())
+                try:
+                    await _wait_until(
+                        lambda: self._delivery_row(delivery_id)["status"] == "submitted"
+                    )
+                    self.assertFalse(turn_task.done())
+                    row = self._delivery_row(delivery_id)
+                    self.assertEqual(row["status"], "submitted")
+                    self.assertIsNone(row["delivered_at"])
+                    self.assertEqual(row["attempt_count"], 1)
+                    event = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    self.assertEqual(event.event, "chat.delivery.created")
+                finally:
+                    await _cancel_tasks([turn_task, delivery_task])
 
 
 class A3ContainerWiringTests(unittest.IsolatedAsyncioTestCase):
@@ -1003,9 +1178,22 @@ class A3ContainerWiringTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(reaper.batch_size, settings.chat_delivery_reap_batch_size)
         self.assertEqual(reaper.idempotent_channels, frozenset())
+        self.assertIs(deliveries.event_broker, get_chat_event_broker())
         self.assertIs(
             chat_container.get_process_pending_chat_deliveries_use_case(), deliveries
         )
+
+    def test_chat_blocking_runner_is_shared_between_generation_and_delivery(self):
+        runner = chat_container.get_chat_blocking_runner()
+        self.assertIsInstance(runner, ThreadPoolBlockingRunner)
+        self.assertEqual(runner.max_workers, settings.chat_db_max_workers)
+        self.assertIs(chat_container.get_chat_blocking_runner(), runner)
+        turns = chat_container.get_process_pending_chat_turns_use_case()
+        deliveries = chat_container.get_process_pending_chat_deliveries_use_case()
+        self.assertIs(turns._offload, runner)
+        self.assertIs(deliveries._offload, runner)
+        self.assertGreaterEqual(settings.chat_delivery_max_concurrency, 1)
+        self.assertGreaterEqual(settings.chat_db_max_workers, 1)
 
     async def test_unregistered_channel_is_not_called(self):
         outcome = await chat_container.deliver_reply_to_channel(
@@ -1068,6 +1256,24 @@ class A3ContainerWiringTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(outcome, ChatDeliveryOutcome.RETRY)
         self.assertEqual(calls, 0)
+
+
+class ChatEventBrokerDeliveryReceiptTests(unittest.IsolatedAsyncioTestCase):
+    """APP SSE 写入回执：只有事件真实进入至少一个队列才返回 True。"""
+
+    async def test_publish_without_subscriber_returns_false(self):
+        broker = ChatEventBroker()
+        event = ChatEvent(event="chat.delivery.created", data={"turn_id": "t1"})
+        self.assertFalse(await broker.publish("u_nobody", event))
+
+    async def test_publish_with_subscriber_returns_true_and_enqueues_once(self):
+        broker = ChatEventBroker()
+        event = ChatEvent(event="chat.delivery.created", data={"turn_id": "t1"})
+        async with broker.subscribe("u_sub") as queue:
+            self.assertTrue(await broker.publish("u_sub", event))
+            self.assertEqual(queue.get_nowait(), event)
+        # 订阅退出后不再有接收者。
+        self.assertFalse(await broker.publish("u_sub", event))
 
 
 if __name__ == "__main__":

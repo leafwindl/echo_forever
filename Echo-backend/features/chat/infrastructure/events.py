@@ -18,7 +18,8 @@ class ChatEventBroker:
         self._subscribers: dict[str, set[asyncio.Queue[ChatEvent]]] = {}
         self._lock = asyncio.Lock()
 
-    async def publish(self, user_id: str, event: ChatEvent) -> None:
+    async def publish(self, user_id: str, event: ChatEvent) -> bool:
+        """写入当前订阅队列；返回是否至少有一个队列实际接收了事件。"""
         async with self._lock:
             queues = tuple(self._subscribers.get(user_id, ()))
         for queue in queues:
@@ -26,6 +27,7 @@ class ChatEventBroker:
                 with suppress(asyncio.QueueEmpty):
                     queue.get_nowait()
             queue.put_nowait(event)
+        return bool(queues)
 
     @asynccontextmanager
     async def subscribe(self, user_id: str) -> AsyncIterator[asyncio.Queue[ChatEvent]]:

@@ -1,10 +1,12 @@
 # ruff: noqa: ARG002
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,6 +15,7 @@ from features.agent.domain.entities import ContentPart, SourceReference
 from features.chat.public import build_chat_delivery_items, compose_reply_text
 from features.desktop.application import wechat_events
 from features.desktop.application.remote_command import RemoteCommandResult
+from features.desktop.domain.entities import DesktopOfflineError
 
 
 class ComposeReplyTextTests(unittest.TestCase):
@@ -237,6 +240,71 @@ class WechatDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 {"type": "image", "path": "stk_0123456789abcdef.png"},
             ],
         )
+
+
+class WechatBridgeRetrySafetyTests(unittest.IsolatedAsyncioTestCase):
+    """走真实 send_wechat_delivery + run_remote_command 链：结果不明绝不重发。"""
+
+    @staticmethod
+    async def _instant_sleep(_seconds):
+        return None
+
+    async def test_result_unknown_after_job_submitted_is_not_resubmitted(self):
+        class OfflineAfterSubmit:
+            def __init__(self):
+                self.actions: list[str] = []
+
+            async def execute(self, **kwargs):
+                self.actions.append(kwargs["action"])
+                if kwargs["action"] == "exec":
+                    return SimpleNamespace(data={"job_id": "job_1"})
+                raise DesktopOfflineError()
+
+        service = OfflineAfterSubmit()
+        items = build_chat_delivery_items(("只发一次",), (), "after_text")
+
+        with patch.object(asyncio, "sleep", WechatBridgeRetrySafetyTests._instant_sleep):
+            ok = await wechat_events.send_wechat_delivery(
+                service=service,
+                user_id="user_1",
+                items=items,
+            )
+
+        self.assertFalse(ok)
+        # 首次 exec 已成功提交（拿到 job_id），查询结果时节点离线：
+        # 第一次的 send_sequence 可能已执行，绝不能再次提交。
+        self.assertEqual(service.actions, ["exec", "job_result"])
+
+    async def test_submit_offline_before_any_job_id_is_retried_and_then_succeeds(self):
+        class FlakySubmit:
+            def __init__(self):
+                self.actions: list[str] = []
+                self.exec_calls = 0
+
+            async def execute(self, **kwargs):
+                self.actions.append(kwargs["action"])
+                if kwargs["action"] == "exec":
+                    self.exec_calls += 1
+                    if self.exec_calls == 1:
+                        raise DesktopOfflineError()  # 提交前离线：什么都没发出去
+                    return SimpleNamespace(data={"job_id": "job_2"})
+                return SimpleNamespace(
+                    data={"status": "done", "output": '{"ok": true}', "exit_code": 0}
+                )
+
+        service = FlakySubmit()
+        items = build_chat_delivery_items(("重试后送达",), (), "after_text")
+
+        with patch.object(asyncio, "sleep", WechatBridgeRetrySafetyTests._instant_sleep):
+            ok = await wechat_events.send_wechat_delivery(
+                service=service,
+                user_id="user_1",
+                items=items,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(service.actions.count("exec"), 2)
+        self.assertEqual(service.actions.count("job_result"), 1)
 
 
 if __name__ == "__main__":

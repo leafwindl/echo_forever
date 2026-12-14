@@ -833,6 +833,19 @@ class Settings(BaseSettings):
         ge=1,
         le=500,
     )
+    # A3：独立投递 worker 并发上限与聊天队列同步仓储调用的专用线程池上限。
+    chat_delivery_max_concurrency: int = Field(
+        default=3,
+        validation_alias="CHAT_DELIVERY_MAX_CONCURRENCY",
+        ge=1,
+        le=16,
+    )
+    chat_db_max_workers: int = Field(
+        default=4,
+        validation_alias="CHAT_DB_MAX_WORKERS",
+        ge=1,
+        le=16,
+    )
     chat_sse_heartbeat_seconds: int = Field(
         default=15,
         validation_alias="CHAT_SSE_HEARTBEAT_SECONDS",

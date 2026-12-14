@@ -466,11 +466,13 @@ class FakeGuard:
 
 
 class FakeEventBroker:
-    def __init__(self):
+    def __init__(self, *, accepted: bool = True):
         self.events = []
+        self.accepted = accepted
 
     async def publish(self, user_id, event):
         self.events.append((user_id, event))
+        return self.accepted
 
 
 def _turn_fixture(channel: str = "app_chat") -> ChatTurnJob:
@@ -637,6 +639,7 @@ class ProcessPendingChatDeliveriesTests(unittest.IsolatedAsyncioTestCase):
         channel_delivery=None,
         attempt_count=0,
         broker_error=None,
+        broker_accepted=True,
     ):
         turn = _turn_fixture(channel)
         batch = ChatBatchInput(
@@ -665,7 +668,7 @@ class ProcessPendingChatDeliveriesTests(unittest.IsolatedAsyncioTestCase):
                 "lease_generation": 1,
             }
         ]
-        broker = FakeEventBroker()
+        broker = FakeEventBroker(accepted=broker_accepted)
         if broker_error is not None:
             async def _fail_publish(_user_id, _event):
                 raise broker_error
@@ -809,6 +812,21 @@ class ProcessPendingChatDeliveriesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             repository.delivery_retry_calls,
             [("dlv_1", "app_sse_publish_failed", 30)],
+        )
+        self.assertEqual(
+            getattr(repository, "delivery_submitted_calls", []), []
+        )
+
+    async def test_app_sse_without_receiving_subscriber_schedules_retry(self):
+        worker, repository, _ = self._build(
+            channel="app_chat", broker_accepted=False
+        )
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(
+            repository.delivery_retry_calls,
+            [("dlv_1", "app_sse_no_subscribers", 30)],
         )
         self.assertEqual(
             getattr(repository, "delivery_submitted_calls", []), []

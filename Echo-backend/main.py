@@ -18,6 +18,7 @@ from features.chat.public import (
     process_pending_chat_delivery_once,
     process_pending_chat_turn_once,
     reap_expired_chat_deliveries_once,
+    run_chat_db_call,
 )
 from features.desktop.infrastructure.bili_scan_worker import run_bili_scan_loop
 from features.desktop.interface.router import router as desktop_router
@@ -127,23 +128,9 @@ async def run_chat_turn_loop() -> None:
             await asyncio.sleep(0)
 
 
-async def run_chat_delivery_loop() -> None:
-    """A3：独立投递循环，只领取 outbound_deliveries 的 pending/retry。
-
-    与 run_chat_turn_loop 是两个独立 Task，互不 await；生成繁忙或抛异常
-    都不会让本循环停下。每轮最多领取一条投递，回收在线程中执行，因此
-    同一时刻最多一个投递调用加一次回收，共享连接池压力有上界。
-    """
+async def _run_chat_delivery_worker() -> None:
     idle_delay = settings.chat_delivery_poll_interval_ms / 1000
-    next_reap_at = 0.0
     while True:
-        now = time.monotonic()
-        if now >= next_reap_at:
-            next_reap_at = now + settings.chat_delivery_reaper_interval_seconds
-            try:
-                await asyncio.to_thread(reap_expired_chat_deliveries_once)
-            except Exception:
-                logger.warning("Chat delivery reaper failed", exc_info=True)
         try:
             processed = await process_pending_chat_delivery_once()
         except Exception:
@@ -153,6 +140,29 @@ async def run_chat_delivery_loop() -> None:
             await asyncio.sleep(idle_delay)
         else:
             await asyncio.sleep(0)
+
+
+async def run_chat_delivery_loop() -> None:
+    """A3：独立投递循环，只领取 outbound_deliveries 的 pending/retry。
+
+    与 run_chat_turn_loop 是两个独立 Task，互不 await。worker 数量受
+    CHAT_DELIVERY_MAX_CONCURRENCY 限制；慢渠道调用只占住自己的协程，其它
+    worker 继续推进。同步数据库调用经专用线程池（CHAT_DB_MAX_WORKERS）执行，
+    不会阻塞事件循环；回收由独立的 run_chat_delivery_reaper_loop 调度。
+    """
+    worker_count = max(1, settings.chat_delivery_max_concurrency)
+    await asyncio.gather(*(_run_chat_delivery_worker() for _ in range(worker_count)))
+
+
+async def run_chat_delivery_reaper_loop() -> None:
+    """A2：租约过期 sending 的回收独立调度，不依赖投递 worker 是否空闲。"""
+    interval = max(0.01, settings.chat_delivery_reaper_interval_seconds)
+    while True:
+        try:
+            await run_chat_db_call(reap_expired_chat_deliveries_once)
+        except Exception:
+            logger.warning("Chat delivery reaper failed", exc_info=True)
+        await asyncio.sleep(interval)
 
 
 async def run_presence_loop() -> None:
@@ -287,6 +297,7 @@ async def lifespan(_app: FastAPI):
     sticker_generation_task: asyncio.Task[None] | None = None
     chat_turn_task: asyncio.Task[None] | None = None
     chat_delivery_task: asyncio.Task[None] | None = None
+    chat_delivery_reaper_task: asyncio.Task[None] | None = None
     proactive_chat_task: asyncio.Task[None] | None = None
     presence_task: asyncio.Task[None] | None = None
     bili_share_task: asyncio.Task[None] | None = None
@@ -305,6 +316,7 @@ async def lifespan(_app: FastAPI):
     if settings.chat_async_enabled:
         chat_turn_task = asyncio.create_task(run_chat_turn_loop())
         chat_delivery_task = asyncio.create_task(run_chat_delivery_loop())
+        chat_delivery_reaper_task = asyncio.create_task(run_chat_delivery_reaper_loop())
     if settings.proactive_chat_enabled:
         proactive_chat_task = asyncio.create_task(run_proactive_chat_loop())
     if settings.presence_enabled:
@@ -340,6 +352,10 @@ async def lifespan(_app: FastAPI):
             chat_delivery_task.cancel()
             with suppress(asyncio.CancelledError):
                 await chat_delivery_task
+        if chat_delivery_reaper_task:
+            chat_delivery_reaper_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await chat_delivery_reaper_task
         if proactive_chat_task:
             proactive_chat_task.cancel()
             with suppress(asyncio.CancelledError):

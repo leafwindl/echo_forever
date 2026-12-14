@@ -36,6 +36,7 @@ from features.chat.infrastructure.adapters import (
 from features.chat.infrastructure.async_postgres_repository import (
     PostgresAsyncChatRepository,
 )
+from features.chat.infrastructure.blocking import ThreadPoolBlockingRunner
 from features.chat.infrastructure.events import get_chat_event_broker
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
@@ -51,6 +52,7 @@ _process_pending_chat_deliveries_use_case: ProcessPendingChatDeliveries | None =
 _reap_expired_chat_deliveries_use_case: ReapExpiredChatDeliveries | None = None
 _confirm_chat_delivery_receipt_use_case: ConfirmChatDeliveryReceipt | None = None
 _delivery_timing_policy: DeliveryTimingPolicy | None = None
+_chat_blocking_runner: ThreadPoolBlockingRunner | None = None
 
 
 def _presence_cue(user_id: str) -> str:
@@ -69,6 +71,16 @@ def get_delivery_timing_policy() -> DeliveryTimingPolicy:
             maximum_total_delay_ms=settings.chat_max_total_delay_ms,
         )
     return _delivery_timing_policy
+
+
+def get_chat_blocking_runner() -> ThreadPoolBlockingRunner:
+    """聊天队列共用的受限线程池：生成/投递/回收的同步仓储调用都经它执行。"""
+    global _chat_blocking_runner
+    if _chat_blocking_runner is None:
+        _chat_blocking_runner = ThreadPoolBlockingRunner(
+            max_workers=settings.chat_db_max_workers
+        )
+    return _chat_blocking_runner
 
 
 def get_generate_chat_reply_use_case() -> GenerateChatReply:
@@ -145,6 +157,7 @@ def get_process_pending_chat_turns_use_case() -> ProcessPendingChatTurns:
             event_broker=get_chat_event_broker(),
             timing_policy=get_delivery_timing_policy(),
             lease_seconds=settings.chat_turn_lease_seconds,
+            offload=get_chat_blocking_runner(),
         )
     return _process_pending_chat_turns_use_case
 
@@ -159,6 +172,7 @@ def get_process_pending_chat_deliveries_use_case() -> ProcessPendingChatDeliveri
             channel_delivery=deliver_reply_to_channel,
             retry_delay_seconds=settings.chat_delivery_retry_delay_seconds,
             max_retry_delay_seconds=settings.chat_delivery_retry_max_delay_seconds,
+            offload=get_chat_blocking_runner(),
         )
     return _process_pending_chat_deliveries_use_case
 

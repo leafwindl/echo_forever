@@ -1,6 +1,6 @@
 # 文档索引
 
-> 2026-12-14 清理：只保留当前 Echo 后端开发（v2.1.3 架构体系 + A4/A1 实施）文档。旧版本 v2.x（v2.0/v2.1/v2.1.1/v2.1.2 及无版本）、v1.0 业务基线、Gateway 阶段 1 报告、旧入站设计、人设/旧客户端等历史文档已移出仓库并归档到工作区外（`F:\project_work\AI_Chat_doc_archive_2026-12-14\`），不再作为开发依据；git 历史仍可追溯。
+> 2026-12-14 清理：只保留当前 Echo 后端开发（v2.1.3 架构体系 + A4/A1/A2/A3 实施）文档。旧版本 v2.x（v2.0/v2.1/v2.1.1/v2.1.2 及无版本）、v1.0 业务基线、Gateway 阶段 1 报告、旧入站设计、人设/旧客户端等历史文档已移出仓库并归档到工作区外（`F:\project_work\AI_Chat_doc_archive_2026-12-14\`），不再作为开发依据；git 历史仍可追溯。
 
 ## 当前架构规范（v2.1.3）
 
@@ -34,6 +34,11 @@
 - [`A1_技术实施方案与测试清单.md`](A1_技术实施方案与测试清单.md)
 - [`A1_IMPLEMENTATION_REPORT.md`](A1_IMPLEMENTATION_REPORT.md)
 - [`A1_MIGRATION_REHEARSAL.md`](A1_MIGRATION_REHEARSAL.md)
+
+## A2 + A3（已实现，等待 Codex 独立审查）
+
+- [`A2_A3_IMPLEMENTATION_REPORT.md`](A2_A3_IMPLEMENTATION_REPORT.md)：七态投递状态机与 `submitted` CHECK 扩展、sending 超时回收与 unknown 分流、unknown 可观测、生成/投递/回收独立调度与共享线程池并发上限、测试与 Follow-up、Codex BLOCK v1 修订记录（v2）。
+- 当前未 Push；待 Codex PASS 后由 DeepSeek Push。
 
 ## 实施记录
 

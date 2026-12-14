@@ -220,9 +220,10 @@ E（Gateway）依赖 A-1、A-2、B4；E 可与 C 并行，不阻塞 D 之前的�
 
 - **A4**：已通过 Codex 独立审查（既有状态，本次未改动）。
 - **A1**：已通过 Codex 独立审查并由 DeepSeek Push（既有状态，本次未改动其已验收实现与迁移）。
-- **A2**：**已实现，等待 Codex 独立审查**。`outbound_deliveries` 七态（`pending/sending/submitted/delivered/unknown/retry/failed`）与 `submitted` CHECK 扩展落地；reaper 扫描过期 `sending` 按“有回执→delivered、幂等渠道→retry、其余→unknown”分流；`unknown` 不被自动领取或改判；提供 unknown 滞留数量/时长报表；渠道 `wechat` / `app_chat` 经真实实现确认无幂等键，登记为不支持幂等重试；APP SSE 写入成功记为 `submitted`。迁移的 CHECK 扩展只放宽允许值、不改数据行（`ensure_a2_delivery_status_check`）。
-- **A3**：**已实现，等待 Codex 独立审查**。生成循环与投递循环为两个独立 asyncio Task，投递循环独立轮询、独立租约、独立退避；两循环异常互不影响；投递循环同时刻最多一个渠道调用在途、reaper 串行执行，数据库访问每次独立建连（当前无共享连接池）。
-- **测试与报告**：新增 `Echo-backend/tests/test_a2_a3_delivery.py`（21 例，含隔离 PostgreSQL 集成测试），并在隔离 PostgreSQL 上运行相关回归与后端全量测试；实施报告见 [A2_A3_IMPLEMENTATION_REPORT.md](A2_A3_IMPLEMENTATION_REPORT.md)。尚未 Push，待 Codex PASS 后由 DeepSeek Push。
+- **A2**：**已实现，等待 Codex 独立审查**。`outbound_deliveries` 七态（`pending/sending/submitted/delivered/unknown/retry/failed`）与 `submitted` CHECK 扩展落地；reaper 扫描过期 `sending` 按“有回执→delivered、幂等渠道→retry、其余→unknown”分流；`unknown` 不被自动领取或改判；提供 unknown 滞留数量/时长报表；渠道 `wechat` / `app_chat` 经真实实现确认无幂等键，登记为不支持幂等重试；**APP SSE 仅在事件至少写入一个订阅队列时记为 `submitted`**（零订阅者不记 submitted，转 retry）；**微信桥仅在可证明请求未提交（无 `job_id`）时重试**，已有 `job_id` 后结果不明不重发。迁移的 CHECK 扩展只放宽允许值、不改数据行（`ensure_a2_delivery_status_check`）。
+- **A3**：**已实现，等待 Codex 独立审查**。生成循环、投递 worker 池、回收循环各自独立调度（独立 asyncio Task）；投递 worker 数由 `chat_delivery_max_concurrency` 限制（默认 3），回收按独立周期运行、不被渠道调用拖住；同步 PostgreSQL 调用经共享线程池 `chat_db_max_workers`（默认 4）执行，不阻塞事件循环；各自独立轮询、租约、退避，异常互不影响；当前无连接池（每次查询独立建连），并发上界由 worker 数与线程池限制。
+- **送审记录**：v1 = `8a014af7e85a24ff57caa42da366228aa6a4093c`（Codex 审查 BLOCK：微信桥 `job_id` 后重试越权、APP 零订阅仍记 `submitted`、同步 DB 调用阻塞事件循环致投递轮询停顿且 reaper 受渠道调用阻塞）；v2 = 本轮定点修复提交（等待 Codex 定点复审）。尚未 Push，待 Codex PASS 后由 DeepSeek Push。
+- **测试与报告**：新增 `Echo-backend/tests/test_a2_a3_delivery.py`（27 例，含隔离 PostgreSQL 集成测试）与 `test_wechat_delivery.py` 新增 2 个重试边界用例；v2 全量后端测试 `891 passed, 43 skipped`（隔离 PostgreSQL）；实施报告见 [A2_A3_IMPLEMENTATION_REPORT.md](A2_A3_IMPLEMENTATION_REPORT.md)。
 
 ### A-2 正确性修复（P0/P1，可与 A-1 部分并行）
 

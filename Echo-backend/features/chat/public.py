@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from typing import TypeVar
 
 from features.agent.domain.delivery import DeliveryItem, build_delivery_items
 from features.agent.domain.entities import (
@@ -27,6 +28,7 @@ from features.chat.domain.delivery import UnknownDeliveryReport
 from features.chat.application.reap_deliveries import DeliveryReaperRun
 from features.chat.infrastructure.container import (
     get_accept_chat_message_use_case,
+    get_chat_blocking_runner,
     get_clear_chat_context_use_case,
     get_confirm_chat_delivery_receipt_use_case,
     get_generate_chat_reply_use_case,
@@ -55,6 +57,7 @@ from features.conversation_events.public import (
 )
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 def clear_chat_context(user_id: str) -> ChatContextClearResult:
@@ -97,6 +100,11 @@ async def process_pending_chat_delivery_once() -> bool:
 def reap_expired_chat_deliveries_once() -> DeliveryReaperRun:
     """A2：回收租约过期的 sending，并返回回收后的 unknown 滞留观测。"""
     return get_reap_expired_chat_deliveries_use_case().run_once()
+
+
+async def run_chat_db_call(func: Callable[[], _T]) -> _T:
+    """A3：在线程池上执行聊天队列的同步数据库调用，并计入统一并发上限。"""
+    return await get_chat_blocking_runner()(func)
 
 
 def get_unknown_chat_delivery_report() -> UnknownDeliveryReport:

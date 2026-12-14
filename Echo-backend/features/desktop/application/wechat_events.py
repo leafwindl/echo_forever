@@ -89,7 +89,11 @@ async def _run_remote_command(
     command: str,
     timeout_seconds: int = BRIDGE_SEND_TIMEOUT_SECONDS,
 ) -> tuple[bool, str]:
-    """发送失败且节点刚掉线时重试几次，覆盖 agent 重连窗口。"""
+    """仅在能证明请求尚未提交时重试：提交前节点离线（无 job_id）。
+
+    已经拿到 job_id 后的离线或结果不明不能重发：第一次提交可能已进入微信，
+    重发会重复发送同一批 item。此时直接返回失败，由投递层按 unknown 处理。
+    """
     result = None
     for attempt in range(3):
         result = await run_remote_command(
@@ -99,7 +103,11 @@ async def _run_remote_command(
             owner_type="echo",
             timeout_seconds=timeout_seconds,
         )
-        if result.ok or result.status != "desktop_offline":
+        if (
+            result.ok
+            or result.status != "desktop_offline"
+            or result.job_id is not None
+        ):
             return result.ok, result.output
         if attempt < 2:
             await asyncio.sleep(3)
