@@ -322,7 +322,10 @@ def add_internal_assistant_note(
     content: str,
     producer: str,
 ) -> int:
-    """写一条不展示给客户端、但会进上下文的内部记录（纯动作留痕）。"""
+    """写一条不展示给客户端的内部动作留痕（visibility='internal'）。
+
+    它不进入模型对话历史，由上下文装配经独立的系统事实通道读取。
+    """
     with transaction() as conn:
         internal_id, _stable_id = _add_message_record(
             user_id=user_id,
@@ -638,6 +641,9 @@ def get_history(
 ) -> list[dict[str, str]]:
     """读取历史消息。
 
+    模型历史默认排除 visibility='internal' 的内部动作留痕：它们不是 Echo
+    对用户说过的话，改由 get_internal_context_notes 走独立系统事实通道。
+
     `channel` 为可选过滤：只匹配该对话渠道的消息；自主消息（渠道为 NULL）
     不会出现在过滤结果里。上下文装配默认不传，保持既有行为。
     """
@@ -663,6 +669,7 @@ def get_history(
                       {before_clause}
                       {channel_clause}
                       AND status = 'active'
+                      AND visibility <> 'internal'
                       AND NOT EXISTS (
                           SELECT 1 FROM device_voice_turns dvt
                           WHERE dvt.speaker_role = 'unknown'
@@ -691,6 +698,7 @@ def get_history(
                       {before_clause}
                       {channel_clause}
                       AND status = 'active'
+                      AND visibility <> 'internal'
                       AND NOT EXISTS (
                           SELECT 1 FROM device_voice_turns dvt
                           WHERE dvt.speaker_role = 'unknown'
@@ -715,6 +723,71 @@ def get_history(
         timezone_name,
         attachments=attachments,
     )
+
+
+INTERNAL_CONTEXT_NOTE_LIMIT = 5
+INTERNAL_CONTEXT_NOTE_MAX_CHARS = 1200
+
+
+def get_internal_context_notes(
+    user_id: str,
+    conversation_id: str,
+    *,
+    after_message_id: int = 0,
+    before_message_id: int | None = None,
+    limit: int = INTERNAL_CONTEXT_NOTE_LIMIT,
+    timezone_name: str = "UTC",
+) -> list[dict[str, str]]:
+    """读取内部动作留痕，供上下文装配走独立系统事实通道。
+
+    只读 visibility='internal' 的未删除记录，按时间升序返回；get_history
+    默认排除这些记录，它们不得冒充 Echo 对用户说过的历史消息。
+    """
+    clean_conversation_id = (conversation_id or "").strip()
+    if not clean_conversation_id:
+        return []
+    before_clause = "AND id < %s" if before_message_id is not None else ""
+    params: list[object] = [user_id, clean_conversation_id, after_message_id]
+    if before_message_id is not None:
+        params.append(before_message_id)
+    params.append(max(1, int(limit)))
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            f"""
+            SELECT content, created_at
+            FROM chat_messages
+            WHERE user_id = %s
+              AND conversation_id = %s
+              AND id > %s
+              {before_clause}
+              AND status = 'active'
+              AND visibility = 'internal'
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            params,
+        )
+        rows = list(cursor.fetchall())
+    rows.reverse()
+    try:
+        zone = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        zone = ZoneInfo("UTC")
+    notes: list[dict[str, str]] = []
+    for row in rows:
+        content = str(row["content"] or "").strip()
+        if not content:
+            continue
+        created_at = row["created_at"]
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        notes.append(
+            {
+                "content": content[:INTERNAL_CONTEXT_NOTE_MAX_CHARS],
+                "local_time": created_at.astimezone(zone).isoformat(timespec="seconds"),
+            }
+        )
+    return notes
 
 
 def get_message_by_id(user_id: str, message_id: str) -> dict[str, object] | None:

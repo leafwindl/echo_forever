@@ -390,4 +390,52 @@
 
 ---
 
+## 7. A6 + A12/S3 + A13/S4 任务（2026-12-15）
+
+### 7.1 基线、分支与范围
+
+- 任务书：《Echo A6 + A12/S3 + A13/S4 开发任务书 V1.0》。
+- 基线：A2+A3 验收并已 Push 的提交 `c57c0f5e40fa6cd0b10b7d126908f471d223d038`（`feat/gateway-v1-conversation-channel`）。
+- 新建开发分支：`feat/echo-a6-a12-a13-hardening`（从上述提交切出）；不修改 A1/A2/A3/A4 已验收代码，不合并 main、不部署生产迁移、不 Push、不删改 4 个既有未跟踪项（`.archify/`、`persona-research-2026.html`、`scripts/redraw-architecture.cmd/.ps1`）。
+- 本轮**只实现 A6**；A12、A13 仅完成现状审查、技术方案与可行性实测，不修改其生产代码，不将 ADR-031/ADR-038 标为已批准；不扩大 proactive 工具注册，不修改用户宿主环境配置。
+
+### 7.2 A6 实现（v1）
+
+- **现状**：`postgres_repositories.get_history` 无 `visibility` 过滤，内部留痕（`add_internal_assistant_note`，`visibility='internal'`、`role='assistant'`、`conversation_channel=NULL`）会作为助手历史进入模型上下文；生产者仅两处：`bili_scan_worker`（B站候选列表）与 `proactive_chat/application/worker.py` 的 pure_action L0 留痕；`context_builder.build_chat_context` 是 `get_history` 唯一生产消费者。
+- **改动**：
+  1. `postgres_repositories.get_history` 两个 SQL 分支（有/无 `conversation_id`）都在 `LIMIT` 之前增加 `visibility <> 'internal'`；`main_chat`/`wechat_history`/`device_history` 照常进入；不删除 DB 内部记录，不改其它读取者（`get_conversation_messages`、`get_message_by_id`、`list_recent_assistant_contents`、`list_messages_page`）。
+  2. 新增独立只读通道 `get_internal_context_notes(user_id, conversation_id, *, after_message_id=0, before_message_id=None, limit=5, timezone_name="UTC")`：只读 `visibility='internal' AND status='active'`，与历史相同的摘要/游标边界，倒序取最近 N 条后反转升序，返回 `{"content", "local_time"}`，单条截断 1200 字，空 `conversation_id` 不查询。
+  3. `context_builder.build_chat_context` 在 `unknown_speaker or not memory_enabled or not conversation_id` 时不读取内部事实；否则读取并以独立 `system` 消息（`_render_internal_context_notes`）注入，前缀声明“内部动作留痕、只作为系统事实、不是 Echo 对用户说过的话、不得当历史对话复述或声称已发送”；不进入 `history` 列表，不影响 `history_times`/token 裁剪/助理锚点；无记录时不产生空块。
+- **迁移/客户端/部署**：均无（利用既有 `visibility` 列与索引；回滚即回退代码，DB 未动）。
+- **报告**：[A6_IMPLEMENTATION_REPORT.md](A6_IMPLEMENTATION_REPORT.md)。
+
+### 7.3 A12 / S3 方案与实测（未实施代码）
+
+- 现状 11 项安全场景均 **FAIL**：`desktop/domain/rules.py` 的 `validate_action_arguments` 仅做应用白名单/参数长度与类型校验（`exec command` 任意、4000 字；`launch path` 任意），无 `allowed_roots`/路径规整/符号链接/读写分离/删除授权/OS 隔离；`computer_*`（Echo owner_type）走 Windows 桌面桥 `127.0.0.1:8766`（Bridge handler 调宿主 `subprocess`/`os.startfile` 等，当前宿主进程账户 leafwind 执行）；`desktop_node` 实际能力仅 open_app/media/screen/camera/dsh_task/music/notepad/speak，`exec/launch/click/type/key` 在节点返回 unsupported_action，但 Echo 后端规则已登记；当前用户显式操作与 Echo 自主调用共用同一 desktop 通道（`owner_type=echo`），无 `autonomy_scope` 或一次性授权通道；工具在 chat/proactive 模式均注册（`computer_*`、`desktop_*`、`mobile_*`、`wechat_send` 等）。
+- **Windows AppContainer 可行性实测**（本机 Windows 11 Pro 10.0.26300，探索性临时脚本已删除；无害测试文件在临时目录并清理，未触碰真实敏感文件）：
+  - `userenv.CreateAppContainerProfile` 成功，SID 形如 `S-1-15-2-2067745155-...`；`CreateProcessW` + `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` 启动 `cmd.exe` 成功；子进程 `GetTokenInformation(TokenIsAppContainer=1)` = **1**（已证实）。
+  - 文件 ACL 测试：allowed 目录对 SID 授 `(OI)(CI)M`，denied 保持默认 ACL；普通用户两目录均可读；AppContainer 子进程读 allowed 成功、读 denied **拒绝访问**、写 denied **未产生目标**（已证实文件系统边界有效）。
+  - `DeleteAppContainerProfile` 清理成功；容器内 `curl` 网络探针输出不可靠（`CURL_EXIT=0` 但未确认是否建文件），网络出口限制 **NOT VERIFIED**；`whoami /groups` 在容器内显示普通用户组（未显示 AppContainer SID/Low 标签），令牌标志为准，如实记录。
+- **方案**：[A12_SECURITY_DESIGN.md](A12_SECURITY_DESIGN.md)（两套执行边界、文件边界、执行隔离架构、先证明文件访问阻断的 11 场景矩阵与验证命令、一次性授权通道、`autonomy_scope`、迁移/部署/回滚、待用户确认项）。ADR-038 仍为“待用户确认”；未改宿主执行账户/安装安全配置/修改工具权限。
+
+### 7.4 A13 / S4 方案（未实施代码）
+
+- **现状**：无数据级 `untrusted` 标记/来源追踪；`web_search` 结果 `safe_for_model` 仅 JSON 文本、`wechat_messages`/`wechat_send` 输出与 `phone_screen_ocr` 文本、`computer_screenshot` 的视觉模型描述、`wechat` 入站消息与 `share_scan` OCR 等均按普通 user/tool 文本进入模型；`ModelToolLoop._tool_result_message` 仅写 `status/result/error_code`；`ToolExecutor.execute` 仅做注册/模式/次数/参数校验；`TurnProfile` 仅分 chat/call（call 只放行搜索+定时）；`context_notes` 仅作为可信 assistant 关联；唯一“可信结构化附件”标记是贴纸语义。现有防护仅为 System Prompt 提示（`web_search_tools`、computer_tools 等），无程序化门禁。
+- **方案要点**：Domain `TrustLabel`/`ToolResultProvenance`（`trusted|untrusted`、来源 channel/tool/url/时间）贯穿工具输出、tool message 与后续上下文；不可信内容不得授予工具/权限/模式；同轮 untrusted 来源在场时外发/写/执行/设备/共享等工具由 `ToolExecutor` + 程序化 policy 拦截或要求用户确认（用户本人可信通道的一次性显式确认可放行）；llm 不可见的结构化非可信摘要保留在上下文；Observe 类工具结果同样 untrusted；proactive 工具注册范围不扩大；`phone_screen_ocr`/截图描述等也统一接入；测试 ≥3 类注入（网页/微信/OCR+截图）与合法路径回归、一次性授权消费者、无未授权外发、不可信不能获得额外权限；默认关闭高风险工具直至 S3 通过。ADR-031 仍“待用户确认”。
+- **文档**：[A13_UNTRUSTED_CONTENT_DESIGN.md](A13_UNTRUSTED_CONTENT_DESIGN.md)。
+
+### 7.5 架构审查文档
+
+- [A6_A12_A13_ARCHITECTURE_REVIEW.md](A6_A12_A13_ARCHITECTURE_REVIEW.md)：三项的现状审查（实现位置、调用链、问题、已有能力、缺失）、预计改动文件、DB/客户端/部署影响、测试与回滚、实现拆分顺序、冲突与 Blockers/Follow-ups。
+
+### 7.6 A6 测试结果（v1 最终代码）
+
+- 新增 `Echo-backend/tests/test_internal_history_isolation.py` 12 例（隔离 PostgreSQL 集成测试 1 例 + 单元 11 例）。定向（`ECHO_A1_TEST_DATABASE_URL=postgresql://echo:a1_test_password@127.0.0.1:55433/echo_a1_test`）：`12 passed in 5.62s`。
+- 相关回归（同一环境，`test_chat_feature.py`、`test_async_chat_feature.py`、`test_proactive_chat_feature.py`、`test_a1_chat_fencing.py`、`test_postgres_schema.py`、`test_cross_channel_history.py` + 新文件，7 文件）：`146 passed in 50.88s`，0 failed。
+- `python -B scripts/check_architecture.py`（仓库根）：`Architecture check passed`。
+- 全量后端测试结果（带 `ECHO_A1_TEST_DATABASE_URL`，隔离 PostgreSQL `echo-a1-pg`）：`920 passed, 43 skipped, 27 warnings in 263.40s`，0 failed（skip 为 35 项 A4 DB 环境变量 + 8 项 speaker_lab 实验室库，与基线一致）。
+- 未做：真实微信桥/APP SSE 设备验收、生产库验证；`ECHO_A4_TEST_DATABASE_URL` 未设置导致 35 项 A4 DB 相关测试照常 skip，speaker_lab 8 项 skip。
+
+---
+
 *本记录只追加进度与决策，不修改已冻结的架构文档。*

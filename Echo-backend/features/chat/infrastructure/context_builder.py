@@ -128,6 +128,27 @@ def _build_call_history(history: list[dict[str, str]]) -> list[dict[str, str]]:
     return result
 
 
+INTERNAL_CONTEXT_NOTES_GUIDANCE = (
+    "以下是本会话的内部动作留痕，只作为系统事实帮助理解背景："
+    "它们不是 Echo 对用户发送或说过的话，不要当作历史对话复述，"
+    "也不要向用户声称已经发送或告知过这些内容。\n"
+)
+
+
+def _render_internal_context_notes(notes: list[dict[str, str]]) -> str:
+    """把内部动作留痕渲染成独立的系统事实块，不混入对话历史。"""
+    lines: list[str] = []
+    for note in notes:
+        content = str(note.get("content") or "").strip()
+        if not content:
+            continue
+        local_time = str(note.get("local_time") or "").strip()
+        lines.append(f"[{local_time}] {content}" if local_time else content)
+    if not lines:
+        return ""
+    return INTERNAL_CONTEXT_NOTES_GUIDANCE + "\n".join(lines)
+
+
 def _build_chat_temporal_context(
     temporal_context: dict[str, object],
     history_times: list[dict[str, str]],
@@ -377,6 +398,17 @@ async def build_chat_context(
     )
     if not is_call:
         history = _trim_history_by_tokens(history, settings.chat_history_max_tokens)
+    internal_notes = (
+        []
+        if unknown_speaker or not memory_enabled or not conversation_id
+        else postgres_repositories.get_internal_context_notes(
+            user_id,
+            conversation_id,
+            after_message_id=summary_message_id,
+            before_message_id=history_before_message_id,
+            timezone_name=timezone_name,
+        )
+    )
     history_times: list[dict[str, str]] = []
     cleaned_history: list[dict[str, str]] = []
     for message in history:
@@ -529,6 +561,9 @@ async def build_chat_context(
             + json.dumps(prompt_temporal_context, ensure_ascii=False),
         }
     )
+    internal_context = _render_internal_context_notes(internal_notes)
+    if internal_context:
+        messages.append({"role": "system", "content": internal_context})
     messages.extend(history)
     if _should_inject_persona_anchor(history, conversation_mode):
         messages.append({"role": "system", "content": PERSONA_ANCHOR_POLICY})
