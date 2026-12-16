@@ -129,6 +129,25 @@ def _build_call_history(history: list[dict[str, str]]) -> list[dict[str, str]]:
     return result
 
 
+def _history_untrusted_sources(
+    channel: str, producer: str, has_attachments: bool
+) -> list[UntrustedSource]:
+    sources: list[UntrustedSource] = []
+    # Fail closed: a history row is trusted only when it proves it is a
+    # native APP message with a known internal producer. Legacy rows that
+    # lost provenance become untrusted instead of silently trusted.
+    if channel != "app_chat" or producer not in ("inbound", "agent"):
+        sources.append(
+            UntrustedSource(
+                source_type="history_message",
+                source_ref=channel or producer or "unknown",
+            )
+        )
+    if has_attachments:
+        sources.append(UntrustedSource(source_type="history_attachment"))
+    return sources
+
+
 INTERNAL_CONTEXT_NOTES_GUIDANCE = (
     "以下是本会话的内部动作留痕，只作为系统事实帮助理解背景："
     "它们不是 Echo 对用户发送或说过的话，不要当作历史对话复述，"
@@ -431,19 +450,10 @@ async def build_chat_context(
         local_time = message.pop("local_time", None)
         channel = str(message.pop("conversation_channel", "") or "").strip()
         producer = str(message.pop("producer", "") or "").strip().lower()
-        if channel not in ("", "app_chat") or producer in (
-            "wechat",
-            "wechat_bridge",
-            "external",
-            "tool",
-            "web_search",
-        ):
-            untrusted_sources.append(
-                UntrustedSource(
-                    source_type="history_message",
-                    source_ref=channel or producer or "unknown",
-                )
-            )
+        has_attachments = bool(message.pop("has_attachments", False))
+        untrusted_sources.extend(
+            _history_untrusted_sources(channel, producer, has_attachments)
+        )
         cleaned_history.append(message)
         if local_time:
             history_times.append(

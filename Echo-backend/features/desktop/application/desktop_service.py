@@ -8,6 +8,7 @@ from typing import Any
 from features.desktop.application.manage_nodes import DesktopNodeManagement
 from features.desktop.application.node_hub import DesktopNodeHub
 from features.desktop.domain.entities import (
+    DesktopActionError,
     DesktopCommandResult,
     DesktopError,
     DesktopNode,
@@ -67,6 +68,14 @@ class DesktopService:
         owner_type: str = "user",
     ) -> DesktopCommandResult:
         cleaned = validate_action_arguments(action, arguments)
+        # A12: the legacy unrestricted DSH host task was not behind the
+        # authorization broker.  Close that entry until it can only run in the
+        # isolated command worker; auto-approval on the node is not a substitute.
+        if action == "dsh_task":
+            raise DesktopActionError(
+                "host_execution_requires_broker",
+                "旧宿主 DSH 执行入口已关闭，等待隔离命令 Worker 授权。",
+            )
         timeout = timeout_seconds or self.command_timeout_seconds
         target = self.hub.select_node(user_id, node_id, owner_type)
         action_id = f"dact_{uuid.uuid4().hex}"

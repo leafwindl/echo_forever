@@ -58,3 +58,10 @@
 
 - A13 与 A12 最小主流程可运行、测试真实通过，但均仅为 **部分实现**；**S3/S4 未通过，阶段 C 仍阻断**。
 - 未执行生产迁移、未合并 main、未强制 Push、未发布。
+
+## 复审 P1 修复后的验证快照
+
+- 定向回归：`Echo-backend/tests/test_review_fixes.py`、`test_async_chat_feature.py`、`test_agent_feature.py`、`test_untrusted_tool_content.py`、`test_context_builder.py` → **155 passed in 5.48s**（追加 HTTP 入口 2 例后 `test_review_fixes.py` **7 passed**）；`test_desktop_feature.py`、`test_wechat_delivery.py` → **29 passed in 1.96s**；全量后端测试 → **841 passed, 3 failed, 153 skipped**（3 failed 均为下述真实 AppContainer 集成用例）。
+- Auth 入口：`POST /api/host-isolation/read` 已接 Bearer `get_current_user`，未配置根目录 fail-closed 403；旧 `dsh_task` 在 DesktopService 与桌面节点客户端被 Broker 门禁关闭。
+- `Echo-backend/tests/test_host_isolation.py`：Broker 单元 12 passed；3 个真实 AppContainer 集成用例在本轮环境因 `CreateProcessW(AppContainer) failed: 5` 失败（环境阻断，未跳过、未弱化测试），真实隔离执行与伪造信封拒绝本轮未重新验证通过。
+- 结论更新：A13 的三个 P1 已修复并有回归；A12 的认证入口/旧入口关闭与句柄绑定读取已落地，但 Command/Desktop Worker、写入提交服务、Named Pipe 授权 IPC 等仍缺失 → **S3/S4 仍不通过，C 阶段仍阻断**。

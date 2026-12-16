@@ -13,6 +13,7 @@ import ctypes
 import ctypes.wintypes as w
 import json
 import logging
+import msvcrt
 import os
 import secrets
 import subprocess
@@ -26,6 +27,75 @@ from typing import Any
 from features.host_isolation.domain.policy import AuthorizationError
 
 logger = logging.getLogger(__name__)
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", w.DWORD), ("dwHighDateTime", w.DWORD)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", w.DWORD),
+        ("ftCreationTime", _FILETIME),
+        ("ftLastAccessTime", _FILETIME),
+        ("ftLastWriteTime", _FILETIME),
+        ("dwVolumeSerialNumber", w.DWORD),
+        ("nFileSizeHigh", w.DWORD),
+        ("nFileSizeLow", w.DWORD),
+        ("nNumberOfLinks", w.DWORD),
+        ("nFileIndexHigh", w.DWORD),
+        ("nFileIndexLow", w.DWORD),
+    ]
+
+
+def _read_verified_source(path: str, max_bytes: int) -> bytes:
+    """Open the source without following a final reparse point and read the
+    verified handle itself, so the bytes cannot be swapped between check/copy.
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = w.HANDLE
+    kernel32.GetFileInformationByHandle.argtypes = [
+        w.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = w.BOOL
+    kernel32.CloseHandle.argtypes = [w.HANDLE]
+    handle = kernel32.CreateFileW(
+        str(path),
+        0x80000000,  # GENERIC_READ
+        0x00000001,  # FILE_SHARE_READ: no writer can replace content mid-read
+        None,
+        3,  # OPEN_EXISTING
+        0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+        None,
+    )
+    if not handle or handle == w.HANDLE(-1).value:
+        raise AuthorizationError("source_open_failed", "authorized source cannot be opened")
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise AuthorizationError("source_open_failed", "authorized source cannot be inspected")
+        if info.dwFileAttributes & 0x400:
+            raise AuthorizationError("reparse_point_rejected", "links are not allowed")
+        if info.dwFileAttributes & 0x10:
+            raise AuthorizationError("not_a_file", "only regular files may be read")
+        if info.nNumberOfLinks > 1:
+            raise AuthorizationError("hard_link_rejected", "hard-linked files are not allowed")
+        size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+        if size > max_bytes:
+            raise AuthorizationError("file_too_large", "file exceeds configured read limit")
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
+        handle = None  # fd now owns the handle
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise AuthorizationError("file_too_large", "file exceeds configured read limit")
+        return data
+    finally:
+        if handle:
+            kernel32.CloseHandle(handle)
 
 _PSID = ctypes.c_void_p
 _SECURITY_CAPABILITIES = type(
@@ -307,15 +377,16 @@ class AppContainerFileWorker:
 
     def read_for_grant(self, grant: Any, *, max_bytes: int) -> bytes:
         source = Path(grant.canonical_target)
-        size = source.stat().st_size
-        if size > max_bytes:
-            raise AuthorizationError("file_too_large", "file exceeds configured read limit")
+        # Verify and read through one handle; the staging copy is written from
+        # these verified bytes, never re-opened from the original path.
+        verified_bytes = _read_verified_source(str(source), max_bytes)
         staging_root = tempfile.mkdtemp(prefix="echo_iso_")
         try:
             input_dir = Path(staging_root) / "input"
             input_dir.mkdir()
             staged_name = "target.bin"
-            shutil.copyfile(source, input_dir / staged_name)
+            with open(input_dir / staged_name, "wb") as staged:
+                staged.write(verified_bytes)
             self._grant_read(staging_root)
             envelope = self._sign(
                 {

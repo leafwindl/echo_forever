@@ -22,6 +22,7 @@ from features.chat.public import (
 )
 from features.desktop.infrastructure.bili_scan_worker import run_bili_scan_loop
 from features.desktop.interface.router import router as desktop_router
+from features.host_isolation.interface.router import router as host_isolation_router
 from features.devices.interface.router import router as devices_router
 from features.devices.interface.speaker_router import router as speaker_router
 from features.letters.interface.router import router as letters_router
@@ -429,6 +430,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(chat_router)
     app.include_router(desktop_router)
+    app.include_router(host_isolation_router)
     app.include_router(mobile_agent_router)
     app.include_router(presence_router)
     app.include_router(devices_router)

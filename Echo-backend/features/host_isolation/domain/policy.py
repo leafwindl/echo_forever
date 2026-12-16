@@ -113,6 +113,14 @@ def canonicalize_target(root: str, target: str) -> str:
         raise AuthorizationError("outside_allowed_root", "resolved target escapes allowed root")
     if not resolved.is_file():
         raise AuthorizationError("not_a_file", "only regular files may be read")
+    # A hard link is another path to the same file; an authorized read must
+    # not silently expose content outside the allowed root through it.
+    try:
+        link_count = getattr(os.stat(resolved), "st_nlink", 1)
+    except OSError as exc:
+        raise AuthorizationError("not_a_file", "target cannot be inspected") from exc
+    if link_count > 1:
+        raise AuthorizationError("hard_link_rejected", "hard-linked files are not allowed")
     return str(resolved)
 
 

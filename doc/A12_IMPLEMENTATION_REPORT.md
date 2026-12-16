@@ -40,3 +40,16 @@
 
 - 修正了初版探针 `CreateAppContainerProfile` 误放 `advapi32` 的错误（该函数导出在 `userenv.dll`）；修正 worker P/Invoke `CloseHandle` 应来自 `kernel32.dll`；修正后真实 AppContainer 集成测试全绿。
 - 原 PoC 使用 PowerShell `-EncodedCommand` 仅作为验证手段，本实现把它作为从 Broker 代码内联启动 worker 的载体（worker 自身有签名验证与 AppContainer 自检），并非暴露给模型的命令执行能力；命令策略仍未实现。
+
+## 复审 P1 修复记录（Codex BLOCK 后）
+
+- **A12-01 认证入口与旧 Host 入口收口**：
+  - 新增 `Echo-backend/features/host_isolation/infrastructure/container.py`（进程级 Broker 单例）与 `Echo-backend/features/host_isolation/interface/router.py`：`POST /api/host-isolation/read` 通过现有 `get_current_user`（签名 Bearer token）构造 `Principal(user_id=..., session_id="bearer-token", authenticated=True)`，从服务端配置 `HOST_ISOLATION_ALLOWED_ROOT` 决定允许根目录；未配置时 403 `host_isolation_not_configured`，`AuthorizationError` 转 403 并返回错误码，成功经 Broker 授权后仅返回隔离读取的 base64 内容。`Echo-backend/main.py` 已注册该路由，`Echo-backend/shared/config/settings.py` 增加 `host_isolation_allowed_root`。
+  - 关闭旧 Host 执行入口 `dsh_task`：`Echo-backend/features/desktop/application/desktop_service.py` 在目标校验/选择节点前抛出 `DesktopActionError("host_execution_requires_broker", ...)`；`desktop_node/echo_desktop/client.py::_execute` 对 `dsh_task` 在 `auto_approve` 判断之前直接拒绝，即使节点自动批准也不能执行宿主任务。`exec`（remote_command）仍保留给既有微信功能，未纳入本轮 Broker；Desktop Interaction Worker、Command Worker、写入/提交服务仍 **NOT VERIFIED**。
+  - 测试新增于 `Echo-backend/tests/test_review_fixes.py`（DesktopService 拒绝 `dsh_task` 且消息明确要求 Broker；HTTP 入口从认证 `CurrentUser` 构造 Principal、未认证请求 401/403、`test_review_fixes.py` 7 passed）及 `test_host_isolation.py` 既有 Broker 单元测试（12 passed）。
+- **A12-02 句柄绑定读取与硬链接/TOCTOU 防护**：
+  - `Echo-backend/features/host_isolation/domain/policy.py::canonicalize_target` 拒绝 `st_nlink > 1` 的硬链接（`hard_link_rejected`）。
+  - `Echo-backend/features/host_isolation/infrastructure/appcontainer.py` 新增 `_read_verified_source`：用 `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` 打开源文件，`GetFileInformationByHandle` 校验非重解析点、非目录、非硬链接、大小在上限内，随后通过 `msvcrt.open_osfhandle` 从同一句柄读取最多 `max_bytes+1` 字节；`read_for_grant` 仅把该已校验字节写入 staging，不再对源路径二次 `copyfile`/重新 stat，从而消除检查与复制之间的路径 TOCTOU。
+  - 测试新增于 `Echo-backend/tests/test_review_fixes.py`（硬链接拒绝）；真实 AppContainer 集成测试在本轮运行环境出现 `CreateProcessW(AppContainer) failed: 5`（Windows 拒绝创建 AppContainer 子进程，Broker 单元 12 passed；此前审查轮曾真实通过），本轮无法在该环境重验真实 AppContainer 执行路径，标记为环境阻断/NOT VERIFIED，不能宣称真实 Windows 集成全绿。
+- 回归：定向 155 passed（A13/A6 相关，追加 2 例后该批为 157）+ 29 passed（desktop/wechat）+ 12 passed（Broker 单测）+ 架构检查通过；全量 841 passed / 153 skipped / 3 failed；`test_host_isolation.py` 3 个真实 AppContainer 集成用例在本轮环境失败（见上）。
+- 仍未完成：Command Worker（程序级命令策略、拒绝 `-EncodedCommand`/下载执行/别名绕过、独立白名单、子进程隔离实测）、Desktop Interaction Worker（白名单业务动作、目标身份校验、观察/控制授权分离）、隔离写入/受控 only-create 提交服务、Named Pipe/Loopback 最小授权 IPC 与重启过期授权不可复用实测、旧 DesktopService/DesktopNodeHub 其它入口统一收口。S3 仍未通过。

@@ -443,8 +443,10 @@ class FakeReplyGenerator:
         self.prepared = prepared
         self.error = error
         self.finalized = []
+        self.prepared_calls = []
 
     async def prepare(self, **_kwargs):
+        self.prepared_calls.append(_kwargs)
         if self.error is not None:
             raise self.error
         return self.prepared
@@ -493,6 +495,13 @@ def _turn_fixture(channel: str = "app_chat") -> ChatTurnJob:
 
 
 class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_turn_channel_reaches_prepare_for_queued_wechat(self):
+        worker, _repository, generator, _guard, _broker = self._build(
+            turn_channel="wechat"
+        )
+        await worker.run_once()
+        self.assertEqual(generator.prepared_calls[0]["message_channel"], "wechat")
+
     def _build(
         self,
         *,

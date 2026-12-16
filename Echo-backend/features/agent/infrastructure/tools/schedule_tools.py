@@ -12,6 +12,7 @@ from features.agent.domain.entities import (
     AgentToolStatus,
     ToolSpecification,
 )
+from features.agent.domain.trust import ContentTrust
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
@@ -138,6 +139,7 @@ def register_schedule_tools(
             call_id="",
             tool_name="list_chat_schedules",
             status=AgentToolStatus.COMPLETED,
+            trust=ContentTrust.TRUSTED,
             data=payload,
             safe_for_model=json.dumps(payload, ensure_ascii=False),
         )

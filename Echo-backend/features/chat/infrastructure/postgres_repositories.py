@@ -877,6 +877,13 @@ def _render_timestamped_history(
                 "role": str(row["role"]),
                 "content": rendered,
                 "local_time": local_created_at.isoformat(timespec="seconds"),
+                # Structured provenance stays out of model text; the context
+                # builder turns it into untrusted-source metadata.
+                "conversation_channel": str(row.get("conversation_channel") or ""),
+                "producer": str(row.get("producer") or ""),
+                "has_attachments": bool(
+                    (attachments or {}).get(str(row.get("message_id") or ""), ())
+                ),
             }
         )
     return messages

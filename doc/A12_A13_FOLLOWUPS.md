@@ -34,3 +34,10 @@
 19. 支持 LIST_DIR 只读操作与更丰富的只读能力（当前仅 READ_FILE）。
 20. 统一 Windows AppContainer 与未来类 Unix 隔离后端接口；非 Windows 环境目前无实现（测试未 mock 冒充）。
 21. 文档 `A12_SECURITY_DESIGN.md` 仍为 PoC 前设计，需与 ADR-038 分层架构合并清理。
+
+## 复审 P1 修复状态备注（2026-12-16）
+
+- 已修复：A13-01 队列渠道透传、A13-02 历史结构化来源保留与缺失 fail-closed、A13-03 可信日程列表结果；A12-01 认证路由 `POST /api/host-isolation/read` 与关闭 `dsh_task` 旧入口；A12-02 硬链接拒绝与句柄绑定读取/staging 拷贝。
+- 部分完成/仍待后续：A12-01 的全量旧 Host 收口（`exec` 等其它入口）、Command Worker 与 Desktop Interaction Worker；A12-02 的系统性写入/覆盖/删除受控提交与 OS 级隔离真实集成重验。
+- 环境记录：本轮真实 AppContainer 集成测试 3 例在 `CreateProcessW(AppContainer)` 返回 error 5（Broker 单测通过）；需在可创建 AppContainer 子进程的 Windows 环境复跑 `test_host_isolation.py`，在此之前对应真实隔离验收仍为 NOT VERIFIED。
+- `Echo-backend/tests/test_host_isolation.py` 运行失败会在工作区遗留 `echo_iso_*` 临时目录（icacls 修改 ACL 后清理失败），已在测试后手工清理；后续可改为授予 AppContainer SID 权限后先撤销再删除，或把 staging 放到系统临时区并显式回收。

@@ -87,6 +87,7 @@ class ProcessPendingChatTurns:
                 message=batch.combined_content,
                 conversation_id=turn.conversation_id,
                 conversation_mode="chat",
+                message_channel=turn.channel,
                 sticker_intent=batch.sticker_intent,
                 history_before_message_id=turn.input_first_message_id,
                 owner_ref=turn.turn_id,

@@ -126,6 +126,11 @@ class Settings(BaseSettings):
         ge=10,
         le=120,
     )
+    host_isolation_allowed_root: str = Field(
+        default="",
+        validation_alias="HOST_ISOLATION_ALLOWED_ROOT",
+        description="A12 isolated file-read root; empty disables the entry (fail closed).",
+    )
     desktop_vision_enabled: bool = Field(
         default=True,
         validation_alias="DESKTOP_VISION_ENABLED",

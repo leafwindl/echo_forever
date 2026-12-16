@@ -249,6 +249,11 @@ class NodeRuntime:
             _emit(self.callbacks, "INFO", f"操作完成：{command.action}")
 
     async def _execute(self, command: Command) -> dict:
+        if command.action == "dsh_task":
+            raise ActionError(
+                "host_execution_requires_broker",
+                "dsh_task 必须经过服务端隔离授权，节点不再直接执行。",
+            )
         if command.action == "speak":
             command = dataclasses.replace(
                 command,

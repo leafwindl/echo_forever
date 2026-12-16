@@ -42,3 +42,11 @@
 - P0：用户可信确认入口缺失，导致合法高危操作无法放行；需在实施报告中列为未完成主流程。
 - P1：上下文与工具来源未覆盖全部入口，存在未标记外部内容绕过门禁的可能。
 - P1：grant 仅在进程内且 issue 接口未接真实认证连接（依赖调用方传入已认证 Principal），需接入实际认证/会话层。
+
+## 复审 P1 修复记录（Codex BLOCK 后）
+
+- **A13-01 队列渠道透传**：`Echo-backend/features/chat/application/process_turns.py::ProcessPendingChatTurns.run_once` 现将 `turn.channel` 作为 `message_channel` 传入 `GenerateChatReply.prepare`，微信等非 app_chat 排队消息不再因渠道丢失被当作可信。`Echo-backend/tests/test_async_chat_feature.py` 增加 `test_turn_channel_reaches_prepare_for_queued_wechat` 断言。
+- **A13-02 历史结构化来源保留**：`Echo-backend/features/chat/infrastructure/postgres_repositories.py::_render_timestamped_history` 保留 `conversation_channel`、`producer`、`has_attachments`；`Echo-backend/features/chat/infrastructure/context_builder.py` 的 `_history_untrusted_sources` 将非 `app_chat` 渠道、未知 producer、附件渲染为 `history_message`/`history_attachment` 不可信来源，缺失来源同样 fail-closed 为 untrusted；app_chat + inbound/agent 且无附件保持可信。`Echo-backend/tests/test_review_fixes.py` 覆盖。
+- **A13-03 可信日程列表与取消回归**：`Echo-backend/features/agent/infrastructure/tools/schedule_tools.py` 的 `list_chat_schedules` 结果显式标记为服务端可信事实（`trust=ContentTrust.TRUSTED`），不污染本轮不可信集合；取消日程仍受“存在不可信来源时需绑定具体操作的确认”门禁约束。
+- **旧回归结论更正**：原报告将 `test_call_cancel_is_only_exposed_after_listing_owned_schedules` 的 `RuntimeError: DATABASE_URL is required` 归因为环境问题；实际是 `list_chat_schedules` 被默认标 untrusted 引发的代码回归，已修复。修复后定向回归 `Echo-backend/tests/test_review_fixes.py`、`test_async_chat_feature.py`、`test_agent_feature.py`、`test_untrusted_tool_content.py`、`test_context_builder.py` 共 **155 passed in 5.48s**（追加 HTTP 入口 2 例后 `test_review_fixes.py` 7 passed），`test_desktop_feature.py` + `test_wechat_delivery.py` **29 passed in 1.96s**，`scripts/check_architecture.py` 通过；全量 `python -B -m pytest Echo-backend/tests -q`：**841 passed, 3 failed, 153 skipped**，3 个失败均为真实 AppContainer 集成用例（`CreateProcessW(AppContainer) failed: 5`）。
+- 仍未完成：真实用户可信确认 UI、完整来源入口覆盖、跨进程/多进程授权存储；S4 仍不可宣称通过。
