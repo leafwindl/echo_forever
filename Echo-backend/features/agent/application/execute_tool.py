@@ -10,11 +10,16 @@ from features.agent.domain.entities import (
     AgentToolStatus,
 )
 from features.agent.domain.tools import ToolExecutionContext, ToolRegistry
+from features.agent.application.authorization import (
+    ToolTrustGate,
+    get_default_authorization_service,
+)
 
 
 class ToolExecutor:
-    def __init__(self, registry: ToolRegistry):
+    def __init__(self, registry: ToolRegistry, trust_gate: ToolTrustGate | None = None):
         self.registry = registry
+        self.trust_gate = trust_gate or ToolTrustGate(get_default_authorization_service())
 
     async def execute(
         self,
@@ -86,6 +91,21 @@ class ToolExecutor:
                 arguments=call.arguments,
                 error_code="invalid_tool_arguments",
             )
+        decision = self.trust_gate.evaluate(
+            context=context,
+            call=call,
+            effect_class=definition.effect_class,
+            arguments=arguments,
+        )
+        if not decision.allowed:
+            return AgentToolResult(
+                call_id=call.call_id,
+                tool_name=call.tool_name,
+                status=AgentToolStatus.FAILED,
+                arguments=call.arguments,
+                error_code=decision.error_code
+                or "untrusted_high_risk_requires_confirmation",
+            )
         try:
             result = await asyncio.wait_for(
                 definition.handler(context, arguments),
@@ -120,4 +140,6 @@ class ToolExecutor:
             published_segments=result.published_segments,
             sticker_placement=result.sticker_placement,
             context_notes=result.context_notes,
+            trust=result.trust,
+            untrusted_sources=result.untrusted_sources,
         )

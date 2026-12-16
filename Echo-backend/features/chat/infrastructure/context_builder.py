@@ -12,6 +12,7 @@ from shared.prompting.renderer import (
 )
 
 from features.assistant_persona.public import get_assistant_persona
+from features.agent.domain.trust import UntrustedSource
 from features.chat.domain.dialogue_style import (
     should_pause_followup_questions,
     should_suppress_repeated_greeting,
@@ -420,8 +421,29 @@ async def build_chat_context(
     )
     history_times: list[dict[str, str]] = []
     cleaned_history: list[dict[str, str]] = []
+    untrusted_sources: list[UntrustedSource] = []
+    if summary_text:
+        # 摘要来源无法逐条证明时按不可信处理（fail-closed）。
+        untrusted_sources.append(
+            UntrustedSource(source_type="conversation_summary")
+        )
     for message in history:
         local_time = message.pop("local_time", None)
+        channel = str(message.pop("conversation_channel", "") or "").strip()
+        producer = str(message.pop("producer", "") or "").strip().lower()
+        if channel not in ("", "app_chat") or producer in (
+            "wechat",
+            "wechat_bridge",
+            "external",
+            "tool",
+            "web_search",
+        ):
+            untrusted_sources.append(
+                UntrustedSource(
+                    source_type="history_message",
+                    source_ref=channel or producer or "unknown",
+                )
+            )
         cleaned_history.append(message)
         if local_time:
             history_times.append(
@@ -639,4 +661,5 @@ async def build_chat_context(
         proactive_writer_messages=proactive_writer_messages,
         proactive_safe_facts=proactive_safe_facts,
         proactive_planner_input=proactive_planner_input,
+        untrusted_sources=tuple(untrusted_sources),
     )

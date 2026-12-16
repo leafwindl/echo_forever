@@ -20,6 +20,7 @@ from features.agent.domain.repositories import AgentRunRepository
 from features.agent.domain.services import AgentConversationModel
 from features.agent.domain.tools import ToolRegistry
 from features.agent.domain.turn_policy import TurnPolicy
+from features.agent.domain.trust import UntrustedSource
 
 
 class OrchestrateChatWithAgent:
@@ -75,6 +76,7 @@ class OrchestrateChatWithAgent:
         run_id: str | None = None,
         claim_attempt: int | None = None,
         owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
+        untrusted_sources: tuple[UntrustedSource, ...] = (),
     ) -> AgentTurnResult:
         return await self.runtime.run(
             AgentTurn(
@@ -96,5 +98,6 @@ class OrchestrateChatWithAgent:
                 run_id=run_id,
                 claim_attempt=claim_attempt,
                 owner_check=owner_check,
+                untrusted_sources=untrusted_sources,
             )
         )

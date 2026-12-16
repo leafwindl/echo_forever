@@ -42,6 +42,7 @@ from features.agent.domain.entities import (
     ContextNote,
     SourceReference,
 )
+from features.agent.domain.trust import ContentTrust, UntrustedSource
 from features.agent.domain.repositories import AgentRunRepository
 from features.agent.domain.run_outcome import CANCELLED_ERROR_CODE
 from features.agent.domain.services import (
@@ -125,8 +126,10 @@ class ModelToolLoop:
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_progress_text: Callable[[str], Awaitable[None]] | None = None,
         is_cancelled: CancelProbe | None = None,
+        untrusted_sources: tuple[UntrustedSource, ...] = (),
     ) -> LoopOutcome:
         agent_messages = [dict(item) for item in messages]
+        turn_untrusted_sources: list[UntrustedSource] = list(untrusted_sources)
         tool_results: list[AgentToolResult] = []
         content_parts: list[ContentPart] = []
         sources: list[SourceReference] = []
@@ -311,6 +314,9 @@ class ModelToolLoop:
                                         trigger_message=message,
                                         agent_turn_id=run_id,
                                         prior_results=tuple(tool_results),
+                                        untrusted_sources=tuple(
+                                            turn_untrusted_sources
+                                        ),
                                     ),
                                     call,
                                 ),
@@ -319,6 +325,17 @@ class ModelToolLoop:
                             tool_call_count += 1
 
                         tool_results.append(tool_result)
+                        if tool_result.trust != ContentTrust.TRUSTED:
+                            new_sources = tool_result.untrusted_sources or (
+                                UntrustedSource(
+                                    source_type="tool_result",
+                                    source_ref=tool_result.tool_name,
+                                    tool_call_id=tool_result.call_id,
+                                ),
+                            )
+                            for source in new_sources:
+                                if source not in turn_untrusted_sources:
+                                    turn_untrusted_sources.append(source)
                         self._record_tool_result(
                             run_id,
                             user_id,
@@ -848,10 +865,24 @@ class ModelToolLoop:
         if result.safe_for_model:
             with suppress(json.JSONDecodeError):
                 safe_result = json.loads(result.safe_for_model)
+        message_sources = result.untrusted_sources
+        if result.trust != ContentTrust.TRUSTED and not message_sources:
+            message_sources = (
+                UntrustedSource(
+                    source_type="tool_result",
+                    source_ref=result.tool_name,
+                    tool_call_id=result.call_id,
+                ),
+            )
         payload = {
             "status": result.status.value,
             "result": safe_result,
             "error_code": result.error_code,
+            # 结构化信任信封：模型看到来源与信任级别，但不能自改它们。
+            "trust": result.trust.value,
+            "untrusted_sources": [
+                source.to_payload() for source in message_sources
+            ],
         }
         return {
             "role": "tool",

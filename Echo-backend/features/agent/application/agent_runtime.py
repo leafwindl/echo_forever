@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from features.agent.application.model_loop import ModelToolLoop
 from features.agent.domain.entities import AgentRunStatus, AgentTurnResult
 from features.agent.domain.repositories import AgentRunRepository
+from features.agent.domain.trust import UntrustedSource
 from features.agent.domain.run_outcome import resolve_run_outcome
 from features.agent.domain.turn_policy import TurnPolicy
 
@@ -64,6 +65,8 @@ class AgentTurn:
     claim_attempt: int | None = None
     # 启动确认 + 运行期归属检查；返回 None 表示仍有效，否则返回失效原因。
     owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None
+    # 本轮已确认不可信的来源（来自消息渠道/外部历史/上下文血缘）。
+    untrusted_sources: tuple[UntrustedSource, ...] = ()
 
 
 def _persisted_status(state: dict | None) -> AgentRunStatus | None:
@@ -274,6 +277,7 @@ class AgentTurnRuntime:
                 on_text_delta=turn.on_text_delta,
                 on_progress_text=turn.on_progress_text,
                 is_cancelled=_is_cancelled,
+                untrusted_sources=turn.untrusted_sources,
             )
             executed_steps = outcome.model_steps + outcome.tool_calls
             return self._finalize(run_id, outcome, executed_steps, stop_reason)

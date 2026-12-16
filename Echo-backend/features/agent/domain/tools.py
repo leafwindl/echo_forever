@@ -8,6 +8,11 @@ from features.agent.domain.entities import (
     AgentToolResult,
     ToolSpecification,
 )
+from features.agent.domain.trust import (
+    EffectClass,
+    UntrustedSource,
+    resolve_effect_class,
+)
 
 
 @dataclass(frozen=True)
@@ -18,6 +23,8 @@ class ToolExecutionContext:
     trigger_message: str = ""
     agent_turn_id: str = ""
     prior_results: tuple[AgentToolResult, ...] = field(default_factory=tuple)
+    # 本轮已受污染来源（上下文血缘并入当前消息渠道/历史）。
+    untrusted_sources: tuple[UntrustedSource, ...] = ()
 
 
 
@@ -39,6 +46,12 @@ class ToolDefinition:
     specification: ToolSpecification
     arguments_model: type[ToolArgumentsModel]
     handler: ToolHandler
+
+    @property
+    def effect_class(self) -> EffectClass:
+        return self.specification.effect_class or resolve_effect_class(
+            self.specification.name
+        )
 
     def model_description(self) -> dict[str, Any]:
         return {

@@ -16,6 +16,10 @@ from features.agent.domain.entities import (
     ProactiveDecision,
 )
 from features.agent.domain.services import ProactiveDecisionPlanner, ProactivePlannerError
+from features.agent.domain.trust import (
+    UNTRUSTED_CONFIRMATION_REQUIRED,
+    UntrustedSource,
+)
 from features.chat.application.call_reply_limiter import CallReplyStreamLimiter
 from features.chat.application.blocking import BlockingRunner, run_in_thread
 from features.chat.domain.dialogue_style import (
@@ -403,6 +407,14 @@ class GenerateChatReply:
             raise ChatValidationError("Missing user_id")
         if not clean_message:
             raise ChatValidationError("Empty message")
+        untrusted_sources: tuple[UntrustedSource, ...] = ()
+        if message_channel != CHAT_CHANNEL_APP:
+            untrusted_sources = (
+                UntrustedSource(
+                    source_type="external_message",
+                    source_ref=message_channel or "unknown",
+                ),
+            )
 
         if conversation_mode == "chat" and self.schedule_repository is not None:
             reminder = parse_explicit_relative_reminder(
@@ -410,6 +422,18 @@ class GenerateChatReply:
                 now=datetime.now(UTC),
             )
             if reminder is not None:
+                if untrusted_sources:
+                    # 外部渠道消息中的“帮我建提醒”不能直接产生日程副作用；
+                    # 需可信用户通道的显式授权（当前先 fail-closed）。
+                    logger.warning(
+                        "Explicit reminder blocked: untrusted channel channel=%s",
+                        message_channel,
+                    )
+                    return PreparedChatReply(
+                        reply="",
+                        reply_segments=(),
+                        error_code=UNTRUSTED_CONFIRMATION_REQUIRED,
+                    )
                 # 创建提醒前先确认本次领取仍归属本 Run；失效或检查异常都不落库。
                 owner_reason = await _reminder_owner_lost(owner_check, clean_user_id)
                 if owner_reason is not None:
@@ -597,6 +621,10 @@ class GenerateChatReply:
             agent_kwargs["owner_ref"] = owner_ref
             agent_kwargs["owner_kind"] = owner_kind
         parameters = inspect.signature(self.agent_orchestrator.run).parameters
+        if "untrusted_sources" in parameters:
+            agent_kwargs["untrusted_sources"] = untrusted_sources + tuple(
+                getattr(context, "untrusted_sources", ())
+            )
         if "run_id" in parameters:
             agent_kwargs["run_id"] = run_id
             agent_kwargs["claim_attempt"] = claim_attempt

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from features.agent.domain.trust import ContentTrust, EffectClass, UntrustedSource
+
 
 class AgentToolStatus(StrEnum):
     COMPLETED = "completed"
@@ -89,6 +91,10 @@ class AgentToolResult:
     sticker_placement: str | None = None
     # 工具看到的事实，随消息落库，下一轮作为历史上下文的一部分。
     context_notes: tuple[ContextNote, ...] = field(default_factory=tuple)
+    # 内容信任级别：默认不可信，只有明确标记可信的后端结果才升级。
+    trust: ContentTrust = ContentTrust.UNTRUSTED
+    # 产出该结果的不可信来源；模型上下文与后续门禁共享同一份血缘。
+    untrusted_sources: tuple[UntrustedSource, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -122,3 +128,5 @@ class ToolSpecification:
     allowed_modes: tuple[str, ...] = ("chat", "call")
     max_calls_per_turn: int = 4
     max_successful_calls_per_turn: int | None = None
+    # 副作用分级；未显式声明时由 ToolDefinition 按工具名 fail-closed 解析。
+    effect_class: EffectClass | None = None

@@ -3,6 +3,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from features.agent.domain.entities import ContentPart, ContextNote, SourceReference
+from features.agent.domain.trust import UntrustedSource
 
 CONVERSATION_MODES = ("chat", "call")
 CHAT_CHANNEL_APP = "app_chat"
@@ -60,6 +61,8 @@ class ChatContext:
     proactive_writer_messages: list[dict[str, str]] = field(default_factory=list)
     proactive_safe_facts: dict[str, str] = field(default_factory=dict)
     proactive_planner_input: dict[str, object] = field(default_factory=dict)
+    # 上下文装配时识别出的不可信来源血缘，交由 Agent 工具门禁与本轮合并。
+    untrusted_sources: tuple[UntrustedSource, ...] = ()
 
 
 @dataclass(frozen=True)
