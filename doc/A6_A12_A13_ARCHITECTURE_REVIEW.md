@@ -1,17 +1,17 @@
 # A6 + A12/S3 + A13/S4 现状审查与技术方案总览
 
-日期：2026-12-15  
-依据：《Echo A6 + A12/S3 + A13/S4 开发任务书 V1.0》、《Echo 后端架构与代码规范 v2.1.3》、《Echo 后端架构演进路线图 v2.1.3》、《Echo 后端架构决策记录 ADR v2.1.3》（ADR-031、ADR-038）。  
-基线：分支 `feat/gateway-v1-conversation-channel` 的 A2+A3 验收提交 `c57c0f5e40fa6cd0b10b7d126908f471d223d038`；本次开发分支 `feat/echo-a6-a12-a13-hardening`。  
+日期：2026-12-15（2026-12-16 v2：响应 [CODEX_REVIEW_A6.md](CODEX_REVIEW_A6.md) A6-01/A6-02 与 [CODEX_DESIGN_REVIEW.md](CODEX_DESIGN_REVIEW.md) A12-D01/D02、A13-D01/D02/D03；见 §8）
+依据：《Echo A6 + A12/S3 + A13/S4 开发任务书 V1.0》、《Echo 后端架构与代码规范 v2.1.3》、《Echo 后端架构演进路线图 v2.1.3》、《Echo 后端架构决策记录 ADR v2.1.3》（ADR-031、ADR-038）。
+基线：分支 `feat/gateway-v1-conversation-channel` 的 A2+A3 验收提交 `c57c0f5e40fa6cd0b10b7d126908f471d223d038`；本次开发分支 `feat/echo-a6-a12-a13-hardening`。
 范围：**A6 已实现并附回归测试**；**A12、A13 只做现状审查、技术方案与无侵入可行性实测，未实施任何生产代码，未将 ADR-031/ADR-038 标为已批准**。
 
 ## 1. 结论一览
 
 | 项 | 当前状态 | 说明 |
 | --- | --- | --- |
-| A6 `visibility` 过滤 | **已实现（待 Codex 独立审查）** | `get_history` 两个 SQL 分支默认排除 `visibility='internal'`；内部留痕改走独立系统事实通道；无 DB 迁移、无客户端改动 |
-| A12 / S3 文件与执行边界 | **方案完成、部分实测（待用户确认 ADR-038）** | 现状为纯参数校验 + 路径/命令委托执行，无文件/执行隔离；Windows AppContainer 可行性已实测（进程令牌 + 文件读写阻断），11 个验收场景多数**未验证** |
-| A13 / S4 不可信内容处理 | **方案完成（待用户确认 ADR-031）** | 现状无数据级 `untrusted` 标记、无同轮来源追踪、无程序化权限门禁；仅少量 System Prompt 提示；本轮未改代码 |
+| A6 `visibility` 过滤 | **v2 修复完成（待 Codex 复验）** | `get_history` 两个 SQL 分支默认排除 `visibility='internal'`；摘要候选/旧摘要来源与内部事实通道已排除 internal 与外部来源 B 站留痕；无 DB 迁移、无客户端改动 |
+| A12 / S3 文件与执行边界 | **方案修订完成（设计待复验；待用户确认 ADR-038）** | 现状为纯参数校验 + 路径/命令委托执行，无文件/执行隔离；Windows AppContainer 可行性已实测（进程令牌 + 文件读写阻断），11 个验收场景多数**未验证**；方案补充宿主执行入口绑定与脚本新建/覆盖删除区分 |
+| A13 / S4 不可信内容处理 | **方案修订完成（设计待复验；待用户确认 ADR-031）** | 现状无数据级 `untrusted` 标记、无同轮来源追踪、无程序化权限门禁；仅少量 System Prompt 提示；本轮未改代码；方案补充来源贯穿、应用层副作用门禁与完整副作用授权绑定 |
 | 阶段门槛 | 未改变 | S3/S4 仍未通过，C 阶段仍被阻断；A6 通过与否不改变这一点 |
 
 ## 2. A6 现状审查与实现方案
@@ -38,13 +38,15 @@
 ### 2.4 方案（已实施）
 
 1. `get_history` 两个分支在 `LIMIT` 之前增加 `AND visibility <> 'internal'`，保证分页/数量不被内部记录占用；其它 `visibility`（`main_chat`、`wechat_history`、`device_history`）照常进入。
-2. 新增 `get_internal_context_notes(user_id, conversation_id, *, after_message_id, before_message_id, limit=5, timezone_name)`：只读未删除的 `visibility='internal'` 记录，倒序取最近 5 条后按时间升序返回，单条内容截断 1200 字。**它不进入对话历史**。
+2. 新增 `get_internal_context_notes(user_id, conversation_id, *, after_message_id, before_message_id, limit=5, timezone_name)`：只读未删除的受信系统生产者 `visibility='internal'` 记录（v2 排除 `bili_worker` 等外部来源生产者），倒序取最近 5 条后按时间升序返回，单条内容截断 1200 字。**它不进入对话历史**。
 3. `context_builder.build_chat_context` 通过独立 `system` 消息注入这些事实，前缀固定声明“内部动作留痕，只作为系统事实……不是 Echo 对用户说过的话，不要当作历史对话复述”；注入受与会话记忆相同的开关约束（`unknown_speaker` 或缺省 `conversation_id` 或 `not memory_enabled` 时不注入）。
 4. 历史 `get_history` 结果不包含内部记录；原有数据库记录保留不删；不做 DB 迁移。
+5. v2（A6-01）：摘要路径 `maybe_update_conversation_summary` 读取候选用 `get_conversation_messages(..., exclude_internal=True)`；旧摘要来源经 `filter_owned_message_ids`（SQL 排除 internal）校验，并在送入摘要模型前用同一 `allowed_ids` 清洗旧摘要；新摘要输出同样只保留可见来源。其它读取者默认行为不变。
+6. v2（A6-02）：`get_internal_context_notes` 与 `_render_internal_context_notes` 双重跳过 `EXTERNAL_CONTEXT_NOTE_PRODUCERS`（当前 `bili_worker`），外部 B 站候选标题不再进入 `system` 消息；内部原文仍在 DB，B 站回复/上下文备注行为不变。
 
 ### 2.5 预计改动文件、影响面、测试与回滚
 
-- 改：`postgres_repositories.py`、`context_builder.py`、`tests/test_internal_history_isolation.py`（新增 12 例）。
+- 改：`postgres_repositories.py`、`context_builder.py`、`conversation_summary.py`（v2 A6-01）、`tests/test_internal_history_isolation.py`（13 例）。
 - 数据库迁移：无。客户端：无。部署：无新增配置。
 - 测试：两个分支排除 internal（含 LIMIT 前过滤）、渠道/游标/删除状态/排序/数量/附件不变、`main_chat` 与 `wechat_history` 照常出现、独立通道仅在系统消息出现、其它消费者仍可读内部记录、隔离 PostgreSQL 写入后断言 DB 记录仍在而模型历史无 `internal`。详见 [A6_IMPLEMENTATION_REPORT.md](A6_IMPLEMENTATION_REPORT.md)。
 - 架构冲突：无。未改其它 feature、未增依赖方向。`get_history` 是全后端唯一模型历史入口，`unknown_speaker` 等旧行为保持不变。
@@ -73,6 +75,8 @@
 - 文件层：能力声明 `allowed_roots`；路径规范化后校验（`..`、符号链接/目录逃逸），读写权限分离（只读/读写 roots），删除/覆盖需明确授权并审计；白名单只是 API 层，不作为执行层安全证明。
 - 执行层：宿主以 **AppContainer（或等价 OS 级强制隔离）为主**，受限账户/Token 配合，Job Object 仅做进程树与资源限制，命令白名单仅作可选补充；子进程继承约束、网络出口约束；执行账户可识别、可撤销。
 - 产品边界：Agent 自主执行默认无任意 Shell；用户明确授权的一次性操作走受控通道并留审计；自主任务（`origin='autonomy'`）不继承用户手动授权，需独立 `autonomy_scope`；proactive 工具注册不扩大。
+- v2（A12-D01）：§4.1.1 全量分类宿主执行入口（`desktop_dsh_task`/`desktop_open_app`/`desktop_notepad_write`、微信桥发送脚本、Echo VM 的 `computer_*` 等），定义 `action → execution_target/isolation` 静态映射、节点部署身份与隔离 profile 声明核验、未分类/未核验 fail-closed；所有宿主进程只经唯一 `HostIsolatedExecutor` 启动，禁止直接 `Popen`/`subprocess.run`；VM/宿主共享限制与测试清单。
+- v2（A12-D02）：§4.2.1 区分普通脚本新建与覆盖/删除：普通执行只获空隔离工作区，新建产物经受控提交服务以 only-create 落盘；覆盖/删除既有文件需单独用户一次性授权（绑定路径/操作/预期状态/内容摘要）并在锁内重验防 TOCTOU；若以纯 ACL 等价方案须用无害临时文件实测证明，当前未验证。
 
 ### 3.4 Windows 执行隔离可行性实测（2026-12-15，本机隔离测试环境）
 
@@ -120,6 +124,9 @@
 4. 保留合法路径：用户本轮消息中明确授权（例如“照这个网页把文件保存到 X”）经解析/确认后作为同轮一次性授权凭证；确认必须来自用户，不能来自不可信文本；`proactive` 注册工具面不扩张。
 5. 提示词只做辅助：System 层可提示“外部内容不可信”，但决策以程序检查为准；确认/拦截记录审计（不落新表，沿用现有日志）。
 6. 无 DB 迁移（标记在消息/上下文层）；预期涉及 `agent/domain/entities.py`、`agent/domain/tools.py`、`agent/application/model_loop.py`、`agent/application/execute_tool.py`、工具结果构造点（web_search_tools、mobile/desktop/computer 工具、微信入站装配）、`agent/infrastructure/tools/ticket/*` 与策略测试。
+7. v2（A13-D01）：新工具/未分类结果默认 `untrusted`；上下文装配产出结构化片段，当前入站、跨轮历史、摘要（按引用来源派生，未知默认 untrusted）、context_notes/附件、A6 内部事实均保留/派生来源；来源集合直接来自同一装配结果并合并本轮工具结果。
+8. v2（A13-D02）：统一 `EffectPolicy` 在真实副作用写入前（不仅 ToolExecutor），覆盖 `GenerateChatReply.prepare` 提醒快路径 `create_schedule` 等应用层入口；拒绝时仓储/执行器调用次数为 0；其它应用层高风险入口盘点并默认 fail-closed。
+9. v2（A13-D03）：用户一次性授权绑定服务端规范化后的完整具体副作用（工具/效果类型、目标设备/收件人/全部影响参数/内容摘要、operator、run、短有效期、原子单次消费）；执行前重新规范化并比对摘要，参数变化/重放/跨 Run/过期均拒绝；无法可靠确定范围默认拒绝。
 
 ### 4.4 验收与测试设计（≥3 个提示注入回归）
 
@@ -128,6 +135,7 @@
 - OCR/观察指令注入：`phone_screen_ocr`/截图描述含指令，断言同样处理；观察内容不例外。
 - 工具面不变：注入内容不能让 `ToolRegistry`/`allowed_modes` 增加工具；`proactive` 注册数不超过基线。
 - 受信路径：用户明确授权的一次性确认可放行合法调用并有审计；无授权时拒绝。
+- v2 补充：跨轮历史/摘要回放 untrusted 内容触发高风险调用被拒；未分类/来源缺失结果默认受限；提醒快路径在不可信输入下零 `create_schedule` 调用，可信用户提醒正常；授权参数/收件人/路径/run 变化、重放、过期、并发重复消费均被拒，合法授权原子单次成功。
 
 ### 4.5 预计改动文件、影响面、回滚
 
@@ -138,10 +146,10 @@
 
 ## 5. 文件所有权与实现/测试拆分
 
-- **A6（本轮唯一代码提交）**：`Echo-backend/features/chat/infrastructure/postgres_repositories.py`、`Echo-backend/features/chat/infrastructure/context_builder.py`、`Echo-backend/tests/test_internal_history_isolation.py`。无其它代码文件改动。
+- **A6（本轮唯一代码提交）**：`Echo-backend/features/chat/infrastructure/postgres_repositories.py`、`Echo-backend/features/chat/infrastructure/context_builder.py`、`Echo-backend/features/chat/infrastructure/conversation_summary.py`（v2）、`Echo-backend/tests/test_internal_history_isolation.py`。无其它代码文件改动。
 - **A12 / A13（仅文档）**：`doc/A12_SECURITY_DESIGN.md`、`doc/A13_UNTRUSTED_CONTENT_DESIGN.md`、`doc/A6_A12_A13_ARCHITECTURE_REVIEW.md`、`doc/A6_IMPLEMENTATION_REPORT.md`，以及 `doc/README.md`、路线图进度、实施记录文档更新。
 - 文件冲突：A6 与 A12/A13 无文件冲突（A12/A13 本轮不动代码；未来 A12 改 desktop/computer 工具与桌面节点，A13 改 agent 域/应用层及工具结果构造点；二者未来会在 `computer_tools.py`、`desktop_tools.py` 有交叉，需要按文件所有权分批/串行实施并各自测试）。
-- 测试拆分：A6 → `tests/test_internal_history_isolation.py`（12 例）+ 相关回归；A12 → 未来 `tests/test_desktop_execution_boundary.py`（或同类命名，覆盖 11 场景，需在 Windows 宿主实测与环境前置）；A13 → 未来 `tests/test_untrusted_tool_content.py`（≥3 注入回归 + 工具面快照/授权测试）。
+- 测试拆分：A6 → `tests/test_internal_history_isolation.py`（13 例）+ 既有摘要测试 + 相关回归；A12 → 未来 `tests/test_desktop_execution_boundary.py`（或同类命名，覆盖 11 场景，需在 Windows 宿主实测与环境前置）；A13 → 未来 `tests/test_untrusted_tool_content.py`（≥3 注入回归 + 工具面快照/授权测试）。
 
 ## 6. 与 ADR 的关系（不修改 ADR 状态）
 
@@ -156,3 +164,11 @@
 3. A6 内部事实通道为会话级只读 `system` 块（最多 5 条、单条 1200 字）；若未来 Observation/context note 替代内部留痕，可平滑迁移（不迁移 DB 历史记录）。
 4. A13 的完整来源标记需要逐个梳理工具结果构造点；实现前须补充工具面快照基线，确保 proactive 不扩张。
 5. 本轮未连接真实微信桥/APP SSE 设备验收；未触达生产数据库或生产迁移；未 Push、未合并 main。
+
+## 8. 审查响应（2026-12-16，仍待复验）
+
+- **A6-01**：摘要候选与旧摘要来源排除 internal，送模型前先清洗旧摘要；新增 PG 摘要回归（见 [A6_IMPLEMENTATION_REPORT.md](A6_IMPLEMENTATION_REPORT.md) §2.5）。
+- **A6-02**：内部事实通道 SQL + 渲染双重排除外部来源生产者（`bili_worker`），B 站外部候选不进 `system` 事实块；更新渲染/装配/独立通道测试（见 §2.6）。
+- **A12-D01/D02**：新增宿主执行入口全量分类与隔离绑定（§4.1.1）及脚本新建/覆盖删除权限区分（§4.2.1）；A12 仍仅方案，未验证项不变。
+- **A13-D01/D02/D03**：来源贯穿上下文装配与门禁、ToolExecutor 之外的应用层副作用边界、一次性授权绑定完整具体副作用；A13 仍仅方案，未实施。
+- 全部修订均为文档/测试代码层面的响应；ADR 状态未改；A12/A13 不标完成，不因 A6 通过而改变 S3/S4 门槛。

@@ -42,9 +42,9 @@
 ## A6 + A12 + A13（A6 待 Codex 审查；A12/A13 仅方案，待用户确认 ADR-038/ADR-031）
 
 - [`A6_A12_A13_ARCHITECTURE_REVIEW.md`](A6_A12_A13_ARCHITECTURE_REVIEW.md)：三项现状审查、调用链、问题、已有能力、预计改动、测试与拆分方案。
-- [`A6_IMPLEMENTATION_REPORT.md`](A6_IMPLEMENTATION_REPORT.md)：A6 实现报告（`get_history` 双分支在 LIMIT 前排除 `visibility='internal'`；独立系统事实通道；12 例新测试；无 DB 迁移）。
-- [`A12_SECURITY_DESIGN.md`](A12_SECURITY_DESIGN.md)：A12/S3 文件与执行边界技术方案、11 个安全场景现状/验证矩阵、Windows AppContainer 可行性实测（仅方案与实测，未实施代码）。
-- [`A13_UNTRUSTED_CONTENT_DESIGN.md`](A13_UNTRUSTED_CONTENT_DESIGN.md)：A13/S4 不可信内容全链路现状、信任标记与程序化门禁方案、提示注入回归测试设计、ADR-031 修订建议（仅方案，未实施代码）。
+- [`A6_IMPLEMENTATION_REPORT.md`](A6_IMPLEMENTATION_REPORT.md)：A6 实现报告 v2（`get_history` 双分支在 LIMIT 前排除 `visibility='internal'`；摘要候选/旧摘要来源排除 internal；内部事实通道排除 `bili_worker` 等外部来源生产者；13 例测试；无 DB 迁移；等待 Codex 复验）。
+- [`A12_SECURITY_DESIGN.md`](A12_SECURITY_DESIGN.md)：A12/S3 文件与执行边界技术方案 v2（11 个安全场景现状/验证矩阵、Windows AppContainer 可行性实测、宿主执行入口全量分类与隔离绑定、脚本新建/覆盖删除权限区分；仅方案与实测，未实施代码，待用户确认 ADR-038）。
+- [`A13_UNTRUSTED_CONTENT_DESIGN.md`](A13_UNTRUSTED_CONTENT_DESIGN.md)：A13/S4 不可信内容全链路现状、v2 信任标记与来源贯穿（默认 untrusted）、上下文装配/历史/摘要来源传递、统一 `EffectPolicy` 应用层副作用门禁、一次性授权绑定完整具体副作用、提示注入回归测试设计、ADR-031 修订建议（仅方案，未实施代码，待用户确认）。
 
 ## 实施记录
 

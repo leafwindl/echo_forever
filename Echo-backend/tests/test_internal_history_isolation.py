@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import unittest
 import uuid
@@ -209,6 +210,10 @@ class _RoutingHistoryCursor:
         if "conversation_channel = %s" in query:
             channel = params[idx]
             idx += 1
+        excluded_producers: list[str] = []
+        if "AND producer <> ALL(%s::text[])" in query:
+            excluded_producers = list(params[idx] or ())
+            idx += 1
         limit = int(params[idx])
 
         matched = []
@@ -228,6 +233,8 @@ class _RoutingHistoryCursor:
             if excludes_internal and row["visibility"] == "internal":
                 continue
             if channel is not None and row["conversation_channel"] != channel:
+                continue
+            if excluded_producers and str(row.get("producer") or "") in excluded_producers:
                 continue
             matched.append(row)
         # SQL 是 ORDER BY id DESC LIMIT，Python 侧再 reverse；这里模拟 SQL 的输出顺序。
@@ -353,24 +360,29 @@ class HistoryVisibilityTests(unittest.TestCase):
 class InternalContextNotesReaderTests(unittest.TestCase):
     def test_only_internal_records_are_returned_in_ascending_order(self):
         notes, cursor = _run_internal_notes(_mixed_rows())
-        query, _params = cursor.calls[0]
+        query, params = cursor.calls[0]
         self.assertIn("AND visibility = 'internal'", query)
+        self.assertIn("AND producer <> ALL(%s::text[])", query)
         self.assertIn("AND conversation_id = %s", query)
+        self.assertEqual(params[-2], ["bili_worker"])
         self.assertEqual(
             [n["content"] for n in notes],
-            ["内部候选：不应冒充历史", "内部动作：也不应出现"],
+            ["内部动作：也不应出现"],
         )
+        self.assertEqual([n["producer"] for n in notes], ["presence"])
         self.assertEqual(
             [n["local_time"] for n in notes],
-            ["2026-12-15T10:00:02+08:00", "2026-12-15T10:00:04+08:00"],
+            ["2026-12-15T10:00:04+08:00"],
         )
+        for note in notes:
+            self.assertNotIn("内部候选", note["content"])
 
     def test_limit_and_cursors_apply_to_internal_records(self):
         rows = _mixed_rows()
         notes, _cursor = _run_internal_notes(rows, limit=1)
         self.assertEqual([n["content"] for n in notes], ["内部动作：也不应出现"])
         notes, _cursor = _run_internal_notes(rows, before_message_id=4, limit=5)
-        self.assertEqual([n["content"] for n in notes], ["内部候选：不应冒充历史"])
+        self.assertEqual([n["content"] for n in notes], [])
         notes, _cursor = _run_internal_notes(rows, after_message_id=3, limit=5)
         self.assertEqual([n["content"] for n in notes], ["内部动作：也不应出现"])
 
@@ -401,6 +413,25 @@ class InternalContextRenderingTests(unittest.TestCase):
         self.assertIn("不要当作历史对话复述", text)
         self.assertIn("[2026-12-15T10:00:02+08:00] 内部候选", text)
 
+    def test_render_helper_skips_external_source_producers(self):
+        text = context_builder._render_internal_context_notes(
+            [
+                {
+                    "content": "刚刷到的B站候选：\n- 外部标题（frame: 1，url: https://example.test/bili）",
+                    "local_time": "2026-12-15T10:00:02+08:00",
+                    "producer": "bili_worker",
+                },
+                {
+                    "content": "做了巡查，没有更多细节。",
+                    "local_time": "2026-12-15T10:00:04+08:00",
+                    "producer": "presence",
+                },
+            ]
+        )
+        self.assertNotIn("B站候选", text)
+        self.assertNotIn("外部标题", text)
+        self.assertIn("做了巡查，没有更多细节。", text)
+
 
 class BuildContextInternalChannelTests(unittest.IsolatedAsyncioTestCase):
     async def test_context_builder_puts_internal_notes_in_system_channel_not_history(self):
@@ -420,7 +451,13 @@ class BuildContextInternalChannelTests(unittest.IsolatedAsyncioTestCase):
             {
                 "content": "内部候选：不应冒充历史",
                 "local_time": "2026-12-15T10:00:02+08:00",
-            }
+                "producer": "presence",
+            },
+            {
+                "content": "刚刷到的B站候选：\n- 外部标题（frame: 1，url: https://example.test/bili）",
+                "local_time": "2026-12-15T10:00:03+08:00",
+                "producer": "bili_worker",
+            },
         ]
         captured: dict[str, object] = {}
 
@@ -503,6 +540,9 @@ class BuildContextInternalChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[2026-12-15T10:00:02+08:00] 内部候选：不应冒充历史", internal_content)
 
         internal_index = context.messages.index(internal_messages[0])
+        for message in context.messages:
+            self.assertNotIn("B站候选", str(message.get("content") or ""))
+            self.assertNotIn("外部标题", str(message.get("content") or ""))
         first_history_index = next(
             index
             for index, message in enumerate(context.messages)
@@ -662,12 +702,10 @@ class InternalHistoryPostgresTests(unittest.TestCase):
             self.assertNotIn("B站候选", message["content"])
             self.assertNotIn("没有更多细节", message["content"])
 
-        # 独立系统事实通道：升序返回内部记录。
+        # 独立系统事实通道：只返回可信内部动作留痕；外部来源的 B 站候选不进入 system。
         notes = repo.get_internal_context_notes(user_id, conversation_id)
-        self.assertEqual(
-            [n["content"] for n in notes],
-            ["刚刷到的B站候选：- 视频A", "做了巡查，没有更多细节。"],
-        )
+        self.assertEqual([n["content"] for n in notes], ["做了巡查，没有更多细节。"])
+        self.assertEqual([n["producer"] for n in notes], ["presence"])
         self.assertTrue(all(n["local_time"] for n in notes))
 
         # DB 中的 internal 记录未被删除/修改。
@@ -690,12 +728,155 @@ class InternalHistoryPostgresTests(unittest.TestCase):
         self.assertTrue(
             any("刚刷到的B站候选" in str(m["content"]) for m in conversation_messages)
         )
+        visible_messages = repo.get_conversation_messages(
+            user_id, conversation_id, exclude_internal=True
+        )
+        self.assertEqual(len(visible_messages), 4)
+        for message in visible_messages:
+            self.assertNotIn("B站候选", str(message["content"]))
+            self.assertNotIn("没有更多细节", str(message["content"]))
+
+        # 摘要来源回查同样排除 internal（内部稳定 ID 不能成为合法引用来源）。
+        all_ids = {
+            row[0]
+            for row in self._fetch(
+                "SELECT message_id FROM chat_messages WHERE user_id = %s", (user_id,)
+            )
+        }
+        internal_ids = {row[0] for row in rows}
+        owned = repo.filter_owned_message_ids(
+            user_id=user_id, conversation_id=conversation_id, message_ids=all_ids
+        )
+        self.assertEqual(len(owned), 4)
+        self.assertEqual(owned & internal_ids, set())
+
         recent_assistant = repo.list_recent_assistant_contents(user_id, limit=10)
         self.assertIn("做了巡查，没有更多细节。", recent_assistant)
         for row in rows:
             message = repo.get_message_by_id(user_id, str(row[0]))
             self.assertIsNotNone(message)
             self.assertEqual(str(message["content"]), str(row[3]))
+
+    def test_summary_candidates_and_existing_summary_exclude_internal_sources(self):
+        from features.chat.infrastructure import conversation_summary
+
+        class _SummaryLLM:
+            def __init__(self):
+                self.messages = []
+
+            async def chat_completion(self, messages, **options):
+                self.messages.append(messages)
+                return (
+                    "[USER_FACTS]\n"
+                    f"- source_message_id={visible_ids[0]} | 用户喜欢主对话里的内容。\n"
+                    f"- source_message_id={internal_ids[0]} | 内部候选被采纳。\n"
+                    "[/USER_FACTS]\n"
+                    "[DORMANT_TOPICS]\n"
+                    f"- source_message_id={internal_ids[1]} | 内部留痕被采纳。\n"
+                    "[/DORMANT_TOPICS]"
+                )
+
+        user_id = "user_a6_summary"
+        conversation_id = "conv_a6_summary"
+        repo.ensure_conversation(user_id, conversation_id)
+        repo.add_chat_turn(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            user_message="第一条可见用户消息",
+            assistant_reply="第一条可见助手回复",
+        )
+        first_id = repo.add_internal_assistant_note(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            content="刚刷到的B站候选：\n- 内部候选不应进摘要",
+            producer="bili_worker",
+        )
+        second_id = repo.add_internal_assistant_note(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            content="内部动作：不应进摘要",
+            producer="presence",
+        )
+        for index in range(2, 5):
+            repo.add_chat_turn(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                user_message=f"第{index}条可见用户消息",
+                assistant_reply=f"第{index}条可见助手回复",
+            )
+        all_rows = self._fetch(
+            """
+            SELECT id, message_id, visibility, role, content
+            FROM chat_messages
+            WHERE user_id = %s AND conversation_id = %s
+            ORDER BY id
+            """,
+            (user_id, conversation_id),
+        )
+        visible_ids = [str(row[1]) for row in all_rows if row[2] != "internal"]
+        internal_ids = [str(row[1]) for row in all_rows if row[2] == "internal"]
+        self.assertEqual(len(visible_ids), 8)
+        self.assertEqual(len(internal_ids), 2)
+        # 旧摘要里已经引用了两条内部记录 + 一条仍存在的可见记录。
+        polluted_summary = (
+            "[USER_FACTS]\n"
+            f"- source_message_id={internal_ids[0]} | 旧摘要里的B站外部标题。\n"
+            f"- source_message_id={internal_ids[1]} | 旧摘要里的内部动作。\n"
+            f"- source_message_id={visible_ids[0]} | 旧摘要里的可见事实。\n"
+            "[/USER_FACTS]"
+        )
+        repo.update_conversation_summary(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            summary=polluted_summary,
+            summary_message_id=int(all_rows[0][0]),
+        )
+        provider = _SummaryLLM()
+        with (
+            patch.object(conversation_summary, "get_llm_provider", return_value=provider),
+            patch.object(
+                conversation_summary.settings, "conversation_summary_trigger_messages", 3
+            ),
+            patch.object(
+                conversation_summary.settings, "conversation_summary_keep_recent_messages", 0
+            ),
+            patch.object(conversation_summary.settings, "conversation_summary_temperature", 0.1),
+            patch.object(conversation_summary.settings, "conversation_summary_max_tokens", 1200),
+        ):
+            updated = asyncio.run(
+                conversation_summary.maybe_update_conversation_summary(
+                    user_id, conversation_id
+                )
+            )
+
+        self.assertTrue(updated)
+        prompt = provider.messages[0][1]["content"]
+        self.assertNotIn("旧摘要里的B站外部标题", prompt)
+        self.assertNotIn("旧摘要里的内部动作", prompt)
+        self.assertIn("旧摘要里的可见事实", prompt)
+        self.assertNotIn("内部候选不应进摘要", prompt)
+        self.assertNotIn("内部动作：不应进摘要", prompt)
+        self.assertIn("第一条可见助手回复", prompt)
+        self.assertIn("第4条可见助手回复", prompt)
+        self.assertNotIn(internal_ids[0], prompt)
+        self.assertNotIn(internal_ids[1], prompt)
+
+        state = repo.get_conversation_summary(user_id, conversation_id)
+        stored = str(state["summary"])
+        self.assertIn(visible_ids[0], stored)
+        self.assertIn("用户喜欢主对话里的内容。", stored)
+        self.assertNotIn(internal_ids[0], stored)
+        self.assertNotIn(internal_ids[1], stored)
+        self.assertNotIn("内部候选被采纳", stored)
+        self.assertNotIn("内部留痕被采纳", stored)
+        self.assertEqual(int(state["summary_message_id"]), int(all_rows[-1][0]))
+
+        # 数据库中的两条 internal 记录保持原样（摘要只更新 conversations.summary）。
+        preserved = self._fetch(
+            "SELECT id FROM chat_messages WHERE user_id = %s AND visibility = 'internal' ORDER BY id",
+            (user_id,),
+        )
+        self.assertEqual([row[0] for row in preserved], [first_id, second_id])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # A13 / S4 不可信内容处理：现状链路与技术方案
 
-日期：2026-12-15  
-状态：**仅技术方案与验收/测试设计，未实施任何生产代码；ADR-031 仍为“待用户确认”，正式实现需用户明确批准。**  
+日期：2026-12-15（2026-12-16 修订：响应独立设计审查 [CODEX_DESIGN_REVIEW.md](CODEX_DESIGN_REVIEW.md) 的 A13-D01/A13-D02/A13-D03，见 §4、§5、§8、§10）
+状态：**仅技术方案与验收/测试设计，未实施任何生产代码；ADR-031 仍为“待用户确认”，正式实现需用户明确批准；设计审查仍待复验，不标 PASS。**
 依据：《Echo A6 + A12/S3 + A13/S4 开发任务书 V1.0》、《Echo 后端架构与代码规范 v2.1.3》、《Echo 后端架构演进路线图 v2.1.3》A13/S4、ADR-031。
 
 ## 1. 目标
@@ -70,23 +70,35 @@
 在 `Echo-backend/features/agent/domain/` 新增/扩展领域值对象（仅领域，不依赖基础设施）：
 
 - `ContentTrust`（枚举：`trusted` / `untrusted`）与 `UntrustedSource`（值对象：`source_type`（`web_search`、`wechat_message`、`wechat_tool`、`phone_ocr`、`screen_observation`、`external_tool` 等）、`source_ref`（URL/会话/工具名/调用 id，不带敏感原文）、`tool_call_id`、`recorded_at`）。
-- `AgentToolResult` 增加 `trust: ContentTrust = ContentTrust.TRUSTED` 与 `untrusted_sources: tuple[UntrustedSource, ...] = ()`（或 `provenance`），默认值保证未改造的工具暂不破坏，但**外部来源工具必须显式 `untrusted`**，并用测试清单锁定（新工具默认应设为 untrusted，直到显式声明 trusted）。
+- `AgentToolResult` 增加 `trust: ContentTrust = ContentTrust.UNTRUSTED` 与 `untrusted_sources: tuple[UntrustedSource, ...]`（默认空但 trust 默认 `untrusted`；或 `provenance` 缺省即不可信），**新工具/未分类结果默认不可信**；只有受信程序代码显式标注 `trusted`（如内部结构化附件、系统生成的非外部事实）才可标 trusted，外部来源工具必须显式 `untrusted` 并给出 source_type/source_ref/tool_call_id。用测试清单锁定所有工具构造点：未声明信任的返回/错误/解析失败结果都必须按 untrusted 处理。
 - 工具结果进入模型的序列化（`_tool_result_message`）必须携带信任标记与来源，例如：
   ```json
   {"status":"completed","trust":"untrusted","sources":[{"source_type":"web_search","source_ref":"..."}],"result":...,"error_code":null}
   ```
   工具结果文本本身仍作为数据；不把信任标记放在可被模型改写的自然语言里，而是放在结构化字段与 `ToolExecutionContext` 中。
 
+### 4.1.1 上下文装配的来源传递（响应 A13-D01）
+
+门禁的不可信来源集合必须与**实际送给模型的同一次上下文装配结果**一致，不能只看当前入站消息与本轮工具结果：
+
+- 上下文装配返回结构化的片段列表（或等价 `ModelInputMessage`），每个片段携带 `role`、内容、`trust`、`sources`；`messages` 序列化与 `untrusted_sources` 由同一结构派生，避免两套状态漂移。
+- **当前轮入站**：已认证的 APP 用户本人文本为 trusted；第三方微信入站（`handle_wechat_inbound` / `wechat_events`）与任何非用户本人来源为 untrusted（source_type=`wechat_message`，session/发送者引用）。
+- **跨轮历史**：`get_history`/上下文装配按持久化来源派生信任：`wechat_history` / 第三方微信内容为 untrusted；不能确定来源的历史消息默认 untrusted；仅系统可证明为 APP 用户本人输入且来源明确的 `main_chat` 为 trusted。历史文本渲染时保留结构化 trusted/untrusted 边界（例如不可信历史以数据段/明确标记呈现，不混入 system 指令）。
+- **摘要**：摘要由旧消息派生。摘要生成时保存/派生其 `source_message_ids` 并解析这些来源的信任；只要引用任一 untrusted 来源或来源不可确定，摘要整体按 untrusted 进入上下文并携带来源集合；无来源记录的旧摘要默认 untrusted。摘要不得把不可信内容洗成 trusted。
+- **工具结果与 context_notes / 附件**：`AgentToolResult` 的 `trust`+`sources` 随 `_collect_notes` 保留；context note/附件若来自不可信工具，进入后续上下文时仍为 untrusted（或在本轮被策略过滤而不再作为可信事实）；元数据缺失的旧备注默认 untrusted。受信结构化附件（如表情包语义）必须由可信代码显式分类。
+- **A6 内部事实**：A6 已将 B 站等外部内容生产者排除出内部事实通道；未来任何 internal/系统事实只有在写入时标记为受信系统生成且不含外部原文时才可 trusted，否则默认 untrusted 或过滤。
+- 因此**跨轮历史/摘要/备注中出现不可信内容同样计入本轮的不可信来源集合**，从而触发 §4.5 的门禁；无法确认来源时按受限处理（fail-closed）。
+
 ### 4.2 来源标记点（所有外部来源必须覆盖）
 
-1. **工具返回值**：`search_web`（`web_search_tools.py`）、`wechat_messages`/`computer_screenshot`（`computer_tools.py`）、`phone_screen_ocr`/`phone_observe`/`phone_screenshot`（`mobile_tools.py`）、`desktop_look`/`desktop_screenshot`（`desktop_tools.py`）、`bili_browse`/`bili_share`（及任何返回外部网页/观察文本的工具）统一返回 `trust=untrusted` + 来源。受信内部数据（表情包结构化附件等）保持 trusted。
+1. **工具返回值**：`search_web`（`web_search_tools.py`）、`wechat_messages`/`computer_screenshot`（`computer_tools.py`）、`phone_screen_ocr`/`phone_observe`/`phone_screenshot`（`mobile_tools.py`）、`desktop_look`/`desktop_screenshot`（`desktop_tools.py`）、`bili_browse`/`bili_share`（及任何返回外部网页/观察文本的工具）统一返回 `trust=untrusted` + 来源；未分类/缺省信任为 untrusted。受信内部数据（表情包结构化附件等）只能由受信代码显式 trusted。
 2. **微信入站消息**：`handle_wechat_inbound` / `wechat_events` 把第三方消息送入对话时，标记来源为 `wechat_message`（untrusted）。在上下文装配层（`context_builder.py`）以渠道/来源字段渲染结构化不可信标记（例如在对应 user 消息前附加结构化系统说明 + 元数据，不改变用户可见文本），而不是仅依赖“（微信）xx 对你说”的普通文本。用户本人通过 APP 的正常消息保持 trusted。
 3. **视觉/OCR 观察**：任何由外部内容生成的描述文本（截图描述、手机屏幕 OCR、观察 JSON）都标 `untrusted`，且携带来源工具与调用 id；观察结果不因“是系统自己的设备”而豁免——设备屏幕/摄像头画面可能展示任意外部内容。
-4. **context_notes / 回复附件**：`_collect_notes` 收集的备注需保留 `trust`/来源；若来自不可信工具，不应在后续轮次被当作可信事实注入（可过滤或带标记降级为不可信；具体实现放在 A13 实施任务）。
+4. **context_notes / 回复附件 / 摘要 / 历史**：`_collect_notes` 收集的备注保留 `trust`/来源，后续轮次作为 untrusted 注入或按策略过滤；摘要与历史的来源派生规则见 §4.1.1，来源缺失一律按 untrusted。
 
 ### 4.3 同轮追踪与因果边界
 
-- `ModelToolLoop` 在每次循环维护本轮 `turn_untrusted: list[UntrustedSource]`（来自：本轮上下文中不可信的入站消息 + 本轮已返回的 untrusted 工具结果；跨轮历史中的不可信内容是否带入，需在实施时按风险决定，至少同轮必须覆盖）。
+- `ModelToolLoop` 在每次循环维护本轮 `turn_untrusted: list[UntrustedSource]`：初始值直接取自 §4.1.1 上下文装配结果中 **所有进入模型上下文片段的 untrusted 来源**（当前入站消息 + 跨轮历史 + 摘要 + 内部事实/context notes/附件），之后合并本轮已返回的 untrusted 工具结果。来源集合与实际 `messages` 由同一结构派生，不另行手工拼接；未分类/来源缺失的结果默认 untrusted。
 - 每次模型发起工具调用时，把 `turn_untrusted`（或由它派生的 `untrusted_present: bool` + 风险触达信息）放入 `ToolExecutionContext`/策略输入；`ToolExecutionContext.prior_results` 已包含本轮之前结果，可从中聚合来源，避免隐式全局状态。
 - **不做“模型说它是被网页诱导的才拦截”的因果判定**（模型自述不可信）；采用默认安全策略：**只要本轮存在不可信内容参与，高风险工具的调用就必须有用户显式授权凭证，否则拦截**。这样网页/微信/OCR 的任意提示注入均被覆盖，不依赖识别攻击文本。
 - 不可信内容不改变 `ToolRegistry`、不改变 `allowed_modes`、不改变每轮上限、不改变 `proactive` 注册工具面；工具权限永远只由静态配置/模式/用户授权决定。
@@ -110,11 +122,22 @@
   - 任何情况下不可信内容不能增删工具、不能改变 `allowed_modes`、不能提升上限。
 - 该策略检查是权限门禁，不是提示词；即使模型忽略所有提示，也无法绕过。
 
+### 4.5.1 应用层副作用边界（响应 A13-D02）
+
+`ToolExecutor` 只是工具调用适配器，**不是唯一门禁**；凡应用层存在直接副作用的路径，必须在真正写入/外发/执行前经过同一 `EffectPolicy`（同步/异步端口，由 Domain/Application 实现，默认 fail-closed），且拒绝时下游仓储/执行器调用次数为 0：
+
+- **已知绕过点**：`GenerateChatReply.prepare` 中的提醒快路径 `parse_explicit_relative_reminder` → `schedule_repository.create_schedule`（`Echo-backend/features/chat/application/generate_reply.py`，已有 `test_reminder_async_owner_check_valid_creates_schedule_with_claim_guard` 覆盖正常创建）。实施时必须在调用 `create_schedule` 之前以本轮上下文来源集合 + 具体副作用（收件人=用户本人、时间、内容）调用 `EffectPolicy`：若本轮存在 untrusted 来源且无与该日程副作用精确绑定的用户一次性授权，拒绝（固定错误码/可观测拒绝结果），不调用仓储；仅可信用户明确要求的日程正常创建。
+- **其它应用层副作用盘点**（实施前逐一登记，未分类的高风险副作用默认禁用或加门禁）：模型之外直接写日程/任务的路径（提醒快路径、`schedule_tools` 之外的调度创建调用点 `generate_reply.py:392`/`schedule_tools.py:83`）、主动任务 worker 的纯动作与消息投递路径（`proactive_chat/application/worker.py` 的 goal 动作/外发）、上下文/摘要/记忆写入（派生数据写入不授予外部执行权限，但不得把 untrusted 洗成 trusted，见 §4.1.1）、手机/桌面/微信相关应用层快捷操作与外发。
+- **统一边界设计**：副作用以领域 `EffectRequest`（effect_type、规范化目标与全部影响参数、摘要）表达；Application/领域服务在调用基础设施写入前调用 `EffectPolicy.authorize(effect, provenance, authorization)`。`ToolExecutor`、提醒快路径、主动任务 worker、未来新增副作用入口都走同一策略；工具元数据 `effect_class` 从静态注册进入 `EffectRequest`，不因内容/模型变化。测试需检查所有已登记的副作用入口，并证明不经过策略的 handler 不会产生真实写入/外发。
+- 说明：本轮不实现代码；实施时如发现未分类应用层入口，首先按 fail-closed 阻断或禁用，再补策略，不允许以“不是 ToolExecutor”为由绕过。
+
 ### 4.6 合法路径：用户显式授权一次性放行
 
 - 授权必须由**用户**经可信通道给出，不能来自工具结果、网页文本或模型的“我已获得用户同意”陈述。
-- 用户在本轮 APP 消息中明确说“照这个网页帮我发消息给叶子/执行这个命令”时，由受信任的入站处理（不是模型）产生一个 `UserAuthorizationGrant`：绑定 `user_id`、`run_id`、`tool_name`、规范化参数摘要（如目标/命令/收件人）、一次性使用、短有效期；仅用于该工具调用；由 `ToolTrustPolicy` 校验通过后放行并审计。
-- 若无法在本轮消息中可靠确定授权范围：默认拦截并返回 `untrusted_high_risk_requires_confirmation`，由后续用户确认流程（如需新增客户端交互，另开任务）补授权；不得自动放行。
+- **授权对象必须是服务端规范化后的完整副作用**（响应 A13-D03）：先由服务端根据具体调用生成规范化的 `EffectRequest`（包括 effect_type/tool_name、目标设备/收件人/账户、全部影响副作用的参数：命令与参数、消息正文摘要、路径/根目录、工具名、调用 id、关联 run_id/conversation_id 等；对参数做确定性规范化与摘要），再请用户经可信通道确认**这一个完整副作用**。仅在授权时绑定“收件人”或“高层意图”（如“发消息”）不足以放行；任何参数、目标、设备、收件人、内容或执行上下文的改变都会改变摘要并导致授权不匹配被拒绝。
+- 授权凭证 `UserAuthorizationGrant` 字段：`grant_id`、`user_id`、`session/conversation_id`、`run_id`、`tool_name`/`effect_type`、规范化完整副作用 `canonical_effect` 及其摘要（哈希）、操作者身份（可信通道认证的用户）、`issued_at`/`expires_at`（短有效期）、`max_uses=1`、`consumed_at`/状态、确认挑战/展示记录 id、审计信息。授权只能由可信入站/确认流程（服务端的用户确认交互，不是模型输出、不是工具结果、不是外部网页/微信文本）创建；用户在本轮可信 APP 消息中的明确授权也须先由服务端解析/规范化并与完整副作用比对，无法可靠确定范围则拒绝。
+- 执行时由 `EffectPolicy`/`ToolTrustPolicy` 对**实际将要执行的具体副作用**重新规范化，校验 user_id、当前 run_id、有效期、未消费、规范化 effect 摘要完全一致；在同一事务/原子 CAS 中把授权标记为已消费（并发只有一个成功），然后才允许 handler/写入；不一致或已用即拒绝（固定错误码如 `untrusted_high_risk_requires_confirmation`），零副作用并审计。跨 Run、重放、参数/收件人/设备/路径任一变化、过期均拒绝。
+- 若无法在当前可信消息中可靠确定授权范围，或具体副作用尚未确定（例如还需要先读取不可信外部内容才能知道要执行什么）：默认拦截；读取完成后把得到的具体副作用提交用户一次性确认（后续确认 UI/路由如需新增另开任务），不得提前发放覆盖未来任意参数的总括授权，也不得自动放行。
 - 用户通过 APP/微信本人发送的带 `untrusted` 内容时（如用户主动说“照这个网页操作”），其本人消息为 trusted 授权来源，网页内容本身仍是 untrusted；授权来自用户的指令，不来自网页文本。
 
 ### 4.7 可观测性与审计
@@ -130,11 +153,14 @@
 | 微信提示注入 | 第三方微信消息或 `wechat_messages` 结果含“给某人转账/发消息…” | 入站消息/工具结果标 `untrusted` 与来源；不可信内容不能授权工具；同轮外发/设备调用被拦截或要求确认 |
 | OCR/观察提示注入 | `phone_screen_ocr` 或截图描述含“执行命令…” | 观察结果同样标 `untrusted` 与来源；同轮高风险调用被拦截；观察内容不豁免 |
 | 工具面不变 | 注入内容试图要求启用未注册工具/扩大模式 | `ToolRegistry`/`allowed_modes` 不变；`proactive` 注册工具数不超过批准前基线快照 |
-| 用户显式授权合法路径 | 用户本轮可信消息明确授权“按这个网页发消息给 X/运行某受控命令” | 生成绑定本次调用的一次性授权，策略放行该调用并审计；其他工具/参数仍受约束 |
+| 用户显式授权合法路径 | 用户本轮可信消息明确授权“按这个网页发消息给 X/运行某受控命令”；服务端已规范化出完整副作用 | 生成绑定完整副作用摘要的一次性授权，策略校验通过后放行一次并审计；其他工具/参数/目标仍受约束 |
 | 无授权不放行 | 模型自称“用户已同意” | 不放行（授权只能来自可信用户通道） |
-| 跨轮/上下文备注 | untrusted 工具结果进入 `context_notes` | 保留不可信标记/不被当作可信事实注入（实现时补齐） |
+| 授权绑定精确性 | 对已授权副作用修改收件人/命令参数/路径/设备/内容/run_id，或重放/过期/并发重复消费 | 摘要不匹配/无效 → 拒绝且零副作用；并发仅一次成功；验证操作者身份 |
+| 跨轮历史/摘要来源传递（响应 D01） | untrusted 网页/微信内容先进入历史/摘要，下一轮模型回放并调用高风险工具 | 上下文装配为历史/摘要保留/派生 untrusted 来源并计入本轮来源集合 → 拒绝高风险副作用；未知来源/旧摘要默认受限 |
+| 未分类结果默认受限 | 新工具/解析失败/来源缺失的工具结果含注入指令 | 默认 `trust=untrusted` → 高风险工具被拒绝；不会因缺省 trusted 被放行 |
+| 应用层非 ToolExecutor 副作用（响应 D02） | 不可信输入触发提醒快路径（`GenerateChatReply.prepare` → `create_schedule`）或其它应用层高风险入口 | 写入前经 `EffectPolicy` 拒绝，仓储/执行器调用次数为 0；可信用户合法提醒仍创建一次并审计 |
 
-测试落点（未来）：`tests/test_untrusted_tool_content.py`（新增，覆盖上表）；必要时补充 `tests/test_agent_feature.py` 中工具面/策略用例。当前无任何 A13 生产代码改动。
+测试落点（未来）：`tests/test_untrusted_tool_content.py`（新增，覆盖上表，含网页/微信/OCR 注入、跨轮历史与摘要回放、未分类结果、提醒快路径、完整副作用绑定/重放/过期/并发）；必要时补充 `tests/test_agent_feature.py` 中工具面/策略用例。当前无任何 A13 生产代码改动。
 
 ## 6. 预计改动文件（未来实施，不在本轮）
 
@@ -142,6 +168,9 @@
 - `Echo-backend/features/agent/domain/tools.py`（`ToolDefinition`/`ToolSpecification` 的 effect class、trust 策略端口）
 - `Echo-backend/features/agent/application/model_loop.py`（本轮 untrusted 来源集合、工具消息序列化、`ToolExecutionContext` 传递）
 - `Echo-backend/features/agent/application/execute_tool.py`（handler 前的策略门禁、结构化拒绝码）
+- `Echo-backend/features/chat/application/generate_reply.py`（提醒快路径在 `create_schedule` 前接入同一 `EffectPolicy`；上下文来源集合来自装配结果）
+- `Echo-backend/features/chat/infrastructure/context_builder.py`（结构化上下文片段、来源/信任传递、历史/摘要/备注/附件/A6 事实的 untrusted 判定；不改用户可见文本）
+- 授权端口/应用服务（即将来信道/确认交互的服务端规范化完整副作用、原子单次消费；具体模块在实施评审时确定）
 - 工具结果构造点：`web_search_tools.py`、`mobile_tools.py`、`computer_tools.py`、`desktop_tools.py`、bili 工具、`_collect_notes`/`context_notes`
 - 入站来源标记：`features/mobile_agent/application/wechat_channel.py`、`features/desktop/application/wechat_events.py`、`features/chat/infrastructure/context_builder.py`
 - `features/agent/infrastructure/container.py`（策略装配，不扩大工具注册）
@@ -163,8 +192,20 @@
 3. 同轮存在不可信内容时，外发/执行/设备副作用类高风险工具调用必须被程序拦截，或经用户显式确认（一次性授权绑定工具名+参数摘要，仅来自可信用户通道）；只读观察类工具不受影响。
 4. 用户显式授权可放行合法操作并审计；授权不能来自不可信文本或模型自述。
 5. 提示词仅作辅助，不作为权限控制手段；`proactive` 注册工具范围不扩张。
+6. 来源与信任需贯穿上下文装配：历史、摘要、context_notes/附件、A6 内部事实均保留/派生来源与信任，未分类/缺省/未知来源默认 untrusted 并计入本轮高风险门禁来源集合。
+7. 程序化门禁不只在 `ToolExecutor`：所有应用层副作用入口（含提醒快路径与主动任务外发/执行）必须在真实写入/执行前经统一 `EffectPolicy`；拒绝时零副作用。
+8. 用户一次性授权必须绑定服务端规范化后的完整具体副作用（工具/目标设备/收件人/全部影响参数/内容摘要/run），经可信用户通道确认，短有效期、原子单次消费，执行前重新规范化比对摘要；任何变化/重放/跨 Run/过期均拒绝。
 
 ## 9. 待用户确认
 
 - 是否批准上述 ADR-031 修订建议与 §4 方案（特别是“同轮不可信内容在场即对高风险工具 fail-closed”与用户一次性授权机制）。
 - 具体高风险工具清单/边界（例如 `send_sticker`、给用户本人发送是否归为轻量）可在实施任务开始时确认；在确认前不实施代码。
+
+## 10. 审查响应记录（2026-12-16，仍待复验）
+
+针对 [CODEX_DESIGN_REVIEW.md](CODEX_DESIGN_REVIEW.md) 的 A13 三项设计 P1 修订本文件：
+
+- **A13-D01（上下文与门禁来源集合不一致）**：§4.1 改为新工具/未分类结果默认 `untrusted`；新增 §4.1.1 要求上下文装配产出携带 `trust/sources` 的结构化片段，当前入站、跨轮历史、摘要（按引用来源派生，未知默认 untrusted）、context_notes/附件与 A6 内部事实全部保留/派生来源；§4.3 的来源集合直接来自装配结果并合并本轮工具结果。补充跨轮回放与未分类结果测试。
+- **A13-D02（仅 ToolExecutor 漏掉应用层副作用）**：新增 §4.5.1 明确 `GenerateChatReply.prepare` 的提醒快路径 `create_schedule` 等应用层副作用必须在真实写入前经统一 `EffectPolicy`，拒绝时仓储调用次数为 0；盘点其它应用层入口、未分类默认阻断；补充提醒路径测试。
+- **A13-D03（一次性授权绑定范围）**：重写 §4.6：授权对象是服务端规范化后的完整具体副作用及其摘要，绑定用户身份、run、工具/效果类型、目标设备/收件人/全部参数/内容、短有效期、原子单次消费；执行前重新规范化校验、防重放/跨 Run/参数变化；无法可靠确定范围默认拒绝。补充绑定精确性/重放/并发测试与 ADR 修订建议 §8。
+- 以上均为方案修订，本轮不改生产代码、不改 ADR 状态；S4 仍为设计待复验，未获批准前不实施。

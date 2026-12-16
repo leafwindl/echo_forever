@@ -53,7 +53,8 @@ def _allowed_source_ids(
     """本次允许引用的来源 ID。
 
     新引用必须来自本次候选；旧摘要里已有的引用要先确认消息仍存在、
-    属于当前账号和会话，否则别的账号或已删除的消息会被带进新摘要。
+    属于当前账号和会话且不是 internal，否则别的账号、已删除消息或
+    内部留痕会被带进新摘要。
     """
     candidates = {
         str(message.get("stable_message_id") or "")
@@ -121,6 +122,7 @@ async def maybe_update_conversation_summary(user_id: str, conversation_id: str) 
         user_id,
         conversation_id,
         after_message_id=summary_message_id,
+        exclude_internal=True,
     )
 
     trigger_messages = max(settings.conversation_summary_trigger_messages, 1)
@@ -150,7 +152,16 @@ async def maybe_update_conversation_summary(user_id: str, conversation_id: str) 
     if not messages_to_summarize:
         return False
 
-    messages = _build_summary_messages(existing_summary, messages_to_summarize)
+    # 先确定本次允许引用的来源，并把旧摘要里 internal/失效来源的条目清掉，
+    # 避免旧内部事实随“已有摘要”再次进入摘要模型请求。
+    allowed_ids = _allowed_source_ids(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        existing_summary=existing_summary,
+        messages_to_summarize=messages_to_summarize,
+    )
+    cleaned_existing_summary = _sanitize_summary(existing_summary, allowed_ids)
+    messages = _build_summary_messages(cleaned_existing_summary, messages_to_summarize)
     llm_provider = get_llm_provider()
     updated_summary = (
         await llm_provider.chat_completion(
@@ -166,12 +177,6 @@ async def maybe_update_conversation_summary(user_id: str, conversation_id: str) 
         )
         return False
 
-    allowed_ids = _allowed_source_ids(
-        user_id=user_id,
-        conversation_id=conversation_id,
-        existing_summary=existing_summary,
-        messages_to_summarize=messages_to_summarize,
-    )
     sanitized_summary = _sanitize_summary(updated_summary, allowed_ids)
     if not sanitized_summary:
         logger.warning(

@@ -136,9 +136,16 @@ INTERNAL_CONTEXT_NOTES_GUIDANCE = (
 
 
 def _render_internal_context_notes(notes: list[dict[str, str]]) -> str:
-    """把内部动作留痕渲染成独立的系统事实块，不混入对话历史。"""
+    """把可信内部动作留痕渲染成独立系统事实块，不混入对话历史。
+
+    已知外部来源（如 bili_worker 的 B 站候选）不进入 system 消息：
+    读取端已在 SQL 中过滤，这里再做一次来源校验防止绕过。
+    """
     lines: list[str] = []
     for note in notes:
+        producer = str(note.get("producer") or "").strip()
+        if producer in postgres_repositories.EXTERNAL_CONTEXT_NOTE_PRODUCERS:
+            continue
         content = str(note.get("content") or "").strip()
         if not content:
             continue

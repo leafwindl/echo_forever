@@ -1,16 +1,17 @@
 # A6 实施报告：模型历史默认排除 `visibility='internal'`
 
-日期：2026-12-15  
-依据：《Echo A6 + A12/S3 + A13/S4 开发任务书 V1.0》、《Echo 后端架构与代码规范 v2.1.3》§6.4、《Echo 后端架构演进路线图 v2.1.3》A6。  
-基线：`feat/gateway-v1-conversation-channel` 的 A2+A3 验收提交 `c57c0f5e40fa6cd0b10b7d126908f471d223d038`；开发分支 `feat/echo-a6-a12-a13-hardening`。  
+日期：2026-12-15（2026-12-16 v2：响应 Codex 独立审查 [CODEX_REVIEW_A6.md](CODEX_REVIEW_A6.md) 的 A6-01/A6-02 两项 P1，见 §2.5、§2.6）
+依据：《Echo A6 + A12/S3 + A13/S4 开发任务书 V1.0》、《Echo 后端架构与代码规范 v2.1.3》§6.4、《Echo 后端架构演进路线图 v2.1.3》A6。
+基线：`feat/gateway-v1-conversation-channel` 的 A2+A3 验收提交 `c57c0f5e40fa6cd0b10b7d126908f471d223d038`；开发分支 `feat/echo-a6-a12-a13-hardening`。
 范围：**只实现 A6**。A12、A13 仅完成现状审查、方案与可行性验证文档，未修改其生产代码，未将 ADR-031/ADR-038 标为已批准；未改动 A1/A2/A3/A4 已验收实现；未连接生产库、未部署迁移、未 Push、未合并 main。
 
 ## 1. 结论摘要
 
-- **A6 已实现**：`get_history` 两个 SQL 分支（有/无 `conversation_id`）都在 `LIMIT` 之前过滤 `visibility <> 'internal'`；`main_chat`、`wechat_history`、`device_history` 照常进入模型历史；内部记录不被删除，其它读取者行为不变。
-- **内部事实不丢失**：新增 `get_internal_context_notes` 作为独立只读通道，只读取 `visibility='internal'` 的未删除记录，由 `build_chat_context` 渲染为独立的 `system` 事实块（明确声明不是 Echo 对用户说过的话、不得当作历史对话复述），不混入 `history`。
+- **A6 已实现（v2 修复后）**：`get_history` 两个 SQL 分支（有/无 `conversation_id`）都在 `LIMIT` 之前过滤 `visibility <> 'internal'`；`main_chat`、`wechat_history`、`device_history` 照常进入模型历史；内部记录不被删除，其它读取者按各自契约读取。
+- **A6-01 已修复（摘要路径）**：`maybe_update_conversation_summary` 读取摘要候选时使用 `get_conversation_messages(..., exclude_internal=True)`；旧摘要引用的消息 id 经 `_allowed_source_ids` → `filter_owned_message_ids`（SQL 增加 `AND visibility <> 'internal'`）校验；在把旧摘要送入摘要模型前同样用 `_sanitize_summary` 过滤（不再仅过滤模型输出），因此新摘要候选与旧摘要来源都不会包含 internal 留痕。
+- **A6-02 已修复（内部事实通道不混入外部内容）**：`get_internal_context_notes` 只返回**受信系统生产者**（`producer NOT IN ('bili_worker')`）的 internal 记录，并在 SQL 与渲染层双重排除外部来源生产者（`EXTERNAL_CONTEXT_NOTE_PRODUCERS = {"bili_worker"}`）；B 站候选等外部标题不再进入 `system` 消息。记录原文仍保留在 DB（`visibility='internal'`），B 站回复/用户可见文本与来源附件不受影响；内部通道仍是独立 `system` 事实块，明确声明不是 Echo 对用户说过的话、不混入 `history`。
 - **数据库迁移**：无。**客户端**：无。**部署配置**：无新增。
-- **测试**：新增 `Echo-backend/tests/test_internal_history_isolation.py` 共 12 例（含隔离 PostgreSQL 集成测试）。定向 `12 passed`；相关回归 6 个文件 + 本文件共 7 个文件 `146 passed`；全量后端测试结果见 §5。
+- **测试**：`Echo-backend/tests/test_internal_history_isolation.py` 共 13 例（新增 PG 摘要回归；含隔离 PostgreSQL 集成测试）。v2 定向 3 文件 `35 passed`（隔离 + 既有摘要测试 `test_conversation_summary.py`/`test_summary_sources.py`）；全量后端测试结果见 §5。
 - **状态**：A6 实现与本地测试 **PASS**；等待 Codex 独立代码审查，PASS 后由 DeepSeek Push；A12/A13 仍为“待用户确认（ADR-038/ADR-031）”，未实施。
 
 ## 2. 实现
@@ -29,19 +30,19 @@
 
 文件：`Echo-backend/features/chat/infrastructure/postgres_repositories.py`
 
-新增 `get_internal_context_notes(user_id, conversation_id, *, after_message_id=0, before_message_id=None, limit=5, timezone_name="UTC") -> list[dict[str, str]]`（约 732 行）：
+新增 `get_internal_context_notes(user_id, conversation_id, *, after_message_id=0, before_message_id=None, limit=5, timezone_name="UTC") -> list[dict[str, str]]`（约 732 行；v2 增加 `producer` 排除外部来源）：
 
 - 只读取 `visibility = 'internal'`、`status = 'active'`、匹配 `user_id` 与 `conversation_id` 的记录；
 - 接受与历史相同的 `after_message_id` / `before_message_id` 边界（使用摘要后的范围）；
 - 倒序取最近 `limit`（默认 5）条后反转成时间升序；空 `conversation_id` 直接返回 `[]`，不查询；
-- 每条内容截断到 1200 字，返回 `{"content": ..., "local_time": ISO 时间}`；时区与历史一致，无效时区回退 UTC；
+- 只读取受信系统生产者：`AND COALESCE(producer, '') <> ALL(%s::text[])`，排除 `EXTERNAL_CONTEXT_NOTE_PRODUCERS`（当前 `{"bili_worker"}`）；返回 `{"content": ..., "local_time": ISO 时间, "producer": ...}`；内容截断到 1200 字，时区与历史一致，无效时区回退 UTC；
 - 不修改/不删除任何 DB 行，不改表结构。
 
 ### 2.3 上下文装配为独立 system 事实块
 
 文件：`Echo-backend/features/chat/infrastructure/context_builder.py`
 
-- 新增 `INTERNAL_CONTEXT_NOTES_GUIDANCE` 与 `_render_internal_context_notes(notes)`（约 131-149 行）：渲染为独立事实块，前缀声明“以下是本会话的内部动作留痕，只作为系统事实帮助理解背景：它们不是 Echo 对用户发送或说过的话，不要当作历史对话复述，也不要向用户声称已经发送或告知过这些内容。”
+- 新增 `INTERNAL_CONTEXT_NOTES_GUIDANCE` 与 `_render_internal_context_notes(notes)`：渲染为独立事实块，前缀声明“以下是本会话的内部动作留痕，只作为系统事实帮助理解背景：它们不是 Echo 对用户发送或说过的话，不要当作历史对话复述，也不要向用户声称已经发送或告知过这些内容。”v2 在渲染层再次跳过 `producer in EXTERNAL_CONTEXT_NOTE_PRODUCERS` 的条目，保证即使调用方直接传入外部留痕也不会进入固定系统指引块。
 - `build_chat_context`（约 347 行起）在 `unknown_speaker or not memory_enabled or not conversation_id` 时不读取内部事实；否则以与 `get_history` 相同的摘要/时间边界读取内部记录（401-411 行）。
 - 内部事实以单独 `{"role": "system", "content": internal_context}` 消息追加在历史消息之前（564-567 行附近），**不进入 `history` 列表**；`history_times`、token 裁剪、助理锚点等按历史列表计算的逻辑不受内部记录影响。
 - 调用链变化：`GenerateChatReply` → `context_provider.build_chat_context` → `get_history`（排除 internal） + `get_internal_context_notes`（独立通道）→ 模型消息：`system` 事实块（若有内部留痕）→ 可见对话历史 → 当前轮用户消息。
@@ -58,13 +59,30 @@
 
 未修改：所有 A1/A2/A3/A4 已验收代码与测试、其它工具/权限实现、ADR 文件、客户端。
 
+### 2.5 A6-01 修复：摘要候选与旧摘要来源都不再包含 internal
+
+文件：`Echo-backend/features/chat/infrastructure/conversation_summary.py`、`Echo-backend/features/chat/infrastructure/postgres_repositories.py`
+
+- `maybe_update_conversation_summary`：读取候选消息改为 `get_conversation_messages(user_id, conversation_id, after_message_id=summary_message_id, exclude_internal=True)`；`_allowed_source_ids` 校验旧摘要引用和候选来源时使用的 `filter_owned_message_ids` SQL 增加 `AND visibility <> 'internal'`，旧摘要中引用 internal 行的来源校验不通过。
+- 在调用摘要模型前，先计算 `allowed_ids = _allowed_source_ids(user_id, conversation_id, existing_summary, rows)`，并使用 `_sanitize_summary(existing_summary, allowed_ids)` 清洗旧摘要后再拼入提示；模型输出的清洗逻辑保持使用同一 `allowed_ids`。因此旧摘要若包含历史遗留的 internal 内容/引用，摘要模型不会再看到，落库的新摘要也只会保留允许的可见来源引用。
+- `get_conversation_messages` 增加 keyword-only 参数 `exclude_internal: bool = False`（默认行为保持兼容：管理/其它读取者可继续读 internal）；只有摘要路径显式传 `True`。未改表结构，无迁移。
+- 新增 PG 回归 `test_summary_candidates_and_existing_summary_exclude_internal_sources`：构造可见消息、internal 消息与引用两者的旧摘要，验证传给摘要模型的提示不含旧 internal 内容/ID、候选只含可见消息、新摘要只保留可见引用、internal 原始行仍在 DB。
+
+### 2.6 A6-02 修复：外部来源留痕不进入 system 事实块
+
+文件：`Echo-backend/features/chat/infrastructure/postgres_repositories.py`、`Echo-backend/features/chat/infrastructure/context_builder.py`
+
+- `EXTERNAL_CONTEXT_NOTE_PRODUCERS = frozenset({"bili_worker"})`：明确标记会产生外部网页/候选文本的 internal 生产者。`get_internal_context_notes` 在 SQL 中排除这些生产者，`_render_internal_context_notes` 在渲染层再次跳过，保证 system 事实块只包含受信系统留痕（如 `presence` 纯动作 L0）。
+- B 站候选等外部标题不再经内部事实通道进入 `system` 消息；原始 internal 记录不被删除，B 站 worker 的用户可见回复、`context_notes` 渠道与对话历史行为未改。
+- 新增/更新测试：`test_render_helper_skips_external_source_producers` 直接给渲染器传入 `bili_worker` 与外部的候选标题，断言输出不含外部正文；`test_context_builder_puts_internal_notes_in_system_channel_not_history` 注入 `bili_worker` 留痕后断言所有上下文 `messages` 均不含外部候选/标题；独立通道查询测试与 PG 测试也验证 SQL 排除逻辑。
+
 ## 3. 设计取舍与边界
 
 - **为什么用独立通道而不是删除/忽略内部记录**：内部留痕（B 站候选列表、主动任务纯动作 L0）仍可能在后续需要被模型了解为“系统事实”，直接丢弃会丢信息；但以 `assistant` 历史消息出现会让模型把它当成自己说过的话。因此保留记录原文（DB 不删），只把“模型对话历史”的语义修正为排除 internal，并用明确的系统事实块分隔。
-- **不是安全信任边界**：内部系统事实块仍由 Echo 自身写入（`producer` 为 `bili_worker`/`presence`），不对外部网页/微信内容背书；A13 的不可信标记是独立问题（见 [A13_UNTRUSTED_CONTENT_DESIGN.md](A13_UNTRUSTED_CONTENT_DESIGN.md)），本次未对内部事实块作外部来源内容注入。
+- **不是安全信任边界**：经 v2 修复后内部系统事实块只保留受信系统生产者（如 `presence`）；`bili_worker` 的外部候选文本已从该通道排除，避免外部内容进入 `system` 消息。但内部事实块仍不是通用的外部内容信任边界，A13 的不可信标记是独立问题（见 [A13_UNTRUSTED_CONTENT_DESIGN.md](A13_UNTRUSTED_CONTENT_DESIGN.md)）。
 - **其它消费者**：`get_conversation_messages`、`get_message_by_id`、`list_recent_assistant_contents` 继续可读取 internal 记录（保留现有接口契约，供管理/摘要/后续通道使用）；`list_messages_page` 仍只读 `main_chat`（既有行为）。
 
-## 4. 新增测试及目的（12 例）
+## 4. 新增测试及目的（13 例）
 
 文件：`Echo-backend/tests/test_internal_history_isolation.py`
 
@@ -74,23 +92,25 @@
 | `HistoryVisibilityTests.test_history_excludes_internal_before_limit_with_conversation` | 有 `conversation_id` 分支：同上，internal 不占 LIMIT 名额 |
 | `HistoryVisibilityTests.test_channel_cursor_and_status_filters_stay_intact` | 渠道过滤、游标、删除状态、`main_chat`/`wechat_history` 可见性不变 |
 | `HistoryVisibilityTests.test_attachments_only_loaded_for_visible_rows` | 附件只装配到可见行，不落在 internal 行上 |
-| `InternalContextNotesReaderTests.test_only_internal_records_are_returned_in_ascending_order` | 独立通道只返回 internal、升序、带本地时间 |
+| `InternalContextNotesReaderTests.test_only_internal_records_are_returned_in_ascending_order` | 独立通道只返回受信系统生产者的 internal、升序、带本地时间（外部 `bili_worker` 留痕不返回） |
 | `InternalContextNotesReaderTests.test_limit_and_cursors_apply_to_internal_records` | 独立通道 limit 与游标边界正确 |
 | `InternalContextNotesReaderTests.test_empty_conversation_id_skips_query` | 空 conversation_id 不查询 |
 | `InternalContextRenderingTests.test_render_helper_empty_inputs` | 无内部事实时不产生空系统块 |
 | `InternalContextRenderingTests.test_render_helper_marks_facts_as_non_dialogue` | 渲染明确声明非对话、非 Echo 说过的话 |
-| `BuildContextInternalChannelTests.test_context_builder_puts_internal_notes_in_system_channel_not_history` | 装配后 internal 只出现在 system 事实块、不在 history 消息列表；可见历史正常 |
+| `InternalContextRenderingTests.test_render_helper_skips_external_source_producers` | 渲染层跳过 `bili_worker` 外部来源留痕，外部候选标题不出现在输出 |
+| `BuildContextInternalChannelTests.test_context_builder_puts_internal_notes_in_system_channel_not_history` | 装配后受信 internal 只出现在 system 事实块、不在 history 消息列表；外部来源 internal 不进入任何上下文消息；可见历史正常 |
 | `BuildContextInternalChannelTests.test_context_builder_skips_internal_notes_when_memory_disabled` | 记忆关闭/未知说话者时不注入内部事实 |
 | `InternalHistoryPostgresTests.test_internal_notes_are_isolated_from_history_and_preserved_in_database` | 隔离 PostgreSQL：写入 main/wechat/internal 后，`get_history` 无 internal（含 limit=2 与无 conversation_id 分支）；独立通道可取；DB internal 行仍存在且 active；其它读取者仍可读 |
+| `InternalHistoryPostgresTests.test_summary_candidates_and_existing_summary_exclude_internal_sources` | 隔离 PostgreSQL：摘要候选（`exclude_internal=True`）、旧摘要来源校验、摘要模型提示与落库摘要均排除 internal；internal 原始行保留；`filter_owned_message_ids` 排除 internal |
 
 测试使用隔离 PostgreSQL 的既有模式：仅当设置 `ECHO_A1_TEST_DATABASE_URL` 且库名以 `echo_a1_test`/`a1_test` 开头时运行，每个用例建临时库后 `DROP DATABASE ... WITH (FORCE)`；未设置环境变量时用例 skip（不掩盖为通过）。
 
 ## 5. 测试结果
 
-- 定向：`pytest Echo-backend/tests/test_internal_history_isolation.py -q`（带 `ECHO_A1_TEST_DATABASE_URL=postgresql://echo:a1_test_password@127.0.0.1:55433/echo_a1_test`）→ **12 passed in 5.62s**。
-- 相关回归（带同一环境变量）：`test_chat_feature.py`、`test_async_chat_feature.py`、`test_proactive_chat_feature.py`、`test_a1_chat_fencing.py`、`test_postgres_schema.py`、`test_cross_channel_history.py` → **146 passed in 50.88s**（0 failed）。
+- v2 定向（带 `ECHO_A1_TEST_DATABASE_URL=postgresql://echo:a1_test_password@127.0.0.1:55433/echo_a1_test`）：`test_internal_history_isolation.py`、`test_conversation_summary.py`、`test_summary_sources.py` → **35 passed in 11.57s**。
+- v2 相关回归（同一环境，`test_internal_history_isolation.py`、`test_conversation_summary.py`、`test_summary_sources.py`、`test_chat_feature.py`、`test_async_chat_feature.py`、`test_proactive_chat_feature.py`、`test_a1_chat_fencing.py`、`test_postgres_schema.py`、`test_cross_channel_history.py`，9 文件）→ **181 passed in 90.82s**，0 failed。
 - 架构检查：`python -B scripts/check_architecture.py`（仓库根目录）→ **Architecture check passed**。
-- 全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL`，隔离 PostgreSQL `echo-a1-pg`）：`920 passed, 43 skipped, 27 warnings in 263.40s`，**0 failed**（skip 为 35 项 A4 DB 环境变量 + 8 项 speaker_lab 实验室库，与基线一致）。
+- v2 全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL`，隔离 PostgreSQL `echo-a1-pg`）：**922 passed, 43 skipped, 27 warnings in 388.99s**，0 failed（35 项 A4 DB 环境变量 `ECHO_A4_TEST_DATABASE_URL` 未设置 skip + 8 项 speaker_lab 实验室库 skip，与基线一致）。
 - 未执行：真实微信桥/APP SSE 设备验收、生产库验证；不影响 A6 代码逻辑，如实记录。
 
 ## 6. 数据库迁移、客户端、部署
@@ -110,7 +130,7 @@
 
 ## 8. 状态
 
-- A6 实现：**PASS（本地实现 + 测试）；等待 Codex 独立审查**。
+- A6 实现：**v2 修复完成（A6-01/A6-02），本地定向与相关回归通过；等待 Codex 复验，不自行标 PASS**。
 - A12：**方案完成、部分实测（AppContainer 文件隔离可行性 PASS 基础项；其余 NOT VERIFIED）；待用户确认 ADR-038，未实施**。
 - A13：**方案完成；待用户确认 ADR-031，未实施**。
 - 提交：A6 独立 Git 提交（见实施记录/最终回复）；未 Push。

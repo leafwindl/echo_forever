@@ -727,6 +727,9 @@ def get_history(
 
 INTERNAL_CONTEXT_NOTE_LIMIT = 5
 INTERNAL_CONTEXT_NOTE_MAX_CHARS = 1200
+# A6-02：已知由外部数据填充的内部留痕（如 B 站候选）在独立不可信数据通道
+# 落地前不进入 system 事实通道；记录本身保留在数据库，不影响审计与来源追溯。
+EXTERNAL_CONTEXT_NOTE_PRODUCERS = frozenset({"bili_worker"})
 
 
 def get_internal_context_notes(
@@ -738,10 +741,12 @@ def get_internal_context_notes(
     limit: int = INTERNAL_CONTEXT_NOTE_LIMIT,
     timezone_name: str = "UTC",
 ) -> list[dict[str, str]]:
-    """读取内部动作留痕，供上下文装配走独立系统事实通道。
+    """读取可信的内部动作留痕，供上下文装配走独立系统事实通道。
 
     只读 visibility='internal' 的未删除记录，按时间升序返回；get_history
     默认排除这些记录，它们不得冒充 Echo 对用户说过的历史消息。
+    producer 属于外部数据来源时（如 bili_worker 的 B 站候选）在此过滤，
+    不进入 system 消息；待 A13 独立不可信数据通道落地后再按来源注入。
     """
     clean_conversation_id = (conversation_id or "").strip()
     if not clean_conversation_id:
@@ -750,11 +755,12 @@ def get_internal_context_notes(
     params: list[object] = [user_id, clean_conversation_id, after_message_id]
     if before_message_id is not None:
         params.append(before_message_id)
+    params.append(sorted(EXTERNAL_CONTEXT_NOTE_PRODUCERS))
     params.append(max(1, int(limit)))
     with get_connection() as conn, conn.cursor() as cursor:
         cursor.execute(
             f"""
-            SELECT content, created_at
+            SELECT content, producer, created_at
             FROM chat_messages
             WHERE user_id = %s
               AND conversation_id = %s
@@ -762,6 +768,7 @@ def get_internal_context_notes(
               {before_clause}
               AND status = 'active'
               AND visibility = 'internal'
+              AND producer <> ALL(%s::text[])
             ORDER BY id DESC
             LIMIT %s
             """,
@@ -784,6 +791,7 @@ def get_internal_context_notes(
         notes.append(
             {
                 "content": content[:INTERNAL_CONTEXT_NOTE_MAX_CHARS],
+                "producer": str(row["producer"] or ""),
                 "local_time": created_at.astimezone(zone).isoformat(timespec="seconds"),
             }
         )
@@ -926,7 +934,11 @@ def filter_owned_message_ids(
     conversation_id: str,
     message_ids: set[str],
 ) -> set[str]:
-    """返回仍存在且属于该账号、该会话的稳定消息 ID。"""
+    """返回仍存在、属于该账号/会话且可见的稳定消息 ID。
+
+    internal 记录不再是摘要的合法来源：旧摘要里的内部稳定 ID 不得被
+    再次带进新摘要，也不得把内部留痕当作用户/助手对话。
+    """
     clean_ids = [message_id for message_id in message_ids if message_id]
     if not clean_ids:
         return set()
@@ -937,6 +949,7 @@ def filter_owned_message_ids(
             WHERE user_id = %s
               AND conversation_id = %s
               AND message_id = ANY(%s)
+              AND visibility <> 'internal'
             """,
             (user_id, conversation_id, clean_ids),
         )
@@ -947,17 +960,25 @@ def get_conversation_messages(
     user_id: str,
     conversation_id: str,
     after_message_id: int = 0,
+    *,
+    exclude_internal: bool = False,
 ) -> list[dict[str, object]]:
+    """读取会话活跃消息（默认保持含 internal 的既有合同）。
+
+    摘要专用候选传入 exclude_internal=True，排除 visibility='internal'，
+    原始历史/其它消费者默认行为不变。
+    """
+    visibility_clause = "\n                  AND visibility <> 'internal'" if exclude_internal else ""
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT id, message_id, role, content, message_type, created_at
                 FROM chat_messages
                 WHERE user_id = %s
                   AND conversation_id = %s
                   AND id > %s
-                  AND status = 'active'
+                  AND status = 'active'{visibility_clause}
                 ORDER BY id ASC
                 """,
                 (user_id, conversation_id, after_message_id),

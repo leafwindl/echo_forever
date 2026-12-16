@@ -436,6 +436,16 @@
 - 全量后端测试结果（带 `ECHO_A1_TEST_DATABASE_URL`，隔离 PostgreSQL `echo-a1-pg`）：`920 passed, 43 skipped, 27 warnings in 263.40s`，0 failed（skip 为 35 项 A4 DB 环境变量 + 8 项 speaker_lab 实验室库，与基线一致）。
 - 未做：真实微信桥/APP SSE 设备验收、生产库验证；`ECHO_A4_TEST_DATABASE_URL` 未设置导致 35 项 A4 DB 相关测试照常 skip，speaker_lab 8 项 skip。
 
+### 7.7 Codex 审查反馈与 v2 修复（2026-12-16）
+
+- 审查结论：A6 **FAIL**（两项 P1：A6-01 摘要路径仍把 internal 留痕当助手历史；A6-02 B 站外部候选标题经 internal 事实通道进入 `system` 消息）；A12/A13 设计 FAIL/BLOCKED（A12-D01/D02、A13-D01/D02/D03），S3/S4 门槛仍未满足；A6 两项修复独立于 A13，可在本轮一次修完。审查提交 `85c04db` 未获准 Push；本轮不修改审查方文档、不改 ADR 状态、不实施 A12/A13。
+- **A6-01 修复**：`Echo-backend/features/chat/infrastructure/conversation_summary.py` 的 `maybe_update_conversation_summary` 读取摘要候选改为 `get_conversation_messages(user_id, conversation_id, after_message_id=..., exclude_internal=True)`；`allowed_ids = _allowed_source_ids(...)` 后先用 `_sanitize_summary(existing_summary, allowed_ids)` 清洗旧摘要再送入摘要模型（不只清洗输出）；`postgres_repositories.get_conversation_messages` 新增 keyword-only `exclude_internal=False`（默认兼容其它读取者/管理工具），`filter_owned_message_ids` 的 SQL 增加 `AND visibility <> 'internal'`，旧摘要引用 internal 的来源校验不通过。
+- **A6-02 修复**：`postgres_repositories.py` 定义 `EXTERNAL_CONTEXT_NOTE_PRODUCERS = frozenset({"bili_worker"})`；`get_internal_context_notes` SQL 增加 `AND COALESCE(producer, '') <> ALL(%s::text[])`，`context_builder.py::_render_internal_context_notes` 在渲染层再次跳过这些 producer；B 站候选等外部标题不再进入独立 `system` 事实块，internal 原文仍在 DB（可见用户回复/既有附件与其它读取者行为不变）；保留正常 `presence` 内部事实。
+- **A12 方案修订（仅文档）**：新增 §4.1.1 宿主执行入口全量分类与隔离绑定（桌面工具 `desktop_open_app`/`desktop_dsh_task`/`desktop_notepad_write` 与微信桥发送脚本均为宿主隔离执行环境、`computer_*` 为 Echo VM；`action → execution_target/isolation` 静态映射、节点部署身份与隔离 profile 声明核验、未分类/未核验 fail-closed、唯一 `HostIsolatedExecutor`、禁止直接 Popen/subprocess）；新增 §4.2.1 脚本新建与覆盖/删除区分（普通执行仅空隔离工作区、新建产物经受控提交服务 only-create、覆盖/删除需单独用户授权并绑定路径/操作/预期状态/内容摘要、锁内重验防 TOCTOU；ACL 等价方案须无害临时文件实测证明）。状态仍“方案修订完成、待复验、ADR-038 待用户确认”，11 项验收未验证。
+- **A13 方案修订（仅文档）**：`AgentToolResult` 默认 `trust=untrusted`；新增 §4.1.1 上下文装配结构化片段：当前轮、跨轮历史、摘要（按来源派生，无来源默认 untrusted）、context_notes/附件、A6 内部事实统一保留/派生来源；§4.3 来源集合来自同一装配结果并合并本轮工具结果；新增 §4.5.1 应用层副作用边界（`EffectPolicy` 覆盖 `GenerateChatReply.prepare` 提醒快路径 `create_schedule` 及其它应用层高风险入口，拒绝时仓储调用次数为 0）；重写 §4.6 一次性授权绑定服务端规范化完整具体副作用摘要（操作者/run/目标/参数/内容/短有效期/原子单次消费/执行前重验），补充跨轮回放、未分类结果、应用层提醒快路径、参数变化/重放/过期/并发等测试。状态仍“方案修订完成、待复验、ADR-031 待用户确认”，未实施。
+- **v2 测试**：`Echo-backend/tests/test_internal_history_isolation.py` 13 例（新增 `test_summary_candidates_and_existing_summary_exclude_internal_sources` PG 回归，更新渲染/装配/独立通道测试）；定向 3 文件（隔离 + `test_conversation_summary.py` + `test_summary_sources.py`）：`35 passed in 11.57s`；v2 相关回归（9 文件）：`181 passed in 90.82s`（0 failed）；`python -B scripts/check_architecture.py` → `Architecture check passed`。全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL` 隔离 PostgreSQL `echo-a1-pg`）：`922 passed, 43 skipped, 27 warnings in 388.99s`，0 failed（35 项 A4 DB 环境变量 + 8 项 speaker_lab skip，与基线一致）。
+- 本轮未 Push；4 个既有未跟踪项与 Codex 审查文档未触碰。
+
 ---
 
 *本记录只追加进度与决策，不修改已冻结的架构文档。*
