@@ -1,0 +1,36 @@
+# A12 / A13 技术债与 Follow-up 清单（2026-12-16）
+
+> 状态为提交 `c51b7eb` / `fa5bb45` 时点。螺旋原则下区分 Blocker 与后续项，但本表如实标注尚未实现的主流程要求。
+
+## P0（阻断 A12/A13 完整验收）
+
+1. **A12 命令执行与程序级命令策略缺失**：未实现受限 Command Worker，无法拒绝 `-EncodedCommand`、下载执行、别名/脚本绕过；需独立命令允许清单与参数策略。
+2. **A12 Desktop Interaction Worker 与旧入口收口缺失**：未实现白名单业务动作+目标窗口校验，`DesktopService`/`DesktopNodeHub`/旧节点直连/auto_approve 未接入同一授权或关闭。
+3. **A12 写入/提交服务缺失**：只读 Worker 之外无隔离工作区写、only-create 提交、覆盖/删除授权、TOCTOU 复检。
+4. **A13 真实用户可信确认入口缺失**：高危操作只能被门禁拒绝，合法用户无法完成授权放行；需接已认证通道+具体操作/目标/参数展示与确认。
+5. **A13 来源覆盖不全**：附件、OCR、语音转写、视频字幕、长期记忆、网页/工具结果的细粒度来源及记忆派生血缘未接，非工具入口未证明 fail-closed。
+6. **A13 统一 EffectPolicy 未覆盖所有应用层副作用**：仅提醒快路径接入；其它应用层写入/外发/设备操作需逐点审计。
+
+## P1（正确性/安全主流程补齐）
+
+7. 旧 Host 执行路径（`actions.py`/`dsh.py`/`desktop` 节点等）仍可绕过新 Broker；需逐入口收口或 feature flag 关闭。
+8. Broker→Worker 当前为每次新进程匿名管道 + 脚本内嵌签名，没有 Named Pipe/Loopback ACL IPC 与跨重启 nonce 持久防重放；需按 ADR-038 第 2 步验证合法/未授权/伪造/错目标/重启过期拒绝。
+9. grant 仅在单进程内存中且 `issue_grant` 依赖调用方传入 Principal；需接入真实认证会话提取身份，并考虑多进程部署的存储/撤销。
+10. Worker 脚本内嵌 `-EncodedCommand` 仅作为内部启动载体，需防止未来命令工具复用造成绕过；严格与模型可调用命令隔离。
+11. AppContainer staging 复制由宿主进程以用户权限执行，需评估大文件/特殊文件类型（设备、FIFO、加密文件）与 TOCTOU（复制前 stat 与复制间替换）防护。
+12. `file_worker.ps1` 依赖系统 PowerShell 5.1/.NET API 与固定名称 profile 生成；长期运行需验证不同 Windows 版本/无 PowerShell 环境/Profile 清理残留。
+
+## P2（测试与可观测性）
+
+13. 缺少 A13 ≥3 类真实注入样本端到端测试（网页、微信转发文档、OCR）及正常授权流程回归。
+14. 缺少 S3 全部 11 项与 S4 全部 6 项的逐条真实集成测试与全量后端回归（本次只跑定向 25 例+3 文件回归，后者因 DATABASE_URL 缺省有 1 例环境失败）。
+15. 未执行全量后端测试、Flutter/Harmony 检查（本次未影响客户端，但需补跑）。
+16. Worker stdout/stderr 上限与并发调度未加；当前每请求启动 PowerShell 延迟高，需后续复用/池化但不得破坏一次性隔离。
+17. 审计事件仅进程内 list + logger，未落库/集中检索；Broker 指标（拒绝原因计数、延迟）未暴露。
+
+## P3（优化/演进）
+
+18. 将 file_worker 改为长期运行但按请求受限的 Worker 服务（需完成 IPC 与 nonce 持久化后），降低启动开销。
+19. 支持 LIST_DIR 只读操作与更丰富的只读能力（当前仅 READ_FILE）。
+20. 统一 Windows AppContainer 与未来类 Unix 隔离后端接口；非 Windows 环境目前无实现（测试未 mock 冒充）。
+21. 文档 `A12_SECURITY_DESIGN.md` 仍为 PoC 前设计，需与 ADR-038 分层架构合并清理。

@@ -1,0 +1,44 @@
+# A13 不可信内容处理实施报告（2026-12-16）
+
+## 结论
+
+- 提交：`fa5bb45 feat(A13): add untrusted content provenance and high-risk effect gate`（分支 `feat/echo-a6-a12-a13-hardening`，未 Push，待 Codex 审查）。
+- 状态：**PARTIAL — 主流程已实现并通过定向测试，未达到 S4 全部验收；不得标 PASS。**
+- 范围：仅修改 A13 相关后端文件及新增测试；未触碰 A1/A4 代码、未建迁移。
+
+## 已实现（IMPLEMENTED / TESTED）
+
+1. **信任模型**（`Echo-backend/features/agent/domain/trust.py`）
+   - `ContentTrust.TRUSTED/UNTRUSTED`、`UntrustedSource(source_type, source_ref, tool_call_id)`、`EffectClass.OBSERVE/SELF_STATE/HIGH_RISK`。
+   - 未注册/未分类工具由 `resolve_effect_class` 默认归为 `HIGH_RISK`。
+   - `effect_digest` 绑定 user_id、conversation_id、run_id、effect_type、target、parameters。
+2. **结构化标记与传递**
+   - `AgentToolResult.trust` 默认 `UNTRUSTED`、`untrusted_sources` 元组；`ToolDefinition.effect_class` 默认按名称分类。
+   - `ModelToolLoop._tool_result_message` 输出 `trust` 与 `untrusted_sources` JSON 字段（不再只有 status/result/error_code）。
+   - `ModelToolLoop.run` 维护本轮不可信来源集合（初始来源 + 本轮非 TRUSTED 工具结果）；`AgentTurn`、`OrchestrateChatWithAgent.execute`、`AgentToolExecutionContext` 均透传。
+   - `ChatContext.untrusted_sources`：外部渠道入站消息（`channel != app_chat`）、历史中的非 app 渠道/外部生产者消息、非空旧摘要均产生标记；外部来源字段移入可信 system 前一并不信任。
+3. **程序化门禁**（`Echo-backend/features/agent/application/authorization.py`）
+   - `ToolTrustGate.evaluate`：本轮存在 untrusted 来源且工具为 HIGH_RISK 时，缺授权直接返回 `FAILED + untrusted_high_risk_requires_confirmation`，handler 不会被调用（零副作用），并记录审计 warning；观察/自身状态类不误伤。
+   - `UserAuthorizationService`：授权绑定 user_id/conversation_id/run_id/effect_type/target/parameters digest，TTL（默认 120s）、单次消费（Lock 原子）、并发仅一次成功；参数变化、跨用户/会话/Run、过期、撤销、重放均拒绝。
+   - 授权仅存于 Broker 进程内单例，进程重启即 fail-closed；无 UI 确认入口时授权服务不会被外部伪造。
+4. **应用层快路径**
+   - `GenerateChatReply.prepare` 确定性提醒快路径：存在不可信来源时不调用 `create_schedule`，返回固定错误码；正常可信提醒保持原行为。
+5. **测试**（`Echo-backend/tests/test_untrusted_tool_content.py`，10 例）
+   - 覆盖：不可信来源下高危调用被拒且 handler 零调用；观察工具可用且结果标 untrusted；未知工具默认高危；授权参数/主体/Run 篡改拒绝；过期与撤销拒绝；8 线程并发消费仅一次成功；工具结果信任信封；工具面不扩张。
+   - 命令与结果：`python -B -m pytest Echo-backend/tests/test_untrusted_tool_content.py -q` → **10 passed**。
+   - 回归：`python -B -m pytest Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_chat_feature.py Echo-backend/tests/test_internal_history_isolation.py -q` → **1 failed, 136 passed, 3 skipped**；唯一失败 `test_call_cancel_is_only_exposed_after_listing_owned_schedules` 报 `RuntimeError: DATABASE_URL is required`（未加载 DB 环境，与本次改动无关，待隔离环境复核）。
+   - 架构：`python -B scripts/check_architecture.py` → `Architecture check passed`。
+
+## 未实现 / NOT VERIFIED（阻断 S4 完整验收）
+
+- 无真实用户可信确认 UI/通道；当前仅提供后端授权服务接口，生产入口尚未接出授权流程（只能阻止，不能完成用户授权后的正常放行）。
+- 来源覆盖不完整：附件/OCR/语音转写/视频字幕/长期记忆/网页细粒度来源未逐一接入；`conversation_summary` 一律标 untrusted 而非来源级追踪；模型上下文信封未全量标注。
+- `EffectPolicy` 尚未统一抽取为跨应用层策略，除提醒快路径外其它应用层副作用（如主动聊天注册、其它工具外的写操作）未逐点审计。
+- 未做 §3 全链路实测：微信转发文档注入→外发阻断、用户直接指令正常执行、跨轮记忆污染、真实模型行为回归未验证。
+- 无实际 S4 逐项矩阵证据的条目一律 **NOT VERIFIED**，不能以本报告替代任务书验收。
+
+## 仍需修复的关键风险（P0/P1）
+
+- P0：用户可信确认入口缺失，导致合法高危操作无法放行；需在实施报告中列为未完成主流程。
+- P1：上下文与工具来源未覆盖全部入口，存在未标记外部内容绕过门禁的可能。
+- P1：grant 仅在进程内且 issue 接口未接真实认证连接（依赖调用方传入已认证 Principal），需接入实际认证/会话层。

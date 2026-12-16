@@ -1,0 +1,60 @@
+# A12 + A13 集成测试与 S3/S4 验收矩阵（2026-12-16）
+
+## Git 基线
+
+- 分支：`feat/echo-a6-a12-a13-hardening`
+- 基线：`96e1fbf fix(A6): sanitize stored summary when building reply context; align A12 routing design (v3)`
+- A13：`fa5bb45 feat(A13): add untrusted content provenance and high-risk effect gate`
+- A12：`c51b7eb feat(A12): add host authorization broker and AppContainer file worker`
+- 均**未 Push**，等待 Codex 独立审查。
+
+## 实际执行的测试
+
+| 命令 | 结果 |
+|---|---|
+| `python -B -m pytest Echo-backend/tests/test_untrusted_tool_content.py -q` | 10 passed |
+| `python -B -m pytest Echo-backend/tests/test_host_isolation.py -q` | 15 passed（含 4 个未跳过的真实 Windows AppContainer 集成用例） |
+| `python -B -m pytest Echo-backend/tests/test_host_isolation.py Echo-backend/tests/test_untrusted_tool_content.py -q` | 25 passed in 5.45s |
+| `python -B -m pytest Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_chat_feature.py Echo-backend/tests/test_internal_history_isolation.py -q` | 1 failed, 136 passed, 3 skipped；失败为 `RuntimeError: DATABASE_URL is required`（`test_call_cancel_is_only_exposed_after_listing_owned_schedules`），无 DB 配置环境导致，非本次逻辑回归，仍如实列为未验证 |
+| `python -B scripts/check_architecture.py` | Architecture check passed |
+| 全量后端测试 | **NOT RUN（未验证）** |
+| 微信真实桥 / 桌面交互 / 命令执行 / 生产 DB | **NOT VERIFIED（未实现或未执行）** |
+
+## A13 / S4 逐项矩阵
+
+| 验收项 | 状态 | 证据/原因 |
+|---|---|---|
+| 所有内容入口标记来源 | FAIL（部分） | 仅 app_chat 渠道、外部渠道入站、旧摘要、非 APP 历史消息、工具结果；附件/OCR/语音/视频字幕/长期记忆/网页细粒度未接 |
+| 来源 ID/摘要/记忆派生血缘与多来源并集 | FAIL（部分） | 工具结果来源与初始来源并集已做；消息级摘要/血缘与派生追踪未实现 |
+| 未知来源默认 untrusted | PASS（工具结果）/ NOT VERIFIED（其它入口） | `AgentToolResult.trust` 默认 UNTRUSTED；未分类工具默认 HIGH_RISK |
+| 模型不能提升信任 | IMPLEMENTED | 信任字段只由代码路径写入；模型参数无法覆盖结果 trust |
+| 门禁覆盖外发/命令执行/文件写删覆盖/设备控制 | IMPLEMENTED（工具面）/ FAIL（应用层与全入口） | `ToolTrustGate` 在 ToolExecutor handler 前；提醒快路径已接；其它应用层写操作未统一接 |
+| 授权绑定具体操作+目标+参数且参数变化不复用 | PASS | effect_digest 绑定字段；参数变化/篡改拒绝测试 |
+| 不可信内容不能自行授权 | IMPLEMENTED | 授权服务仅进程内接口，Principal.authenticated 必须为真；无 UI 入口 |
+| 缺来源 fail-closed | PASS（工具结果层）/ FAIL（其它入口） | 工具结果缺失来源回退 tool_result；非工具入口全量 fail-closed 未验证 |
+| 不依赖 Prompt 的强制门禁 | PASS（工具面） | 代码级检查，单元测试证明 handler 零调用 |
+| ≥3 类注入样本（网页/微信/OCR） | FAIL | 测试只覆盖构造的 untrusted tool result 与来源对象，尚无三类真实端到端样本 |
+| 三集成流程（正常授权读取、微信文档注入阻断、直接调 Worker/伪造授权拒绝） | FAIL（部分） | A12 正常读取与伪造 Worker 已有真实测试；微信转发注入端到端未实现/未验证 |
+| 保留 S3 11 项 + S4 6 项实现回归 | FAIL | S3 大量项未实现；无全量回归 |
+
+## A12 / S3 逐项矩阵（基于已批准 ADR-038 / A12 验收项）
+
+| 验收项 | 状态 | 证据/原因 |
+|---|---|---|
+| Broker 是宿主执行唯一入口 | FAIL | 仅新功能内部入口；旧 Desktop/Agent 执行路径未接入或关闭 |
+| File/Command Worker 以 AppContainer 隔离 | PARTIAL：文件只读 PASS；命令 FAIL | 真实 AppContainer worker 读文件通过；命令能力未实现 |
+| Worker 身份/权限校验（普通令牌拒绝） | PASS（文件 worker） | worker 内 TokenIsAppContainer 自检；直跑脚本返回 not_appcontainer |
+| 目标范围限制与链接逃逸拒绝 | PASS（允许根下只读） | 根外/`..`/Junction 拒绝并被真实测试；其它入口未覆盖 |
+| 写入/覆盖/删除执行层分权与 only-create 提交 | FAIL（未实现） | 目前只读，无写路径与提交服务 |
+| 桌面交互白名单业务动作与目标校验 | FAIL（未实现） | 无 Desktop Interaction Worker |
+| Broker 请求绑定、单次使用、过期、重放拒绝 | PASS（文件只读）/ NOT VERIFIED（IPC 持久防重放） | 单测覆盖；请求签名与 worker 伪造签名拒绝真实通过 |
+| 可信用户授权入口（自动/一次性） | FAIL | 无用户确认 UI 通道，仅后端服务 |
+| 审计记录允许与拒绝 | PASS（文件只读） | `audit_events` + logger 测试验证 |
+| 最小 Broker→Worker 授权 IPC 实测 | NOT VERIFIED | 当前为匿名管道+签名信封的一次性进程模型，非 Named Pipe/Loopback |
+| 子进程/孙进程继承隔离 | NOT VERIFIED（本实现） | 历史 PoC 已验证；本次只读 worker 未派生子进程 |
+| 旧 Host 入口收口 | FAIL | 未统一重构或关闭 |
+
+## 结论
+
+- A13 与 A12 最小主流程可运行、测试真实通过，但均仅为 **部分实现**；**S3/S4 未通过，阶段 C 仍阻断**。
+- 未执行生产迁移、未合并 main、未强制 Push、未发布。
