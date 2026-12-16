@@ -39,12 +39,12 @@
 
 - [`A2_A3_IMPLEMENTATION_REPORT.md`](A2_A3_IMPLEMENTATION_REPORT.md)：七态投递状态机与 `submitted` CHECK 扩展、sending 超时回收与 unknown 分流、unknown 可观测、生成/投递/回收独立调度与共享线程池并发上限、reaper 专属线程池与 awaitable 归属检查、归属校验挂起窗口修复（Run 重读 + Turn 行同锁写入边界）、提醒写入的行锁后租约复核与共享线程池隔离（v5 等锁真实 PostgreSQL 用例）、测试与 Follow-up、Codex BLOCK 修订记录（v2/v3/v4/v5）。
 
-## A6 + A12 + A13（A6 待 Codex 审查；A12/A13 仅方案，待用户确认 ADR-038/ADR-031）
+## A6 + A12 + A13（A6 v3 待 Codex 定点复验；A12 方案待定点复验；A13 设计 PASS、实施 BLOCKED；ADR-038/ADR-031 待用户确认）
 
 - [`A6_A12_A13_ARCHITECTURE_REVIEW.md`](A6_A12_A13_ARCHITECTURE_REVIEW.md)：三项现状审查、调用链、问题、已有能力、预计改动、测试与拆分方案。
-- [`A6_IMPLEMENTATION_REPORT.md`](A6_IMPLEMENTATION_REPORT.md)：A6 实现报告 v2（`get_history` 双分支在 LIMIT 前排除 `visibility='internal'`；摘要候选/旧摘要来源排除 internal；内部事实通道排除 `bili_worker` 等外部来源生产者；13 例测试；无 DB 迁移；等待 Codex 复验）。
-- [`A12_SECURITY_DESIGN.md`](A12_SECURITY_DESIGN.md)：A12/S3 文件与执行边界技术方案 v2（11 个安全场景现状/验证矩阵、Windows AppContainer 可行性实测、宿主执行入口全量分类与隔离绑定、脚本新建/覆盖删除权限区分；仅方案与实测，未实施代码，待用户确认 ADR-038）。
-- [`A13_UNTRUSTED_CONTENT_DESIGN.md`](A13_UNTRUSTED_CONTENT_DESIGN.md)：A13/S4 不可信内容全链路现状、v2 信任标记与来源贯穿（默认 untrusted）、上下文装配/历史/摘要来源传递、统一 `EffectPolicy` 应用层副作用门禁、一次性授权绑定完整具体副作用、提示注入回归测试设计、ADR-031 修订建议（仅方案，未实施代码，待用户确认）。
+- [`A6_IMPLEMENTATION_REPORT.md`](A6_IMPLEMENTATION_REPORT.md)：A6 实现报告 v3（`get_history` 双分支在 LIMIT 前排除 `visibility='internal'`；摘要候选/旧摘要来源排除 internal；v3 回复上下文读取旧摘要时按来源清洗、不写库不改游标；内部事实通道排除 `bili_worker` 等外部来源生产者；15 例测试；无 DB 迁移；v3 定向 36 passed、相关回归 182 passed、全量 923 passed / 43 skipped / 0 failed；等待 Codex 定点复验）。
+- [`A12_SECURITY_DESIGN.md`](A12_SECURITY_DESIGN.md)：A12/S3 文件与执行边界技术方案 v3（11 个安全场景现状/验证矩阵、Windows AppContainer 可行性实测、宿主执行入口全量分类与隔离绑定、脚本新建/覆盖删除权限区分、v3 微信桥/贴纸归类为 Echo VM 具体操作并以 `DesktopOperation` 静态映射替代按 `action` 分派、节点能力声明与部署核验；仅方案与实测，未实施代码，设计待定点复验，待用户确认 ADR-038）。
+- [`A13_UNTRUSTED_CONTENT_DESIGN.md`](A13_UNTRUSTED_CONTENT_DESIGN.md)：A13/S4 不可信内容全链路现状、v2 信任标记与来源贯穿（默认 untrusted）、上下文装配/历史/摘要来源传递、统一 `EffectPolicy` 应用层副作用门禁、一次性授权绑定完整具体副作用、提示注入回归测试设计、ADR-031 修订建议（设计经 Codex 复验 PASS；仅方案，实施审查 BLOCKED，未实施代码，待用户确认 ADR-031）。
 
 ## 实施记录
 

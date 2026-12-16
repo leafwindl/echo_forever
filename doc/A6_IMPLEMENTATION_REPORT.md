@@ -1,18 +1,19 @@
 # A6 实施报告：模型历史默认排除 `visibility='internal'`
 
-日期：2026-12-15（2026-12-16 v2：响应 Codex 独立审查 [CODEX_REVIEW_A6.md](CODEX_REVIEW_A6.md) 的 A6-01/A6-02 两项 P1，见 §2.5、§2.6）
+日期：2026-12-15（2026-12-16 v2：响应 Codex 独立审查 [CODEX_REVIEW_A6.md](CODEX_REVIEW_A6.md) 的 A6-01/A6-02 两项 P1，见 §2.5、§2.6；2026-12-16 v3：二次复验后修复 A6-01 残留——回复上下文读取旧摘要时清洗 internal 条目，见 §2.7）
 依据：《Echo A6 + A12/S3 + A13/S4 开发任务书 V1.0》、《Echo 后端架构与代码规范 v2.1.3》§6.4、《Echo 后端架构演进路线图 v2.1.3》A6。
 基线：`feat/gateway-v1-conversation-channel` 的 A2+A3 验收提交 `c57c0f5e40fa6cd0b10b7d126908f471d223d038`；开发分支 `feat/echo-a6-a12-a13-hardening`。
 范围：**只实现 A6**。A12、A13 仅完成现状审查、方案与可行性验证文档，未修改其生产代码，未将 ADR-031/ADR-038 标为已批准；未改动 A1/A2/A3/A4 已验收实现；未连接生产库、未部署迁移、未 Push、未合并 main。
 
 ## 1. 结论摘要
 
-- **A6 已实现（v2 修复后）**：`get_history` 两个 SQL 分支（有/无 `conversation_id`）都在 `LIMIT` 之前过滤 `visibility <> 'internal'`；`main_chat`、`wechat_history`、`device_history` 照常进入模型历史；内部记录不被删除，其它读取者按各自契约读取。
+- **A6 已实现（v3 修复后）**：`get_history` 两个 SQL 分支（有/无 `conversation_id`）都在 `LIMIT` 之前过滤 `visibility <> 'internal'`；`main_chat`、`wechat_history`、`device_history` 照常进入模型历史；内部记录不被删除，其它读取者按各自契约读取。
 - **A6-01 已修复（摘要路径）**：`maybe_update_conversation_summary` 读取摘要候选时使用 `get_conversation_messages(..., exclude_internal=True)`；旧摘要引用的消息 id 经 `_allowed_source_ids` → `filter_owned_message_ids`（SQL 增加 `AND visibility <> 'internal'`）校验；在把旧摘要送入摘要模型前同样用 `_sanitize_summary` 过滤（不再仅过滤模型输出），因此新摘要候选与旧摘要来源都不会包含 internal 留痕。
 - **A6-02 已修复（内部事实通道不混入外部内容）**：`get_internal_context_notes` 只返回**受信系统生产者**（`producer NOT IN ('bili_worker')`）的 internal 记录，并在 SQL 与渲染层双重排除外部来源生产者（`EXTERNAL_CONTEXT_NOTE_PRODUCERS = {"bili_worker"}`）；B 站候选等外部标题不再进入 `system` 消息。记录原文仍保留在 DB（`visibility='internal'`），B 站回复/用户可见文本与来源附件不受影响；内部通道仍是独立 `system` 事实块，明确声明不是 Echo 对用户说过的话、不混入 `history`。
+- **A6-01 v3 修复（读取时清洗回复上下文旧摘要）**：此前只在摘要更新路径过滤；若摘要更新未触发（例如游标已在末尾），已落库的旧摘要仍可能把 internal 条目送入回复模型。新增 `conversation_summary.load_sanitized_conversation_summary(user_id, conversation_id)`：读取已落库摘要后，复用 `_allowed_source_ids`（`filter_owned_message_ids` 已排除 internal）与 `_sanitize_summary` 按来源校验重建，只保留当前仍属于该机器人账号/会话可见消息支撑的事实；不写库、不改摘要游标。`context_builder.build_chat_context` 改为经此函数读取摘要（chat 与 proactive 回复上下文共用同一装配路径）；另新增隔离 PostgreSQL 回归直接走 `build_chat_context` 验证旧摘要中的 internal 事实不进入回复/主动上下文消息与 `conversation_summary`，用户可见事实保留、旧摘要原文/游标与 internal 原始行不变。
 - **数据库迁移**：无。**客户端**：无。**部署配置**：无新增。
-- **测试**：`Echo-backend/tests/test_internal_history_isolation.py` 共 13 例（新增 PG 摘要回归；含隔离 PostgreSQL 集成测试）。v2 定向 3 文件 `35 passed`（隔离 + 既有摘要测试 `test_conversation_summary.py`/`test_summary_sources.py`）；全量后端测试结果见 §5。
-- **状态**：A6 实现与本地测试 **PASS**；等待 Codex 独立代码审查，PASS 后由 DeepSeek Push；A12/A13 仍为“待用户确认（ADR-038/ADR-031）”，未实施。
+- **测试**：`Echo-backend/tests/test_internal_history_isolation.py` 共 15 例（v2 新增 PG 摘要回归；v3 新增回复上下文旧摘要清洗 PG 回归；含隔离 PostgreSQL 集成测试）。v3 定向 3 文件（隔离 + 既有摘要测试 `test_conversation_summary.py`/`test_summary_sources.py`）`36 passed`；相关回归与全量后端测试结果见 §5。
+- **状态**：A6 v3 修复完成（本地定向 36 passed、相关回归 182 passed、全量 923 passed / 43 skipped / 0 failed、架构检查通过）；**等待 Codex 定点复验，不自行标 PASS**，PASS 后由 DeepSeek Push；A12 方案待定点复验、A13 设计 PASS 但实施 BLOCKED，二者 ADR-038/ADR-031 仍待用户确认，未实施。
 
 ## 2. 实现
 
@@ -52,8 +53,9 @@
 | 文件 | 变更原因 |
 | --- | --- |
 | `Echo-backend/features/chat/infrastructure/postgres_repositories.py` | `get_history` 两分支排除 internal（LIMIT 之前）；新增 `get_internal_context_notes`；`add_internal_assistant_note` 文档更新（不改写入行为） |
-| `Echo-backend/features/chat/infrastructure/context_builder.py` | 读取内部事实、渲染并作为独立 system 消息注入；不改变可见历史与其它上下文组装 |
-| `Echo-backend/tests/test_internal_history_isolation.py`（新增） | A6 回归测试 12 例（含隔离 PostgreSQL 写入/读取/保留断言） |
+| `Echo-backend/features/chat/infrastructure/context_builder.py` | 读取内部事实、渲染并作为独立 system 消息注入；v3 改为通过 `load_sanitized_conversation_summary` 读取摘要，不改变可见历史与其它上下文组装 |
+| `Echo-backend/features/chat/infrastructure/conversation_summary.py` | v2：摘要候选与旧摘要清洗排除 internal；v3：新增 `load_sanitized_conversation_summary`，在回复上下文读取旧摘要时按来源校验清洗 |
+| `Echo-backend/tests/test_internal_history_isolation.py`（新增） | A6 回归测试 15 例（含隔离 PostgreSQL 写入/读取/保留/摘要/回复上下文清洗断言） |
 | `doc/A6_IMPLEMENTATION_REPORT.md`、`doc/A6_A12_A13_ARCHITECTURE_REVIEW.md`、`doc/A12_SECURITY_DESIGN.md`、`doc/A13_UNTRUSTED_CONTENT_DESIGN.md` | 本次交付文档 |
 | `doc/Echo 后端架构演进路线图 v2.1.3.md`、`doc/Echo 工程实施记录.md`、`doc/README.md` | 更新进度/索引（不改规范/ADR 正文与 ADR 状态） |
 
@@ -76,13 +78,23 @@
 - B 站候选等外部标题不再经内部事实通道进入 `system` 消息；原始 internal 记录不被删除，B 站 worker 的用户可见回复、`context_notes` 渠道与对话历史行为未改。
 - 新增/更新测试：`test_render_helper_skips_external_source_producers` 直接给渲染器传入 `bili_worker` 与外部的候选标题，断言输出不含外部正文；`test_context_builder_puts_internal_notes_in_system_channel_not_history` 注入 `bili_worker` 留痕后断言所有上下文 `messages` 均不含外部候选/标题；独立通道查询测试与 PG 测试也验证 SQL 排除逻辑。
 
+### 2.7 A6-01 v3 修复：回复上下文读取旧摘要时清洗 internal 条目
+
+文件：`Echo-backend/features/chat/infrastructure/conversation_summary.py`、`Echo-backend/features/chat/infrastructure/context_builder.py`
+
+- 复验结论：A6-02 关闭；A6-01 仍存在——摘要更新未触发时，已落库旧摘要中的 internal 条目仍进入回复模型；需在读取时清洗，并补一条直接构建回复上下文的回归。
+- 新增 `load_sanitized_conversation_summary(user_id, conversation_id) -> dict[str, object]`：调用 `postgres_repositories.get_conversation_summary` 读取旧摘要与游标；摘要非空时复用 `_allowed_source_ids(user_id, conversation_id, existing_summary=summary, messages_to_summarize=[])` 与 `_sanitize_summary(summary, allowed_ids)` 重建事实，只保留来源仍为当前账号/会话可见消息的事实条目；不修改数据库摘要、不移动 `summary_message_id`。空摘要/无摘要时原样返回。
+- `context_builder.build_chat_context` 的摘要读取从 `postgres_repositories.get_conversation_summary` 改为 `conversation_summary.load_sanitized_conversation_summary`（约 386 行）；chat 与 proactive 回复上下文均经该装配路径，摘要文本与 `conversation_summary` 字段都不再含 internal 条目；可见事实照常保留，历史/内部事实通道逻辑不变。
+- 新增隔离 PostgreSQL 回归 `test_reply_context_sanitizes_polluted_stored_summary_without_advancing_cursor`：写入可见对话与 internal 留痕，构造引用两类的已落库旧摘要且游标已在末尾（`maybe_update_conversation_summary` 返回 False、库中摘要保持不变）；直接调用 `build_chat_context` 构建 chat 与 proactive 两类上下文，断言旧摘要 internal 事实标记不出现、可见事实仍在、摘要原文与游标未被改写、internal 原始行保留。
+- 其它模型摘要消费者：`get_conversation_summary` 直接调用点仅剩余摘要更新路径与 `load_sanitized_conversation_summary` 本身；回复装配路径均走清洗读取。
+
 ## 3. 设计取舍与边界
 
 - **为什么用独立通道而不是删除/忽略内部记录**：内部留痕（B 站候选列表、主动任务纯动作 L0）仍可能在后续需要被模型了解为“系统事实”，直接丢弃会丢信息；但以 `assistant` 历史消息出现会让模型把它当成自己说过的话。因此保留记录原文（DB 不删），只把“模型对话历史”的语义修正为排除 internal，并用明确的系统事实块分隔。
 - **不是安全信任边界**：经 v2 修复后内部系统事实块只保留受信系统生产者（如 `presence`）；`bili_worker` 的外部候选文本已从该通道排除，避免外部内容进入 `system` 消息。但内部事实块仍不是通用的外部内容信任边界，A13 的不可信标记是独立问题（见 [A13_UNTRUSTED_CONTENT_DESIGN.md](A13_UNTRUSTED_CONTENT_DESIGN.md)）。
 - **其它消费者**：`get_conversation_messages`、`get_message_by_id`、`list_recent_assistant_contents` 继续可读取 internal 记录（保留现有接口契约，供管理/摘要/后续通道使用）；`list_messages_page` 仍只读 `main_chat`（既有行为）。
 
-## 4. 新增测试及目的（13 例）
+## 4. 新增测试及目的（15 例）
 
 文件：`Echo-backend/tests/test_internal_history_isolation.py`
 
@@ -102,14 +114,18 @@
 | `BuildContextInternalChannelTests.test_context_builder_skips_internal_notes_when_memory_disabled` | 记忆关闭/未知说话者时不注入内部事实 |
 | `InternalHistoryPostgresTests.test_internal_notes_are_isolated_from_history_and_preserved_in_database` | 隔离 PostgreSQL：写入 main/wechat/internal 后，`get_history` 无 internal（含 limit=2 与无 conversation_id 分支）；独立通道可取；DB internal 行仍存在且 active；其它读取者仍可读 |
 | `InternalHistoryPostgresTests.test_summary_candidates_and_existing_summary_exclude_internal_sources` | 隔离 PostgreSQL：摘要候选（`exclude_internal=True`）、旧摘要来源校验、摘要模型提示与落库摘要均排除 internal；internal 原始行保留；`filter_owned_message_ids` 排除 internal |
+| `InternalHistoryPostgresTests.test_reply_context_sanitizes_polluted_stored_summary_without_advancing_cursor` | 隔离 PostgreSQL（v3）：摘要更新不触发时，已落库旧摘要中的 internal 事实在 `build_chat_context` 的 chat/proactive 回复上下文中被清洗，可见事实保留，库中旧摘要/游标/internal 原始行不变 |
 
 测试使用隔离 PostgreSQL 的既有模式：仅当设置 `ECHO_A1_TEST_DATABASE_URL` 且库名以 `echo_a1_test`/`a1_test` 开头时运行，每个用例建临时库后 `DROP DATABASE ... WITH (FORCE)`；未设置环境变量时用例 skip（不掩盖为通过）。
 
 ## 5. 测试结果
 
 - v2 定向（带 `ECHO_A1_TEST_DATABASE_URL=postgresql://echo:a1_test_password@127.0.0.1:55433/echo_a1_test`）：`test_internal_history_isolation.py`、`test_conversation_summary.py`、`test_summary_sources.py` → **35 passed in 11.57s**。
+- v3 定向（同一环境，上述 3 文件）→ **36 passed in 6.30s**。
+- v3 相关回归（同一环境，上述 9 文件）→ **182 passed in 51.57s**，0 failed。
 - v2 相关回归（同一环境，`test_internal_history_isolation.py`、`test_conversation_summary.py`、`test_summary_sources.py`、`test_chat_feature.py`、`test_async_chat_feature.py`、`test_proactive_chat_feature.py`、`test_a1_chat_fencing.py`、`test_postgres_schema.py`、`test_cross_channel_history.py`，9 文件）→ **181 passed in 90.82s**，0 failed。
 - 架构检查：`python -B scripts/check_architecture.py`（仓库根目录）→ **Architecture check passed**。
+- v3 全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL`，隔离 PostgreSQL `echo-a1-pg`）：**923 passed, 43 skipped, 27 warnings in 223.17s**，0 failed（35 项 A4 DB 环境变量 `ECHO_A4_TEST_DATABASE_URL` 未设置 skip + 8 项 speaker_lab 实验室库 skip，与基线一致）。
 - v2 全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL`，隔离 PostgreSQL `echo-a1-pg`）：**922 passed, 43 skipped, 27 warnings in 388.99s**，0 failed（35 项 A4 DB 环境变量 `ECHO_A4_TEST_DATABASE_URL` 未设置 skip + 8 项 speaker_lab 实验室库 skip，与基线一致）。
 - 未执行：真实微信桥/APP SSE 设备验收、生产库验证；不影响 A6 代码逻辑，如实记录。
 
@@ -130,7 +146,7 @@
 
 ## 8. 状态
 
-- A6 实现：**v2 修复完成（A6-01/A6-02），本地定向与相关回归通过；等待 Codex 复验，不自行标 PASS**。
+- A6 实现：**v3 修复完成（A6-01 读取时清洗），本地定向 36 passed、相关回归 182 passed、全量 923 passed / 43 skipped（见 §5）；等待 Codex 复验，不自行标 PASS**。
 - A12：**方案完成、部分实测（AppContainer 文件隔离可行性 PASS 基础项；其余 NOT VERIFIED）；待用户确认 ADR-038，未实施**。
 - A13：**方案完成；待用户确认 ADR-031，未实施**。
 - 提交：A6 独立 Git 提交（见实施记录/最终回复）；未 Push。

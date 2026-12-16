@@ -74,6 +74,31 @@ def _allowed_source_ids(
     return candidates | verified_legacy
 
 
+def load_sanitized_conversation_summary(
+    user_id: str, conversation_id: str
+) -> dict[str, object]:
+    """读取供模型使用的会话摘要：按稳定 ID 复核来源并过滤 internal/失效条目。
+
+    摘要更新不一定每次都会触发，已落库的旧摘要可能仍引用内部留痕。读取时
+    复用来源校验与重建逻辑，只返回当前仍属该账号/会话可见消息支撑的事实；
+    不修改数据库中的摘要文本与游标。
+    """
+    summary_state = postgres_repositories.get_conversation_summary(user_id, conversation_id)
+    summary = str(summary_state["summary"] or "")
+    if not summary:
+        return summary_state
+    allowed_ids = _allowed_source_ids(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        existing_summary=summary,
+        messages_to_summarize=[],
+    )
+    return {
+        "summary": _sanitize_summary(summary, allowed_ids),
+        "summary_message_id": int(summary_state["summary_message_id"] or 0),
+    }
+
+
 def _format_messages_for_summary(messages: list[dict[str, object]]) -> str:
     lines = []
     for message in messages:

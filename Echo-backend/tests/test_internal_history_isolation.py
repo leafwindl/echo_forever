@@ -878,6 +878,112 @@ class InternalHistoryPostgresTests(unittest.TestCase):
         )
         self.assertEqual([row[0] for row in preserved], [first_id, second_id])
 
+    def test_reply_context_sanitizes_polluted_stored_summary_without_advancing_cursor(self):
+        from features.chat.infrastructure import conversation_summary
+
+        user_id = "user_a6_reply_summary"
+        conversation_id = "conv_a6_reply_summary"
+        repo.ensure_conversation(user_id, conversation_id)
+        repo.add_chat_turn(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            user_message="在准备考试",
+            assistant_reply="需要我帮你整理资料吗",
+        )
+        repo.add_internal_assistant_note(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            content="内部动作留痕：INTERNAL_RAW_NOTE",
+            producer="presence",
+        )
+        rows = self._fetch(
+            """
+            SELECT id, message_id, visibility
+            FROM chat_messages
+            WHERE user_id = %s AND conversation_id = %s
+            ORDER BY id
+            """,
+            (user_id, conversation_id),
+        )
+        visible_ids = [str(row[1]) for row in rows if row[2] != "internal"]
+        internal_ids = [str(row[1]) for row in rows if row[2] == "internal"]
+        self.assertEqual(len(visible_ids), 2)
+        self.assertEqual(len(internal_ids), 1)
+        cursor = int(rows[-1][0])
+        polluted_summary = (
+            "[USER_FACTS]\n"
+            f"- source_message_id={internal_ids[0]} | 旧摘要内部事实 INTERNAL_FACT_MARKER。\n"
+            f"- source_message_id={visible_ids[0]} | 旧摘要可见事实 VISIBLE_FACT_MARKER。\n"
+            "[/USER_FACTS]"
+        )
+        repo.update_conversation_summary(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            summary=polluted_summary,
+            summary_message_id=cursor,
+        )
+
+        # 游标已在已有消息末尾：摘要更新不会触发，已落库旧摘要原文与游标保持不变。
+        self.assertFalse(
+            asyncio.run(
+                conversation_summary.maybe_update_conversation_summary(user_id, conversation_id)
+            )
+        )
+        stored = repo.get_conversation_summary(user_id, conversation_id)
+        self.assertEqual(str(stored["summary"]), polluted_summary)
+        self.assertEqual(int(stored["summary_message_id"]), cursor)
+
+        async def fake_memories(user_id, user_message):
+            return [], "fallback_importance"
+
+        with (
+            patch.object(context_builder, "_load_long_term_memories", new=fake_memories),
+            patch.object(context_builder, "get_persona", new=lambda user_id: None),
+            patch.object(context_builder, "get_user_profile", new=lambda user_id: None),
+            patch.object(context_builder, "get_relationship_context", new=lambda **kwargs: None),
+        ):
+            chat_context = asyncio.run(
+                context_builder.build_chat_context(
+                    user_id=user_id,
+                    user_message="接着说吧",
+                    conversation_id=conversation_id,
+                )
+            )
+            proactive_context = asyncio.run(
+                context_builder.build_chat_context(
+                    user_id=user_id,
+                    user_message="主动关心一下",
+                    conversation_id=conversation_id,
+                    conversation_mode="proactive",
+                )
+            )
+
+        chat_text = "\n".join(str(message.get("content") or "") for message in chat_context.messages)
+        self.assertNotIn("INTERNAL_FACT_MARKER", chat_text)
+        self.assertIn("VISIBLE_FACT_MARKER", chat_text)
+        self.assertNotIn("INTERNAL_FACT_MARKER", chat_context.conversation_summary)
+        self.assertIn("VISIBLE_FACT_MARKER", chat_context.conversation_summary)
+        # 内部原始记录（INTERNAL_RAW_NOTE）未被删除或改写。
+        preserved = self._fetch(
+            "SELECT id FROM chat_messages WHERE user_id = %s AND visibility = 'internal' ORDER BY id",
+            (user_id,),
+        )
+        self.assertEqual(len(preserved), 1)
+
+        proactive_text = "\n".join(
+            str(message.get("content") or "")
+            for message in proactive_context.proactive_writer_messages
+        )
+        self.assertNotIn("INTERNAL_FACT_MARKER", proactive_text)
+        self.assertIn("VISIBLE_FACT_MARKER", proactive_text)
+        self.assertNotIn("INTERNAL_FACT_MARKER", proactive_context.conversation_summary)
+        self.assertIn("VISIBLE_FACT_MARKER", proactive_context.conversation_summary)
+
+        # 读取时清洗不写库：旧摘要原文与游标保持不变。
+        after = repo.get_conversation_summary(user_id, conversation_id)
+        self.assertEqual(str(after["summary"]), polluted_summary)
+        self.assertEqual(int(after["summary_message_id"]), cursor)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,10 +21,10 @@
 | --- | --- | --- | --- |
 | A-1 | A4 Run 状态机（不含租约） | ✅ **已独立验收（PASS）** | 见 `doc/A4_IMPLEMENTATION_REPORT.md`；独立验收记录见 `doc/review/A4_INDEPENDENT_REVIEW_ACCEPTANCE*.md` |
 | A-1 | A1 Fencing 与三字段迁移 | ✅ **完成，独立审查 PASS，已提交 Push（`28c2dd4`）** | 见 `doc/A1_IMPLEMENTATION_REPORT.md`；迁移演练见 `doc/A1_MIGRATION_REHEARSAL.md` |
-| A-1 | A2 `sending` 回收与 `unknown` | 🟡 **已实现（v5 修订），等待 Codex 独立审查** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md`；v1 `8a014af`、v2 `d366079`、v3 `fc2d093`、v4 `0b29a53` 均被 BLOCK；v5 修复提醒写入的行锁后租约复核与线程池隔离后送审；PASS 前不 Push |
-| A-1 | A3 投递独立调度 | 🟡 **已实现（v5 修订），等待 Codex 独立审查** | 同上 |
-| A-2 | A5/A6/A7/A8 | ⬜ 未开始 | — |
-| A-3 | A10/A11/A12/A13/A9 | ⬜ 未开始 | 安全门槛 |
+| A-1 | A2 `sending` 回收与 `unknown` | ✅ **已通过 Codex 独立审查并由 DeepSeek Push（v5 提交 `c57c0f5`）** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md` |
+| A-1 | A3 投递独立调度 | ✅ **已通过 Codex 独立审查并由 DeepSeek Push（v5 提交 `c57c0f5`）** | 同上 |
+| A-2 | A5/A6/A7/A8 | 🟡 **A6 v3 修复完成，待 Codex 定点复验**；A5/A7/A8 未开始 | 见 `doc/A6_IMPLEMENTATION_REPORT.md`；无 DB 迁移 |
+| A-3 | A10/A11/A12/A13/A9 | 🟡 **A12 方案 v3 待定点复验；A13 设计 PASS、实施 BLOCKED（ADR-031 待用户确认）；ADR-038 待用户确认**；其余未开始 | 见 `doc/A12_SECURITY_DESIGN.md`、`doc/A13_UNTRUSTED_CONTENT_DESIGN.md`；仅方案与可行性实测，未实施 A12/A13 生产代码 |
 
 ---
 
@@ -445,6 +445,18 @@
 - **A13 方案修订（仅文档）**：`AgentToolResult` 默认 `trust=untrusted`；新增 §4.1.1 上下文装配结构化片段：当前轮、跨轮历史、摘要（按来源派生，无来源默认 untrusted）、context_notes/附件、A6 内部事实统一保留/派生来源；§4.3 来源集合来自同一装配结果并合并本轮工具结果；新增 §4.5.1 应用层副作用边界（`EffectPolicy` 覆盖 `GenerateChatReply.prepare` 提醒快路径 `create_schedule` 及其它应用层高风险入口，拒绝时仓储调用次数为 0）；重写 §4.6 一次性授权绑定服务端规范化完整具体副作用摘要（操作者/run/目标/参数/内容/短有效期/原子单次消费/执行前重验），补充跨轮回放、未分类结果、应用层提醒快路径、参数变化/重放/过期/并发等测试。状态仍“方案修订完成、待复验、ADR-031 待用户确认”，未实施。
 - **v2 测试**：`Echo-backend/tests/test_internal_history_isolation.py` 13 例（新增 `test_summary_candidates_and_existing_summary_exclude_internal_sources` PG 回归，更新渲染/装配/独立通道测试）；定向 3 文件（隔离 + `test_conversation_summary.py` + `test_summary_sources.py`）：`35 passed in 11.57s`；v2 相关回归（9 文件）：`181 passed in 90.82s`（0 failed）；`python -B scripts/check_architecture.py` → `Architecture check passed`。全量后端测试（带 `ECHO_A1_TEST_DATABASE_URL` 隔离 PostgreSQL `echo-a1-pg`）：`922 passed, 43 skipped, 27 warnings in 388.99s`，0 failed（35 项 A4 DB 环境变量 + 8 项 speaker_lab skip，与基线一致）。
 - 本轮未 Push；4 个既有未跟踪项与 Codex 审查文档未触碰。
+
+---
+
+### 7.8 Codex 二次复验反馈与 v3 修复（2026-12-16）
+
+- 复验结论（提交 `90400f9` 未获准 Push）：A6 **FAIL**（A6-01 残留：摘要更新未触发时，已落库旧摘要中的 `internal` 条目仍进入回复模型；A6-02 已关闭）；A12 设计 **FAIL**（微信桥发送与贴纸准备走 `owner_type="echo"` 通用 `exec`，方案却归宿主并按 `action` 分派，需明确如何区分及桥/贴纸部署环境）；A13 设计 **PASS**（实现仍 BLOCKED，ADR-031 待用户确认）；独立隔离库定向 166 通过、全量 957 通过。
+- **A6-01 v3 修复**：`Echo-backend/features/chat/infrastructure/conversation_summary.py` 新增 `load_sanitized_conversation_summary(user_id, conversation_id)`，读取旧摘要后按既有 `_allowed_source_ids`（`filter_owned_message_ids` 已排除 internal）与 `_sanitize_summary` 重建，只保留仍属于当前账号/会话可见消息支撑的事实；不写库、不推进摘要游标。`context_builder.build_chat_context` 改为经该函数读取摘要（chat 与 proactive 共用）。新增隔离 PostgreSQL 回归 `InternalHistoryPostgresTests.test_reply_context_sanitizes_polluted_stored_summary_without_advancing_cursor`：摘要更新不触发时直接构建回复上下文，internal 条目被清洗、可见事实保留、库内旧摘要/游标/internal 原始行不变。`test_internal_history_isolation.py` 现 15 例。
+- **A12 方案修订（仅文档）**：`doc/A12_SECURITY_DESIGN.md` 纠正分类——微信桥发送（`wechat_events.py` 的 `send_wechat_delivery`/`send_wechat_text`/`_prepare_sticker_file`，`computer_tools.py` 的 `computer_wechat_send`/`wechat_messages`/`wechat_sessions`，及 B 站分享 worker 的桥调用）均为 **Echo VM 内具体操作**（当前代码 `owner_type="echo"`，请求访问节点自身回环 `127.0.0.1:8765`，贴纸目录 `C:\EchoComputer\images` 属 VM 路径），不再归宿主；新增服务端声明 `DesktopOperation` 静态映射（`wechat_bridge.send`/`wechat_bridge.sticker_prepare`/`echo_vm.shell` 等分离，不按 `action` 分派），显式 `operation` 贯穿 `DesktopService`/`DesktopNodeHub`/`remote_command`/节点协议；节点须声明 echo/echo_vm/wechat_bridge 能力并通过部署核验，宿主节点拒绝桥操作、无在线 VM 不回退；未来迁宿主另立方案。桥源码不在仓库，实际部署环境标注为待部署侧确认/未验证；其余既有文件/隔离/授权方案保留，ADR-038 仍“待用户确认”，11 项实现均未验证。
+- **A13 方案结论**：设计经 Codex 复验通过，实施审查 BLOCKED，未改文档内容；ADR-031 仍“待用户确认”，不实施代码。
+- **v3 文档**：同步更新 `doc/A6_IMPLEMENTATION_REPORT.md`（§2.7、§4、§5、§8）、`doc/A6_A12_A13_ARCHITECTURE_REVIEW.md`（§5、§8）与 `doc/Echo 后端架构演进路线图 v2.1.3.md` 进度块；审查方文档 `CODEX_REVIEW_A6.md`/`CODEX_DESIGN_REVIEW.md`/`CODEX_FINAL_REVIEW.md` 未触碰。
+- **v3 测试**：定向 3 文件（带 `ECHO_A1_TEST_DATABASE_URL=postgresql://echo:a1_test_password@127.0.0.1:55433/echo_a1_test`）`36 passed in 6.30s`；相关回归 9 文件 `182 passed in 51.57s`；`python -B scripts/check_architecture.py` → `Architecture check passed`；全量后端测试（同一隔离 PostgreSQL `echo-a1-pg`）`923 passed, 43 skipped, 27 warnings in 223.17s`，0 failed（skip 构成与基线一致：35 项 A4 DB 环境变量 + 8 项 speaker_lab）。
+- 本轮未 Push（等待 Codex 复验）；未改 ADR/规范/客户端/数据库迁移；4 个既有未跟踪项与审查方产出未触碰。
 
 ---
 

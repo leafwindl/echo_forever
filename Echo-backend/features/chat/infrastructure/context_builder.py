@@ -18,7 +18,7 @@ from features.chat.domain.dialogue_style import (
 )
 from features.chat.domain.entities import ChatContext
 from features.chat.domain.temporal_context import build_temporal_context, format_gap_seconds
-from features.chat.infrastructure import postgres_repositories
+from features.chat.infrastructure import conversation_summary, postgres_repositories
 from features.memory.public import (
     list_memories,
     list_memory_embedding_records,
@@ -383,7 +383,9 @@ async def build_chat_context(
     summary_text = ""
     summary_message_id = 0
     if conversation_id and memory_enabled and not unknown_speaker:
-        summary_state = postgres_repositories.get_conversation_summary(user_id, conversation_id)
+        summary_state = conversation_summary.load_sanitized_conversation_summary(
+            user_id, conversation_id
+        )
         summary_text = str(summary_state["summary"])
         summary_message_id = int(summary_state["summary_message_id"])
 

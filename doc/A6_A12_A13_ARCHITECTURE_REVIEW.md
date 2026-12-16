@@ -9,9 +9,9 @@
 
 | 项 | 当前状态 | 说明 |
 | --- | --- | --- |
-| A6 `visibility` 过滤 | **v2 修复完成（待 Codex 复验）** | `get_history` 两个 SQL 分支默认排除 `visibility='internal'`；摘要候选/旧摘要来源与内部事实通道已排除 internal 与外部来源 B 站留痕；无 DB 迁移、无客户端改动 |
-| A12 / S3 文件与执行边界 | **方案修订完成（设计待复验；待用户确认 ADR-038）** | 现状为纯参数校验 + 路径/命令委托执行，无文件/执行隔离；Windows AppContainer 可行性已实测（进程令牌 + 文件读写阻断），11 个验收场景多数**未验证**；方案补充宿主执行入口绑定与脚本新建/覆盖删除区分 |
-| A13 / S4 不可信内容处理 | **方案修订完成（设计待复验；待用户确认 ADR-031）** | 现状无数据级 `untrusted` 标记、无同轮来源追踪、无程序化权限门禁；仅少量 System Prompt 提示；本轮未改代码；方案补充来源贯穿、应用层副作用门禁与完整副作用授权绑定 |
+| A6 `visibility` 过滤 | **v3 修复完成（待 Codex 定点复验，不自行标 PASS）** | `get_history` 两个 SQL 分支默认排除 `visibility='internal'`；摘要候选/旧摘要来源与内部事实通道已排除 internal 与外部来源 B 站留痕；v3 回复上下文读取旧摘要时按来源清洗（不写库、不改游标），新增 PG 回归；15 例测试、定向 36 passed、相关回归 182 passed、全量 923 passed / 43 skipped / 0 failed；无 DB 迁移、无客户端改动 |
+| A12 / S3 文件与执行边界 | **方案 v3 修订完成（设计待定点复验；待用户确认 ADR-038）** | 现状为纯参数校验 + 路径/命令委托执行，无文件/执行隔离；Windows AppContainer 可行性已实测（进程令牌 + 文件读写阻断），11 个验收场景多数**未验证**；v3 纠正微信桥/贴纸为 Echo VM 具体操作、新增 `DesktopOperation` 静态映射与节点能力/部署核验，禁止按 `action` 分派与无在线 VM 回退 |
+| A13 / S4 不可信内容处理 | **设计经 Codex 复验 PASS；实施审查 BLOCKED（待用户确认 ADR-031）** | 现状无数据级 `untrusted` 标记、无同轮来源追踪、无程序化权限门禁；仅少量 System Prompt 提示；未改代码；方案含来源贯穿、应用层副作用门禁与完整副作用授权绑定 |
 | 阶段门槛 | 未改变 | S3/S4 仍未通过，C 阶段仍被阻断；A6 通过与否不改变这一点 |
 
 ## 2. A6 现状审查与实现方案
@@ -46,7 +46,7 @@
 
 ### 2.5 预计改动文件、影响面、测试与回滚
 
-- 改：`postgres_repositories.py`、`context_builder.py`、`conversation_summary.py`（v2 A6-01）、`tests/test_internal_history_isolation.py`（13 例）。
+- 改：`postgres_repositories.py`、`context_builder.py`、`conversation_summary.py`（v2 A6-01、v3 读取时清洗）、`tests/test_internal_history_isolation.py`（15 例）。
 - 数据库迁移：无。客户端：无。部署：无新增配置。
 - 测试：两个分支排除 internal（含 LIMIT 前过滤）、渠道/游标/删除状态/排序/数量/附件不变、`main_chat` 与 `wechat_history` 照常出现、独立通道仅在系统消息出现、其它消费者仍可读内部记录、隔离 PostgreSQL 写入后断言 DB 记录仍在而模型历史无 `internal`。详见 [A6_IMPLEMENTATION_REPORT.md](A6_IMPLEMENTATION_REPORT.md)。
 - 架构冲突：无。未改其它 feature、未增依赖方向。`get_history` 是全后端唯一模型历史入口，`unknown_speaker` 等旧行为保持不变。
@@ -149,7 +149,7 @@
 - **A6（本轮唯一代码提交）**：`Echo-backend/features/chat/infrastructure/postgres_repositories.py`、`Echo-backend/features/chat/infrastructure/context_builder.py`、`Echo-backend/features/chat/infrastructure/conversation_summary.py`（v2）、`Echo-backend/tests/test_internal_history_isolation.py`。无其它代码文件改动。
 - **A12 / A13（仅文档）**：`doc/A12_SECURITY_DESIGN.md`、`doc/A13_UNTRUSTED_CONTENT_DESIGN.md`、`doc/A6_A12_A13_ARCHITECTURE_REVIEW.md`、`doc/A6_IMPLEMENTATION_REPORT.md`，以及 `doc/README.md`、路线图进度、实施记录文档更新。
 - 文件冲突：A6 与 A12/A13 无文件冲突（A12/A13 本轮不动代码；未来 A12 改 desktop/computer 工具与桌面节点，A13 改 agent 域/应用层及工具结果构造点；二者未来会在 `computer_tools.py`、`desktop_tools.py` 有交叉，需要按文件所有权分批/串行实施并各自测试）。
-- 测试拆分：A6 → `tests/test_internal_history_isolation.py`（13 例）+ 既有摘要测试 + 相关回归；A12 → 未来 `tests/test_desktop_execution_boundary.py`（或同类命名，覆盖 11 场景，需在 Windows 宿主实测与环境前置）；A13 → 未来 `tests/test_untrusted_tool_content.py`（≥3 注入回归 + 工具面快照/授权测试）。
+- 测试拆分：A6 → `tests/test_internal_history_isolation.py`（15 例）+ 既有摘要测试 + 相关回归；A12 → 未来 `tests/test_desktop_execution_boundary.py`（或同类命名，覆盖 11 场景及 v3 路由验收，需在 Windows 宿主实测与环境前置）；A13 → 未来 `tests/test_untrusted_tool_content.py`（≥3 注入回归 + 工具面快照/授权测试）。
 
 ## 6. 与 ADR 的关系（不修改 ADR 状态）
 
@@ -165,10 +165,16 @@
 4. A13 的完整来源标记需要逐个梳理工具结果构造点；实现前须补充工具面快照基线，确保 proactive 不扩张。
 5. 本轮未连接真实微信桥/APP SSE 设备验收；未触达生产数据库或生产迁移；未 Push、未合并 main。
 
-## 8. 审查响应（2026-12-16，仍待复验）
+## 8. 审查响应（2026-12-16，v3 定点复验响应）
 
 - **A6-01**：摘要候选与旧摘要来源排除 internal，送模型前先清洗旧摘要；新增 PG 摘要回归（见 [A6_IMPLEMENTATION_REPORT.md](A6_IMPLEMENTATION_REPORT.md) §2.5）。
 - **A6-02**：内部事实通道 SQL + 渲染双重排除外部来源生产者（`bili_worker`），B 站外部候选不进 `system` 事实块；更新渲染/装配/独立通道测试（见 §2.6）。
 - **A12-D01/D02**：新增宿主执行入口全量分类与隔离绑定（§4.1.1）及脚本新建/覆盖删除权限区分（§4.2.1）；A12 仍仅方案，未验证项不变。
 - **A13-D01/D02/D03**：来源贯穿上下文装配与门禁、ToolExecutor 之外的应用层副作用边界、一次性授权绑定完整具体副作用；A13 仍仅方案，未实施。
 - 全部修订均为文档/测试代码层面的响应；ADR 状态未改；A12/A13 不标完成，不因 A6 通过而改变 S3/S4 门槛。
+- **v3（二次复验后）**：
+  - **A6-01 残留**：新增 `conversation_summary.load_sanitized_conversation_summary` 并在 `context_builder.build_chat_context`（chat/proactive 共用）读取旧摘要时按允许来源清洗——摘要更新未触发时旧摘要中的 internal 事实同样不进入回复模型；不写库、不推进游标。新增隔离 PostgreSQL `test_reply_context_sanitizes_polluted_stored_summary_without_advancing_cursor` 直接构建回复上下文验证，`test_internal_history_isolation.py` 15 例；v3 定向 36 passed、相关回归 182 passed、全量 923 passed / 43 skipped、0 failed、架构检查通过。
+  - **A6-02**：Codex 复验确认已关闭（B 站原始留痕退出 `system` 通道，正常 `presence` 留痕仍可用）。
+  - **A12-D01 残留**：纠正微信桥发送/贴纸准备/桥读取为 Echo VM 内具体操作（`owner_type="echo"`，访问节点自身回环 `127.0.0.1:8765`，贴纸 `C:\EchoComputer\images` 为 VM 路径）；新增服务端声明 `DesktopOperation` 静态映射与显式 `operation` 贯穿 `DesktopService`/`DesktopNodeHub`/`remote_command`/节点协议，`wechat_bridge.send`/`wechat_bridge.sticker_prepare`/`echo_vm.shell` 分离，不按 `action` 分派；节点能力声明与部署核验、宿主拒绝桥操作、无在线 VM 不回退、未来迁宿主另立方案。桥源码不在仓库，实际部署环境待部署侧确认（未验证）；方案待定点复验，ADR-038 仍“待用户确认”，11 项实现均未验证。
+  - **A13**：Codex 复验设计 PASS（来源传递、应用层副作用门禁、完整参数绑定与单次授权三个设计问题均已关闭）；实施审查仍 BLOCKED，ADR-031 待用户确认，未改文档内容、未实施代码。
+  - **本轮状态**：A6 v3 修复完成、待 Codex 定点复验（不自行标 PASS）；A12 设计待定点复验；A13 设计 PASS/实施 BLOCKED；未 Push、未合并 main、未改 ADR/规范状态。
