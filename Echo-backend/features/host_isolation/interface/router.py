@@ -23,13 +23,27 @@ class ReadFileRequest(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
 
 
-@router.post("/read")
-def read_isolated_file(
-    body: ReadFileRequest,
-    current_user: Annotated[CurrentUser, Depends(get_current_user)],
-) -> dict[str, str]:
-    """Authenticated entry for the A12 broker; identity comes from the token,
-    never from request/model fields. Empty root disables the endpoint."""
+class WriteFileRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    content_base64: str = Field(max_length=12_000_000)
+
+
+class OverwriteFileRequest(WriteFileRequest):
+    expected_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+
+
+class DeleteFileRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    expected_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+
+
+class RunCommandRequest(BaseModel):
+    program: str = Field(min_length=1, max_length=128)
+    args: list[str] = Field(default_factory=list, max_length=8)
+
+
+def _trusted_principal_and_broker(current_user: CurrentUser):
+    """Resolve the caller identity from the bearer token and build the broker."""
     root = settings.host_isolation_allowed_root.strip()
     if not root:
         raise HTTPException(
@@ -59,11 +73,94 @@ def read_isolated_file(
         session_id="bearer-token",
         authenticated=True,
     )
+    return principal, get_host_isolation_broker(root, scopes_json)
+
+
+def _to_http(exc: AuthorizationError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"code": exc.code, "message": str(exc)},
+    )
+
+
+def _decode_content(body: WriteFileRequest) -> bytes:
     try:
-        data = get_host_isolation_broker(root, scopes_json).read_file(principal, body.path)
-    except AuthorizationError as exc:
+        return base64.b64decode(body.content_base64, validate=True)
+    except Exception as exc:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": exc.code, "message": str(exc)},
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "invalid_content", "message": "content_base64 is malformed"},
         ) from exc
+
+
+@router.post("/read")
+def read_isolated_file(
+    body: ReadFileRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, str]:
+    """Authenticated entry for the A12 broker; identity comes from the token,
+    never from request/model fields. Empty root disables the endpoint."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        data = broker.read_file(principal, body.path)
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
     return {"content_base64": base64.b64encode(data).decode("ascii")}
+
+
+@router.post("/files")
+def create_isolated_file(
+    body: WriteFileRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, str]:
+    """Explicit trusted-user only-create; never overwrites an existing path."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        path = broker.create_file(principal, body.path, _decode_content(body))
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
+    return {"path": path}
+
+
+@router.put("/files")
+def overwrite_isolated_file(
+    body: OverwriteFileRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, str]:
+    """Explicit trusted-user overwrite bound to the expected old content."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        path = broker.overwrite_file(
+            principal, body.path, _decode_content(body), body.expected_sha256
+        )
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
+    return {"path": path}
+
+
+@router.post("/files/delete")
+def delete_isolated_file(
+    body: DeleteFileRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, str]:
+    """Explicit trusted-user delete bound to the expected content digest."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        path = broker.delete_file(principal, body.path, body.expected_sha256)
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
+    return {"path": path}
+
+
+@router.post("/commands")
+def run_isolated_command(
+    body: RunCommandRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, object]:
+    """Explicit trusted-user command execution through the program allowlist."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        result = broker.run_command(principal, body.program, tuple(body.args))
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
+    return {"exit_code": result.exit_code, "stdout": result.stdout, "stderr": result.stderr}

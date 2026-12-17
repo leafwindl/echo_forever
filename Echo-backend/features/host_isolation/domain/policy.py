@@ -25,6 +25,10 @@ class AuthorizationError(PermissionError):
 
 class OperationType(StrEnum):
     READ_FILE = "read_file"
+    CREATE_FILE = "create_file"
+    OVERWRITE_FILE = "overwrite_file"
+    DELETE_FILE = "delete_file"
+    RUN_COMMAND = "run_command"
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,7 @@ class AuthorizationRequest:
     operation: OperationType
     target: str
     parameters_digest: str = ""
+    payload_digest: str = ""
 
 
 @dataclass
@@ -59,6 +64,8 @@ class Grant:
     max_uses: int = 1
     consumed_at: float | None = None
     revoked: bool = False
+    payload_digest: str = ""
+    max_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -251,3 +258,79 @@ def target_within_account_scopes(
 
 def parameters_digest(operation: str, target: str) -> str:
     return hashlib.sha256(f"{operation}\x00{target}".encode("utf-8")).hexdigest()
+
+
+def operation_digest(operation: str, target: str, payload_digest: str = "") -> str:
+    """Bind the operation, canonical target and any payload/precondition digest."""
+    if not payload_digest:
+        return parameters_digest(operation, target)
+    return hashlib.sha256(
+        f"{operation}\x00{target}\x00{payload_digest}".encode("utf-8")
+    ).hexdigest()
+
+
+def canonicalize_destination(root: str, target: str) -> str:
+    """Return a verified *non-existing* file path under an authorized scope.
+
+    Used by only-create commits. The parent must exist as a real directory and
+    no component may be a reparse point; the destination itself must not exist
+    (not even as a dangling link), otherwise creation is refused.
+    """
+    if not target or "\x00" in target:
+        raise AuthorizationError("invalid_target", "target is empty or malformed")
+    root_path = Path(root).resolve(strict=True)
+    candidate = Path(target)
+    if not candidate.is_absolute():
+        candidate = root_path / candidate
+    if any(part == ".." for part in candidate.parts):
+        raise AuthorizationError("path_traversal", "parent traversal is forbidden")
+    lexical = Path(os.path.abspath(str(candidate)))
+    try:
+        relative = lexical.relative_to(Path(os.path.abspath(str(root_path))))
+    except ValueError:
+        raise AuthorizationError("outside_allowed_root", "target escapes allowed root")
+    if not relative.parts:
+        raise AuthorizationError("invalid_target", "destination must name a file")
+    current = Path(os.path.abspath(str(root_path)))
+    for part in relative.parts[:-1]:
+        current = current / part
+        if _is_reparse_point(current):
+            raise AuthorizationError("reparse_point_rejected", "links are not allowed under allowed root")
+        if not current.is_dir():
+            raise AuthorizationError("parent_unavailable", "destination parent directory is unavailable")
+    destination = current / relative.parts[-1]
+    if _is_reparse_point(destination) or os.path.lexists(destination):
+        raise AuthorizationError("already_exists", "destination already exists")
+    try:
+        destination.relative_to(root_path)
+    except ValueError:
+        raise AuthorizationError("outside_allowed_root", "resolved target escapes allowed root")
+    return str(destination)
+
+
+class CommandPolicy:
+    """Program-level command allowlist for the isolated command worker.
+
+    Shells and script hosts are deliberately absent: arguments can never turn
+    an allowed program into a shell, downloader, or alias-based bypass.
+    """
+
+    ALLOWED: dict[str, tuple[str, ...]] = {
+        "whoami.exe": (),
+        "hostname.exe": (),
+    }
+
+    @classmethod
+    def validate(cls, program: str, args: tuple[str, ...] | list[str] = ()) -> str:
+        normalized = (program or "").strip().lower()
+        if normalized and not normalized.endswith(".exe"):
+            normalized += ".exe"
+        if normalized not in cls.ALLOWED:
+            raise AuthorizationError("command_not_allowed", "program is not in the command allowlist")
+        allowed_args = cls.ALLOWED[normalized]
+        normalized_args = tuple(args)
+        if normalized_args != allowed_args:
+            raise AuthorizationError("command_arguments_not_allowed", "arguments are not allowed for this program")
+        if any(any(ch in arg for ch in "&|;><`$()'\"" + "\r\n\x00") for arg in normalized_args):
+            raise AuthorizationError("command_arguments_not_allowed", "arguments contain shell metacharacters")
+        return normalized

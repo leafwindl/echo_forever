@@ -326,7 +326,14 @@ class AppContainerFileWorker:
             "signature": base64.b64encode(signature).decode("ascii"),
         }
 
-    def _run_process(self, envelope_json: str, cwd: str) -> tuple[int, str, str]:
+    def _run_process(
+        self,
+        envelope_json: str,
+        cwd: str,
+        *,
+        command_override: str | None = None,
+        stdin_data: bytes | None = None,
+    ) -> tuple[int, str, str]:
         self._ensure_profile()
         attr_size = ctypes.c_size_t()
         self._kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
@@ -354,7 +361,10 @@ class AppContainerFileWorker:
         startup.StartupInfo.hStdError = stderr_write
         startup.lpAttributeList = ctypes.cast(attr, ctypes.c_void_p)
         process_info = _PROCESS_INFORMATION()
-        command = f'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {self._encoded_script}'
+        command = command_override or (
+            "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+            f"-EncodedCommand {self._encoded_script}"
+        )
         command_buffer = ctypes.create_unicode_buffer(command)
         created = self._kernel32.CreateProcessW(
             None, command_buffer, None, None, True, 0x00080000, None, cwd,
@@ -371,7 +381,7 @@ class AppContainerFileWorker:
         outputs = {"stdout": b"", "stderr": b""}
 
         def write_input() -> None:
-            data = envelope_json.encode("utf-8")
+            data = stdin_data if stdin_data is not None else envelope_json.encode("utf-8")
             written = w.DWORD(0)
             if self._kernel32.WriteFile(stdin_write, data, len(data), ctypes.byref(written), None) is False:
                 pass
@@ -470,3 +480,23 @@ class AppContainerFileWorker:
 
     def read(self, request: Any) -> bytes:  # pragma: no cover - protocol fallback
         raise AuthorizationError("direct_read_refused", "worker must be invoked through the authorization broker")
+
+    def run(self, program: str, args: tuple[str, ...]) -> Any:
+        """Run one program from the broker's allowlist inside AppContainer.
+
+        No shell is involved: the executable path is fixed under System32 and
+        the command line contains only pre-validated arguments.
+        """
+        from features.host_isolation.application.broker import CommandResult
+
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        executable = os.path.join(system_root, "System32", program)
+        if not os.path.isfile(executable):
+            raise AuthorizationError("command_unavailable", "allowlisted program is unavailable")
+        command_line = f'"{executable}"'
+        if args:
+            command_line += " " + subprocess.list2cmdline(list(args))
+        exit_code, stdout, stderr = self._run_process(
+            "", system_root, command_override=command_line, stdin_data=b""
+        )
+        return CommandResult(exit_code=exit_code, stdout=stdout, stderr=stderr)

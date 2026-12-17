@@ -8,6 +8,8 @@ worker port to execute.
 from __future__ import annotations
 
 import logging
+import hashlib
+import os
 import secrets
 import threading
 import time
@@ -22,9 +24,11 @@ from features.host_isolation.domain.policy import (
     Grant,
     OperationType,
     Principal,
+    CommandPolicy,
+    canonicalize_destination,
     canonicalize_target,
     match_account_scope,
-    parameters_digest,
+    operation_digest,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,6 +49,17 @@ class IsolatedReadPort(Protocol):
     def read(self, request: IsolatedReadRequest) -> bytes: ...
 
 
+@dataclass(frozen=True)
+class CommandResult:
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+class IsolatedCommandPort(Protocol):
+    def run(self, program: str, args: tuple[str, ...]) -> CommandResult: ...
+
+
 class AuthorizationBroker:
     def __init__(
         self,
@@ -55,6 +70,7 @@ class AuthorizationBroker:
         grant_ttl_seconds: float = 30.0,
         max_file_bytes: int = 4 * 1024 * 1024,
         clock: Callable[[], float] = time.time,
+        command_worker: IsolatedCommandPort | None = None,
     ) -> None:
         self._root = allowed_root
         self._account_scopes = {
@@ -64,7 +80,9 @@ class AuthorizationBroker:
         self._ttl = grant_ttl_seconds
         self._max_bytes = max_file_bytes
         self._clock = clock
+        self._command_worker = command_worker
         self._lock = threading.Lock()
+        self._fs_lock = threading.Lock()
         self._grants: dict[str, Grant] = {}
         self._audit: list[AuditEvent] = []
 
@@ -87,7 +105,13 @@ class AuthorizationBroker:
         if request.user_id != principal.user_id:
             self._record("grant", principal.user_id, request.target, False, "principal_mismatch")
             raise AuthorizationError("principal_mismatch", "request user does not match principal")
-        if request.operation not in (OperationType.READ_FILE,):
+        if request.operation not in (
+            OperationType.READ_FILE,
+            OperationType.CREATE_FILE,
+            OperationType.OVERWRITE_FILE,
+            OperationType.DELETE_FILE,
+            OperationType.RUN_COMMAND,
+        ):
             self._record("grant", principal.user_id, request.target, False, "unsupported_operation")
             raise AuthorizationError("unsupported_operation", "operation is not authorized")
         user_scopes = self._account_scopes.get(principal.user_id, ())
@@ -95,25 +119,37 @@ class AuthorizationBroker:
             self._record("grant", principal.user_id, request.target, False, "account_not_authorized")
             raise AuthorizationError(
                 "account_not_authorized",
-                "account is not authorized for host file reads",
+                "account is not authorized for host operations",
             )
-        try:
-            canonical = canonicalize_target(self._root, request.target)
-        except AuthorizationError as exc:
-            self._record("grant", principal.user_id, request.target, False, exc.code)
-            raise
-        try:
-            allowed_scope_root = match_account_scope(self._root, canonical, user_scopes)
-        except AuthorizationError as exc:
-            self._record("grant", principal.user_id, request.target, False, exc.code)
-            raise
-        if allowed_scope_root is None:
-            self._record("grant", principal.user_id, request.target, False, "outside_account_scope")
-            raise AuthorizationError(
-                "outside_account_scope",
-                "target is outside this account's authorized scope",
-            )
-        if parameters_digest(request.operation, canonical) != request.parameters_digest and request.parameters_digest:
+        if request.operation is OperationType.RUN_COMMAND:
+            try:
+                canonical = CommandPolicy.validate(request.target)
+            except AuthorizationError as exc:
+                self._record("grant", principal.user_id, request.target, False, exc.code)
+                raise
+            allowed_scope_root = ""
+        else:
+            try:
+                if request.operation is OperationType.CREATE_FILE:
+                    canonical = canonicalize_destination(self._root, request.target)
+                else:
+                    canonical = canonicalize_target(self._root, request.target)
+            except AuthorizationError as exc:
+                self._record("grant", principal.user_id, request.target, False, exc.code)
+                raise
+            try:
+                allowed_scope_root = match_account_scope(self._root, canonical, user_scopes)
+            except AuthorizationError as exc:
+                self._record("grant", principal.user_id, request.target, False, exc.code)
+                raise
+            if allowed_scope_root is None:
+                self._record("grant", principal.user_id, request.target, False, "outside_account_scope")
+                raise AuthorizationError(
+                    "outside_account_scope",
+                    "target is outside this account's authorized scope",
+                )
+        expected_digest = operation_digest(request.operation.value, canonical, request.payload_digest)
+        if request.parameters_digest and request.parameters_digest != expected_digest:
             self._record("grant", principal.user_id, request.target, False, "parameter_mismatch")
             raise AuthorizationError("parameter_mismatch", "parameters digest does not match")
         now = self._clock()
@@ -123,10 +159,12 @@ class AuthorizationBroker:
             conversation_id=request.conversation_id,
             operation=request.operation,
             canonical_target=canonical,
-            parameters_digest=parameters_digest(request.operation, canonical),
+            parameters_digest=expected_digest,
             issued_at=now,
             expires_at=now + self._ttl,
             allowed_root=allowed_scope_root,
+            payload_digest=request.payload_digest,
+            max_bytes=self._max_bytes,
         )
         with self._lock:
             self._grants[grant.grant_id] = grant
@@ -204,3 +242,206 @@ class AuthorizationBroker:
                 expires_at=grant.expires_at,
             )
         )
+
+    # ------------------------------------------------------------------
+    # Controlled file commits and command execution (A12 P1-03)
+    # ------------------------------------------------------------------
+    def _authorize_and_consume(
+        self,
+        principal: Principal,
+        operation: OperationType,
+        target: str,
+        *,
+        payload_digest: str = "",
+        conversation_id: str = "",
+        max_bytes: int | None = None,
+    ) -> Grant:
+        request = AuthorizationRequest(
+            user_id=principal.user_id,
+            conversation_id=conversation_id,
+            operation=operation,
+            target=target,
+            payload_digest=payload_digest,
+        )
+        grant = self.issue_grant(principal, request)
+        if max_bytes is not None and max_bytes > self._max_bytes:
+            self._record(operation.value, principal.user_id, grant.canonical_target, False, "too_large")
+            raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
+        return self.consume_grant(grant.grant_id)
+
+    @staticmethod
+    def _verify_grant(grant: Grant, operation: OperationType, root: str) -> str:
+        if grant.operation is not operation:
+            raise AuthorizationError("operation_mismatch", "grant operation does not match")
+        if grant.consumed_at is None or grant.max_uses != 0:
+            raise AuthorizationError("not_consumed", "grant was not consumed exactly once")
+        expected = operation_digest(operation.value, grant.canonical_target, grant.payload_digest)
+        if grant.parameters_digest != expected:
+            raise AuthorizationError("parameter_mismatch", "grant parameters were modified")
+        return grant.canonical_target
+
+    def create_file(
+        self, principal: Principal, target: str, data: bytes, *, conversation_id: str = ""
+    ) -> str:
+        """Only-create commit: never overwrites or follows an existing path."""
+        if len(data) > self._max_bytes:
+            self._record("create_file", principal.user_id, target, False, "too_large")
+            raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
+        data_digest = hashlib.sha256(data).hexdigest()
+        try:
+            grant = self._authorize_and_consume(
+                principal, OperationType.CREATE_FILE, target,
+                payload_digest=data_digest, conversation_id=conversation_id,
+                max_bytes=len(data),
+            )
+            with self._fs_lock:
+                canonical = self._verify_grant(grant, OperationType.CREATE_FILE, self._root)
+                actual = canonicalize_destination(self._root, canonical)
+                if os.path.normcase(actual) != os.path.normcase(canonical):
+                    raise AuthorizationError("target_changed", "destination changed after authorization")
+                digest = hashlib.sha256(data).hexdigest()
+                if digest != grant.payload_digest:
+                    raise AuthorizationError("payload_mismatch", "payload does not match grant")
+                scope = match_account_scope(
+                    self._root, canonical, self._account_scopes.get(principal.user_id, ())
+                )
+                if scope is None:
+                    raise AuthorizationError("outside_account_scope", "target left account scope")
+                fd = os.open(canonical, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except Exception:
+                    try:
+                        os.unlink(canonical)
+                    except OSError:
+                        pass
+                    raise
+        except AuthorizationError as exc:
+            self._record("create_file", principal.user_id, target, False, exc.code)
+            raise
+        except Exception as exc:
+            self._record("create_file", principal.user_id, target, False, "commit_failure")
+            raise AuthorizationError("commit_failure", f"controlled commit failed: {exc}") from exc
+        self._record("create_file", principal.user_id, grant.canonical_target, True, "executed")
+        return grant.canonical_target
+
+    def overwrite_file(
+        self, principal: Principal, target: str, data: bytes, expected_sha256: str,
+        *, conversation_id: str = "",
+    ) -> str:
+        """Overwrite requires a single-use grant bound to target, old and new digests."""
+        if len(data) > self._max_bytes:
+            self._record("overwrite_file", principal.user_id, target, False, "too_large")
+            raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
+        data_digest = hashlib.sha256(data).hexdigest()
+        payload = f"{expected_sha256.strip().lower()}:{data_digest}"
+        try:
+            grant = self._authorize_and_consume(
+                principal, OperationType.OVERWRITE_FILE, target,
+                payload_digest=payload, conversation_id=conversation_id,
+                max_bytes=len(data),
+            )
+            with self._fs_lock:
+                canonical = self._verify_grant(grant, OperationType.OVERWRITE_FILE, self._root)
+                actual = canonicalize_target(self._root, canonical)
+                if os.path.normcase(actual) != os.path.normcase(canonical):
+                    raise AuthorizationError("target_changed", "target changed after authorization")
+                old_sha, new_sha = grant.payload_digest.split(":", 1)
+                if self._sha256_file(canonical) != old_sha:
+                    raise AuthorizationError("precondition_failed", "existing content changed")
+                if hashlib.sha256(data).hexdigest() != new_sha:
+                    raise AuthorizationError("payload_mismatch", "payload does not match grant")
+                temp = f"{canonical}.echo-{secrets.token_hex(8)}.tmp"
+                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    # Re-check links and content immediately before the atomic swap.
+                    if os.path.normcase(canonicalize_target(self._root, canonical)) != os.path.normcase(canonical):
+                        raise AuthorizationError("target_changed", "target changed during overwrite")
+                    if self._sha256_file(canonical) != old_sha:
+                        raise AuthorizationError("precondition_failed", "existing content changed")
+                    os.replace(temp, canonical)
+                finally:
+                    if os.path.lexists(temp):
+                        try:
+                            os.unlink(temp)
+                        except OSError:
+                            pass
+        except AuthorizationError as exc:
+            self._record("overwrite_file", principal.user_id, target, False, exc.code)
+            raise
+        except Exception as exc:
+            self._record("overwrite_file", principal.user_id, target, False, "commit_failure")
+            raise AuthorizationError("commit_failure", f"controlled overwrite failed: {exc}") from exc
+        self._record("overwrite_file", principal.user_id, grant.canonical_target, True, "executed")
+        return grant.canonical_target
+
+    def delete_file(
+        self, principal: Principal, target: str, expected_sha256: str,
+        *, conversation_id: str = "",
+    ) -> str:
+        try:
+            grant = self._authorize_and_consume(
+                principal, OperationType.DELETE_FILE, target,
+                payload_digest=expected_sha256.strip().lower(),
+                conversation_id=conversation_id,
+            )
+            with self._fs_lock:
+                canonical = self._verify_grant(grant, OperationType.DELETE_FILE, self._root)
+                actual = canonicalize_target(self._root, canonical)
+                if os.path.normcase(actual) != os.path.normcase(canonical):
+                    raise AuthorizationError("target_changed", "target changed after authorization")
+                if self._sha256_file(canonical) != grant.payload_digest:
+                    raise AuthorizationError("precondition_failed", "existing content changed")
+                os.unlink(canonical)
+        except AuthorizationError as exc:
+            self._record("delete_file", principal.user_id, target, False, exc.code)
+            raise
+        except Exception as exc:
+            self._record("delete_file", principal.user_id, target, False, "commit_failure")
+            raise AuthorizationError("commit_failure", f"controlled delete failed: {exc}") from exc
+        self._record("delete_file", principal.user_id, grant.canonical_target, True, "executed")
+        return grant.canonical_target
+
+    def run_command(
+        self, principal: Principal, program: str, args: Sequence[str] = (),
+        *, conversation_id: str = "",
+    ) -> CommandResult:
+        try:
+            normalized = CommandPolicy.validate(program, tuple(args))
+        except AuthorizationError as exc:
+            self._record("run_command", principal.user_id, program, False, exc.code)
+            raise
+        payload = hashlib.sha256(("\x1f".join((normalized, *args))).encode("utf-8")).hexdigest()
+        try:
+            grant = self._authorize_and_consume(
+                principal, OperationType.RUN_COMMAND, normalized,
+                payload_digest=payload, conversation_id=conversation_id,
+            )
+            if self._command_worker is None:
+                raise AuthorizationError("command_worker_unavailable", "isolated command worker is not configured")
+            with self._fs_lock:
+                self._verify_grant(grant, OperationType.RUN_COMMAND, self._root)
+                result = self._command_worker.run(normalized, tuple(args))
+        except AuthorizationError as exc:
+            self._record("run_command", principal.user_id, normalized, False, exc.code)
+            raise
+        except Exception as exc:
+            self._record("run_command", principal.user_id, normalized, False, "worker_failure")
+            raise AuthorizationError("worker_failure", f"isolated command failed: {exc}") from exc
+        self._record("run_command", principal.user_id, normalized, True, f"exit={result.exit_code}")
+        return result
+
+    @staticmethod
+    def _sha256_file(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()

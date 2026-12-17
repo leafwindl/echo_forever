@@ -12,10 +12,12 @@ def get_host_isolation_broker(allowed_root: str, account_scopes_json: str = "") 
     # serve every other route without the Windows runtime module.
     from features.host_isolation.infrastructure.appcontainer import AppContainerFileWorker
 
+    worker = AppContainerFileWorker(timeout_seconds=30.0)
     return AuthorizationBroker(
         allowed_root,
-        AppContainerFileWorker(timeout_seconds=30.0),
+        worker,
         account_scopes=parse_account_scopes(account_scopes_json),
+        command_worker=worker,
     )
 
 
