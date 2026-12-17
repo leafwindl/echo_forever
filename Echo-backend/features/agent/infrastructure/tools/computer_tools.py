@@ -186,6 +186,11 @@ def register_computer_tools(registry: ToolRegistry) -> None:
         )
 
     async def click_handler(context: ToolExecutionContext, arguments: BaseModel):
+        return _failed(
+            "computer_click",
+            "host_execution_requires_broker",
+            "通用桌面控制尚未接入隔离的 Desktop Interaction Worker，当前已关闭。",
+        )
         parsed = ComputerClickArguments.model_validate(arguments)
         return await _run_computer_action(
             context=context,
@@ -196,6 +201,11 @@ def register_computer_tools(registry: ToolRegistry) -> None:
         )
 
     async def type_handler(context: ToolExecutionContext, arguments: BaseModel):
+        return _failed(
+            "computer_type",
+            "host_execution_requires_broker",
+            "通用桌面控制尚未接入隔离的 Desktop Interaction Worker，当前已关闭。",
+        )
         parsed = ComputerTypeArguments.model_validate(arguments)
         return await _run_computer_action(
             context=context,
@@ -206,6 +216,11 @@ def register_computer_tools(registry: ToolRegistry) -> None:
         )
 
     async def key_handler(context: ToolExecutionContext, arguments: BaseModel):
+        return _failed(
+            "computer_key",
+            "host_execution_requires_broker",
+            "通用桌面控制尚未接入隔离的 Desktop Interaction Worker，当前已关闭。",
+        )
         parsed = ComputerKeyArguments.model_validate(arguments)
         return await _run_computer_action(
             context=context,
@@ -230,6 +245,11 @@ def register_computer_tools(registry: ToolRegistry) -> None:
         return result.ok, result.output, result.exit_code
 
     async def exec_handler(context: ToolExecutionContext, arguments: BaseModel):
+        return _failed(
+            "computer_exec",
+            "host_execution_requires_broker",
+            "宿主命令执行尚未接入隔离的 Command Worker，当前已关闭。",
+        )
         parsed = ComputerExecArguments.model_validate(arguments)
         # 内部等待必须短于工具注册的 100 秒，否则会被工具层先取消
         ok, output, exit_code = await _run_remote_command(
@@ -313,6 +333,11 @@ def register_computer_tools(registry: ToolRegistry) -> None:
         )
 
     async def launch_handler(context: ToolExecutionContext, arguments: BaseModel):
+        return _failed(
+            "computer_launch",
+            "host_execution_requires_broker",
+            "宿主程序启动尚未接入隔离的 Command Worker，当前已关闭。",
+        )
         parsed = ComputerLaunchArguments.model_validate(arguments)
         return await _run_computer_action(
             context=context,
