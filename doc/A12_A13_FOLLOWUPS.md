@@ -88,4 +88,9 @@
 
 - 已关闭：P1-01 提醒快路径提交服务端绑定待确认请求，可信 API 可确认；P1-02 `PendingConfirmation` 保留 `trigger_message`，确认恢复设置 `is_confirmation_resume`，关闭自主调度时确认后仍合法创建一次并继续校验归属/参数/业务限制；P1-04 网页、微信工具、手机 OCR 三类生产工具来源贯通并各自端到端验证零外发。
 - 仍待后续（P1）：**A12 P1-03 未完成**——Command Worker 与程序级命令策略、Desktop Interaction Worker 与目标校验、受控写入/only-create 提交及覆盖删除授权、最小授权 IPC 与跨重启防重放、实际 Windows 权限/子进程验证；因此 S3 仍 BLOCKED。A13：真实微信入站队列 → Agent 全链、语音转写、视频字幕、附件、长期记忆等领域来源覆盖；统一应用层 EffectPolicy；真实 APP 确认页面/客户端消费者与 SSE 通知；多进程/持久化确认服务。
-- 本轮验证：定向 + 受影响回归 **183 passed, 137 subtests passed**；架构检查与 `git diff --check` 通过；未重跑全量后端。A13-03 结案状态保持不变；S4 部分关闭但完整准入未通过，阶段 C 继续阻断。
+- 本轮验证：定向 + 受影响回归 **183 passed, 137 subtests passed**；全量后端 **867 passed, 153 skipped, 0 failed, 215 subtests passed**；架构检查与 `git diff --check` 通过。A13-03 结案状态保持不变；S4 部分关闭但完整准入未通过，阶段 C 继续阻断。
+
+## 第九轮状态：A12 受控文件提交与命令白名单（2026-12-18，基于 `9519ff4`）
+
+- 已落地（PARTIAL）：Broker + 认证 HTTP 受控文件 create/overwrite/delete（一次性授权绑定目标、旧/新内容摘要；only-create 拒绝覆盖；重解析点/硬链接复核；原子替换；审计）；程序级命令白名单（仅 `whoami.exe`/`hostname.exe` 无参数）与真实 AppContainer 命令执行；`test_host_isolation_ops.py` 9 例新增（含真实 Windows 集成 1 例）。`test_host_isolation_ops.py + test_host_isolation.py` → **24 passed, 6 subtests passed**；全量后端 **876 passed, 153 skipped, 0 failed, 221 subtests passed**；架构检查通过；实现提交 `8123ecc`。
+- 仍待后续（P1）：Desktop Interaction Worker（目标应用/窗口身份校验、有限业务动作、观察与控制授权分离）；Named Pipe/Loopback 最小授权 IPC 与 Worker 重启后过期授权不可复用真实 Windows 实测；文件/命令入口的真实 APP 确认端到端与旧宿主入口剩余 `desktop_*` 业务动作逐一收口；子/孙进程隔离专项验收；确认服务持久化/多进程化与 APP 确认 UI/SSE。S3 仍 BLOCKED，阶段 C 继续阻断，不 Push。

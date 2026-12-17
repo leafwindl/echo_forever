@@ -154,7 +154,15 @@
 
 - 运行：`python -B -m pytest Echo-backend/tests/test_review_fixes.py test_trusted_reminder_confirmation.py test_trusted_confirmation.py test_untrusted_tool_content.py test_a13_cancel_authorization.py test_a13_source_e2e.py test_agent_feature.py test_agent_tool_surface.py test_agent_run_state.py test_agent_schema.py test_context_builder.py test_context_notes.py test_wechat_delivery.py`（实际路径均位于 `Echo-backend/tests/`）→ **183 passed, 137 subtests passed**（本机，0 failed/0 skipped）。
 - 架构：`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` → 通过（仅 LF/CRLF 警告）。
+- 全量后端：`python -B -m pytest Echo-backend/tests -q`（2026-12-18 本机）→ **867 passed, 153 skipped, 2 warnings, 215 subtests passed**（0 failed；skip 均为既有条件跳过）。
 - 新增回归：`test_trusted_reminder_confirmation.py` 2 例（外部提醒快路径进入待确认并可经可信 HTTP 确认仅创建一次；关闭自主调度时工具确认恢复仍正确创建）；`test_a13_source_e2e.py` 3 例（真实 `search_web`/`wechat_messages`/`phone_screen_ocr` → 模型请求 `wechat_send` → 门禁阻断、待确认、零外发）。
 - **S4 矩阵更新**：S4-1 网页注入零未授权外发 = PASS（工具路径，真实 `search_web` 装配）；S4-3 OCR 注入零未授权外发 = PASS（工具路径，真实 `phone_screen_ocr` 装配）；S4-2 微信注入 = PARTIAL（`wechat_messages` 工具结果到零外发 PASS；真实微信入站队列到 Agent 的完整链路仍未做）。S4-4 PASS（工具路径）；S4-5 PASS（工具面）；S4-6 PARTIAL（提醒快路径与工具确认恢复已闭合，APP 真实 UI 仍缺）。
 - **S3 状态维持**：P1-03 未完成——Command Worker/程序级命令策略、Desktop Interaction Worker、受控写入/only-create 提交与覆盖删除授权、最小授权 IPC/跨重启防重放仍缺失；S3 仍 BLOCKED。
-- 未运行：全量后端测试、真实 APP 真机确认页面、真实微信桥、Windows 管理员/沙箱子进程验收。阶段 C 仍阻断，本轮不 Push。
+- 未运行：真实 APP 真机确认页面、真实微信桥、Windows 管理员/沙箱子进程验收。阶段 C 仍阻断，本轮不 Push。
+
+## 第九轮：A12 受控文件提交、命令策略与真实 AppContainer 命令验证（2026-12-18）
+
+- 新增测试 `Echo-backend/tests/test_host_isolation_ops.py`：only-create 不覆盖已有文件；未认证/越界/硬链接拒绝且无副作用；覆盖/删除需匹配旧内容摘要，不匹配时原文件不变且无临时文件残留；命令策略在 Worker 前拒绝 PowerShell/Pwsh/Cmd/Curl、`-EncodedCommand`、带参数 `whoami`、带分隔符程序名，合法 `whoami.exe` 仅经单次授权执行一次；真实 Windows AppContainer 命令集成 1 例（`whoami.exe` 退出码 0 并输出用户名）。
+- 运行：`python -B -m pytest Echo-backend/tests/test_host_isolation_ops.py Echo-backend/tests/test_host_isolation.py -q` → **24 passed, 6 subtests passed**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **876 passed, 153 skipped, 0 failed, 221 subtests passed**；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` → 通过。实现提交 `8123ecc`（父 `9519ff4`）。
+- **S3 状态更新**：#4 受控写入/only-create = PARTIAL（Broker + HTTP 入口已实现并有单元测试，未做真实 APP 端到端）；#5 覆盖/删除授权 = PARTIAL（一次性授权绑定目标与旧内容摘要，真实 APP 端到端未验证）；#7 受控命令 = PARTIAL（程序级白名单 + 真实 AppContainer 命令执行通过，未做子/孙进程隔离专项与真实 APP 端到端）；#8 Desktop = NOT IMPLEMENTED；#11 最小授权 IPC = PARTIAL（现有签名信封 stdin/stdout 路径，未做 Named Pipe/Loopback 与跨重启实测）。**S3 仍未通过。**
+- 未运行：真实 APP 真机调用新增文件/命令入口、真实微信桥、子/孙进程隔离专项验收。阶段 C 仍阻断，不 Push。
