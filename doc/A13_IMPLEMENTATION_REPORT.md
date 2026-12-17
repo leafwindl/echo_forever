@@ -98,3 +98,11 @@
   - 架构：`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` → **通过**（仅 LF/CRLF 工作区警告）。
   - 旧 `test_agent_feature.py::AgentOrchestrationTests::test_call_cancel_is_only_exposed_after_listing_owned_schedules` 已更新为通过一次性授权服务签发匹配 grant，继续验证“列出 owned 日程后只暴露 cancel 工具”的正向路径，不再使用自然语言白名单。
 - **结论边界**：本轮只关闭 A13-03 取消授权；S3/S4 完整验收与阶段 C 准入维持 FAIL/未通过。真实用户可信确认入口、全量来源覆盖、A12 Command/Desktop Worker 等仍按 Follow-up 处理。
+
+## 第七轮：接通生产可信确认入口（2026-12-17，基于 `7a5b0ce`）
+
+- **确认闭环**：新增 `Echo-backend/features/agent/application/confirmations.py`。命中 `HIGH_RISK` 门禁且存在不可信来源时，`ToolExecutor` 在 handler 前返回 `untrusted_high_risk_requires_confirmation` 并生成待确认请求（`data.confirmation_id`），服务端绑定当前 `user_id`、`conversation_id`、`conversation_mode`、`run_id`、工具、操作类型、规范化参数摘要、不可信来源及过期时间。
+- **可信确认入口**：已认证 HTTP API `GET /chat/confirmations`、`POST /chat/confirmations/{id}/confirm`、`POST /chat/confirmations/{id}/reject`（`Depends(get_current_user)`）。确认时校验请求归属、pending 状态、未过期、参数摘要未变化，再调用现有 `UserAuthorizationService.issue_grant` 签发一次性授权，经原有 `ToolExecutor/ToolTrustGate` 校验并执行一次；执行结果写回确认记录。拒绝只改变状态；跨用户、参数变化、过期、已消费/重放、并发第二次确认均不执行 handler。模型/工具/外部消息不能签发授权。
+- **行为边界**：确认服务当前为进程内存储（重启丢失、不跨进程），尚无 APP 页面/SSE 主动推送；客户端可通过上述 API 轮询/确认/拒绝。主人语音等带不可信来源的高风险取消在无匹配授权时仍返回确认错误；现在可由登录用户通过上述可信 API 列出并确认该请求后执行一次。此限制已进入 Follow-up。
+- **验证（2026-12-17）**：新增 `Echo-backend/tests/test_trusted_confirmation.py` 6 例（待确认无副作用、跨用户拒绝、确认成功一次、重放拒绝、拒绝/过期/参数变化零执行、认证 HTTP 入口列表/确认/拒绝/跨用户/未认证），定向 `test_host_execution_closed.py + test_agent_tool_surface.py + test_trusted_confirmation.py + test_untrusted_tool_content.py + test_review_fixes.py` → **40 passed**；受影响 Chat/Agent/Desktop 回归 → **224 passed, 3 skipped**；全量 → **859 passed, 3 failed, 153 skipped**（3 failed 为本机 AppContainer 环境阻断）；架构检查通过，`git diff --check` 通过。
+- **结论边界**：P0 后端可信确认闭环已可运行；A13 全入口来源覆盖、应用层 EffectPolicy、真实 APP UI/SSE、多进程确认存储等仍未全量验收，**S4 仍未通过，阶段 C 仍阻断**。

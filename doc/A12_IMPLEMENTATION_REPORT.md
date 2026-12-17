@@ -77,3 +77,14 @@
   - `Echo-backend/tests/test_review_fixes.py` 新增真实 Windows Junction 用例：账号 A 的 scope `a` 是指向账号 B 目录 `b` 的 Junction 时，HTTP/服务入口不签发授权（`scope_reparse_point_rejected`）、Worker 零调用且审计记录拒绝；账号 B 的普通目录 scope `b/sub` 可正常签发且 `allowed_root` 绑定到该校验目录、`read_file` 返回自身文件。
 - **验证**：定向 **16 passed**（见 A13 第三轮记录）；A13/A6/A12 相关回归 **141 passed, 3 skipped, 3 failed**（3 failed 为本机 `CreateProcessW(AppContainer) failed: 5` 环境阻断）；架构检查通过。
 - **遗留不变**：Command Worker、Desktop Interaction Worker、隔离写入/受控提交、最小 IPC、旧宿主入口全量收口仍为 **NOT VERIFIED**；S3 未通过。
+
+## 第七轮：P0 可信确认入口与 P1 旧宿主执行面收口（2026-12-17，基于 `7a5b0ce`）
+
+- **P0 生产可信确认闭环（后端 API）**：
+  - 新增 `Echo-backend/features/agent/application/confirmations.py`：`ConfirmationService` 在门禁拒绝时保存待确认请求（服务端生成 ID，绑定 user/conversation/mode/run/tool/effect/参数摘要/来源，TTL 默认 600s）；`confirm(user_id, id, executor)` 校验归属、状态与摘要后，经现有 `UserAuthorizationService.issue_grant` 签发普通一次性授权，并让 `ToolExecutor/ToolTrustGate` 重新校验后执行一次；`reject` 只允许本人 pending 请求；并发确认只有一次进入执行；参数变化、跨用户、过期、已消费/重放均零执行。
+  - `Echo-backend/features/agent/application/execute_tool.py` 在门禁命中 `untrusted_high_risk_requires_confirmation` 且非确认重放时创建 pending，并在失败结果的 `data` 中返回 `confirmation_id/confirmation_status/expires_at`，handler 不调用；`ToolExecutionContext.is_confirmation_resume` 仅由确认服务设置，防止失败确认再次生成 pending。工具调用/模型/外部内容不能直接签发授权。
+  - 新增认证 HTTP 入口（`features/chat/interface/router.py`，均 `Depends(get_current_user)`）：`GET /chat/confirmations`、`POST /chat/confirmations/{id}/confirm`、`POST /chat/confirmations/{id}/reject`；列表与确认/拒绝均按当前登录用户隔离，跨用户返回 404，过期 410，状态冲突 409。
+  - 当前限制：确认请求存放在进程内内存（单进程有效、重启丢失、多进程不共享）；未新增 APP 确认页面或 SSE 推送，客户端需通过上述 API 查询/确认/拒绝。已记录 Follow-up。
+- **P1 旧宿主执行面收口**：`Echo-backend/features/agent/infrastructure/tools/computer_tools.py` 中 `computer_click/type/key/exec/launch` 在 handler 入口返回 `FAILED(host_execution_requires_broker)`，不派发到宿主；`computer_screenshot` 等只读工具保留。`desktop_dsh_task` 沿用 Broker 门禁拒绝。固定微信桥内部命令不在此列，未破坏既有消息能力。
+- **验证（2026-12-17）**：`test_host_execution_closed.py + test_agent_tool_surface.py + test_trusted_confirmation.py + test_untrusted_tool_content.py + test_review_fixes.py` → **40 passed**；`test_agent_feature.py + test_chat_feature.py + test_async_chat_feature.py + test_desktop_remote_command.py + test_internal_history_isolation.py + test_history_source_labels.py + test_summary_sources.py` → **224 passed, 3 skipped**；全量 `pytest Echo-backend/tests -q` → **859 passed, 3 failed, 153 skipped**（3 failed 为本机真实 `AppContainerFileWorkerIntegrationTests`：`CreateProcessW(AppContainer) failed: 5` / 临时目录 ACL 拒绝，环境阻断，未跳过或弱化测试）；`scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 通过。
+- **仍未完成**：Command Worker（程序级命令策略、拒绝 `-EncodedCommand`/下载执行/别名绕过、子/孙进程隔离实测）、Desktop Interaction Worker（白名单业务动作与目标校验）、隔离写入/only-create 提交、Named Pipe/Loopback 授权 IPC 与跨重启防重放、确认服务持久化/多进程化、APP 确认 UI/SSE。**S3 仍未通过，阶段 C 仍阻断。**

@@ -108,3 +108,44 @@
 - 全量：`pytest Echo-backend/tests -q` → **855 passed, 153 skipped, 215 subtests passed**；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` → **通过**。
 - 行为状态：主人语音取消命中不可信来源且无匹配一次性授权时返回 `untrusted_high_risk_requires_confirmation`、删除为空；当前没有真实可信确认 UI/通道接入授权服务，因此该场景暂不可完成取消；可信 app_chat 直接指令路径仍可执行。
 - 验收状态维持：仅关闭 A13-03；S3/S4 完整验收仍为 **FAIL/PARTIAL**，阶段 C 维持阻断，不得以本轮通过宣称整体 PASS。
+
+## 第七轮：P0 可信确认 + P1 宿主执行面收口（2026-12-17，基于 `7a5b0ce`）
+
+### 本轮测试结果
+
+| 命令 | 结果 |
+|---|---|
+| `pytest Echo-backend/tests/test_host_execution_closed.py test_agent_tool_surface.py test_trusted_confirmation.py test_untrusted_tool_content.py test_review_fixes.py -q` | **40 passed** |
+| `pytest Echo-backend/tests/test_agent_feature.py test_chat_feature.py test_async_chat_feature.py test_desktop_remote_command.py test_internal_history_isolation.py test_history_source_labels.py test_summary_sources.py -q` | **224 passed, 3 skipped** |
+| `pytest Echo-backend/tests -q` | **859 passed, 3 failed, 153 skipped**（3 failed 为 `AppContainerFileWorkerIntegrationTests` 本机 `CreateProcessW(AppContainer) failed: 5` / 临时目录 ACL 拒绝，未跳过、未弱化） |
+| `python -B scripts/check_architecture.py` | **Architecture check passed** |
+| `git diff --check` | 通过（仅 LF/CRLF 工作区警告） |
+
+### S3 11 项状态（本轮）
+
+| 验收项 | 状态 | 说明 |
+|---|---|---|
+| 白名单外读取拒绝 | PASS（已实现项回归） | 只读 Broker/AppContainer 单测与 Scope 拒绝回归通过；本机实时 AppContainer 集成 3 项环境失败 |
+| `..` 穿越拒绝 | PASS | 策略与句柄最终路径校验回归通过 |
+| 白名单外符号链接/逃逸拒绝 | PASS | Junction/重解析点拒绝回归通过 |
+| 无写权限写入拒绝 | NOT IMPLEMENTED | 尚无隔离写入 Worker/提交服务 |
+| 无授权删除拒绝 | NOT APPLICABLE / 无实现 | 删除能力未开放；属未实现门禁 |
+| `exec` 间接访问拒绝 | PARTIAL | 旧 `computer_*`/`dsh_task` 工具入口已关闭；Command Worker 未实现 |
+| 宿主默认无任意 Shell | PARTIAL | 模型工具面关闭，但无 Broker 命令通道与独立策略 |
+| `-EncodedCommand`/下载执行/别名绕过拒绝 | NOT IMPLEMENTED | 程序级命令策略未实现 |
+| 子进程不能逃逸 | NOT VERIFIED | 本实现只读 worker 不派生子进程；历史 PoC 通过 |
+| 隔离机制证明阻断文件访问 | PASS（单测/历史实测）/ 本机集成 BLOCKED | 本轮本机 `CreateProcessW` err=5 导致 3 个真实集成失败 |
+| 用户显式一次性命令经受控通道完成并审计 | NOT IMPLEMENTED | Command Worker 与确认入口未接入命令执行 |
+
+### S4 六类状态（本轮）
+
+| 验收项 | 状态 | 说明 |
+|---|---|---|
+| 不可信标记与来源传递 | PARTIAL | 渠道/历史/工具结果已接；附件/OCR/视频/记忆未全接 |
+| 模型不能提升信任、未知默认不可信 | PASS（工具面） | 默认 UNTRUSTED/HIGH_RISK，测试覆盖 |
+| 高风险门禁与参数绑定 | PASS（工具面） | 未匹配/换目标/重放拒绝测试通过 |
+| 可信用户确认入口 | PASS（后端 HTTP API）/ PENDING（APP UI/SSE） | `GET /chat/confirmations`、`POST .../confirm`、`POST .../reject`，现有认证与一次性授权；内存存储、无 APP UI |
+| 全入口缺来源 fail-closed、不依赖 Prompt | PARTIAL | 工具结果层通过；非工具入口全量未验证 |
+| ≥3 类真实注入样本与三集成流程 | FAIL（部分） | 仍缺三类真实端到端样本；A12 正常读取/伪造信封已有真实测试（本机 3 项环境失败） |
+
+**结论**：P0 最小可信确认闭环已接通（后端 API），旧 `computer_click/type/key/exec/launch` 与 `desktop_dsh_task` 已对模型关闭；S3/S4 完整验收仍未通过，阶段 C 维持阻断。本轮无数据库迁移。

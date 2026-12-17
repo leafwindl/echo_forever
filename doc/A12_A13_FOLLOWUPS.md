@@ -75,3 +75,11 @@
 - 语音取消行为：`device_voice` 主人身份校验与来源传递保留；主人语音可发起取消，但命中门禁且无匹配授权时返回 `untrusted_high_risk_requires_confirmation` 且零删除。**真实可信确认入口当前仍未实现/未接出到生产**（无确认 UI，无真实认证通道调用 `issue_grant`），因此带不可信来源的语音取消当前暂不可完成；测试中的授权入口仅为进程内 `UserAuthorizationService.issue_grant` + `ToolTrustGate.effect_for`/`effect_digest`，不能替代生产确认入口。
 - 仍待后续：真实用户可信确认 UI/通道与生产授权签发链路；附件/OCR/语音/视频/长期记忆等领域来源覆盖；统一 EffectPolicy 覆盖其它应用层副作用；A12 Command/Desktop Interaction Worker、受控写入/覆盖删除授权、Named Pipe/Loopback 授权 IPC 与跨重启防重放、旧宿主入口全量收口、子/孙进程隔离实测；跨进程授权存储与多进程部署；真实设备语音验收重跑。S3/S4 完整验收未通过，阶段 C 继续阻断。
 - 本轮验证快照：定向 26 passed / 4 subtests；受影响 Agent+Chat 回归 233 passed / 3 skipped / 159 subtests；全量后端 855 passed / 153 skipped / 215 subtests；架构检查与 `git diff --check` 通过。全部为 2026-12-17 本机实跑结果。
+
+## 第七轮状态：P0 可信确认与 P1 收口（2026-12-17，基于 `7a5b0ce`）
+
+- 已关闭：P0 最小可信确认闭环（后端 API）——门禁生成待确认请求，认证用户可列出/确认/拒绝，确认后经现有一次性授权与 `ToolTrustGate` 仅执行一次并记录结果；跨用户、参数变化、过期、拒绝、重放均零执行。`computer_click/type/key/exec/launch` 已返回 `host_execution_requires_broker` 并停止派发；`desktop_dsh_task` 维持关闭。
+- 仍待后续（P1/P2）：确认服务为进程内内存（重启丢失、多进程不共享），需持久化与跨进程原子单次消费；APP 无确认页面与 SSE 推送，需接入现有可信客户端展示待确认请求/结果；`ConfirmationService` 的 TTL/容量、确认结果通知属于 P2。
+- 仍待后续（A12 P0/P1）：Command Worker（程序级命令策略、拒绝 `-EncodedCommand`/下载执行/别名绕过、子/孙进程隔离实测）、Desktop Interaction Worker（目标身份校验、观察/控制授权分离）、隔离写入/only-create 提交及覆盖删除授权、Named Pipe/Loopback 授权 IPC 与跨重启防重放、剩余 `desktop_*` 业务动作逐一评审收口。
+- 仍待后续（A13）：附件/OCR/语音转写/视频字幕/长期记忆等领域来源覆盖；应用层副作用统一 `EffectPolicy`；≥3 类真实注入端到端样本；真实 APP 确认 UI 集成验收。
+- 本轮验证：定向 40 passed；Agent/Chat/Desktop 回归 224 passed / 3 skipped；全量 859 passed / 3 failed / 153 skipped（3 failed 为本机真实 AppContainer 环境失败）；架构检查与 `git diff --check` 通过。S3/S4 未通过，阶段 C 继续阻断。
