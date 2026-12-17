@@ -4,6 +4,10 @@ from collections.abc import Awaitable, Callable
 from shared.config import settings
 
 from features.agent.application.tool_availability import load_tool_availability
+from features.agent.application.confirmations import (
+    ConfirmationError,
+    get_default_confirmation_service,
+)
 from features.agent.domain.action_registry import (
     ACTION_SPECS,
     ActionSpec,
@@ -23,6 +27,7 @@ from features.agent.domain.tool_selection import (
 from features.agent.infrastructure.container import (
     get_call_agent,
     get_chat_agent,
+    get_confirmation_executor,
     get_daily_letter_agent,
     get_proactive_planner,
 )

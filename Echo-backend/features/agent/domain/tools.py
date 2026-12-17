@@ -25,6 +25,8 @@ class ToolExecutionContext:
     prior_results: tuple[AgentToolResult, ...] = field(default_factory=tuple)
     # 本轮已受污染来源（上下文血缘并入当前消息渠道/历史）。
     untrusted_sources: tuple[UntrustedSource, ...] = ()
+    # 仅由服务端确认服务在重放待确认操作时设置；模型/工具输入不能构造它。
+    is_confirmation_resume: bool = False
 
 
 class ToolArgumentsModel(Protocol):

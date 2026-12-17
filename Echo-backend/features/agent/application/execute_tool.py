@@ -14,12 +14,26 @@ from features.agent.application.authorization import (
     ToolTrustGate,
     get_default_authorization_service,
 )
+from features.agent.application.confirmations import (
+    ConfirmationService,
+    get_default_confirmation_service,
+)
+from features.agent.domain.trust import (
+    UNTRUSTED_CONFIRMATION_REQUIRED,
+    effect_digest,
+)
 
 
 class ToolExecutor:
-    def __init__(self, registry: ToolRegistry, trust_gate: ToolTrustGate | None = None):
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        trust_gate: ToolTrustGate | None = None,
+        confirmations: ConfirmationService | None = None,
+    ):
         self.registry = registry
         self.trust_gate = trust_gate or ToolTrustGate(get_default_authorization_service())
+        self.confirmations = confirmations or get_default_confirmation_service()
 
     async def execute(
         self,
@@ -98,11 +112,38 @@ class ToolExecutor:
             arguments=arguments,
         )
         if not decision.allowed:
+            pending_data: dict = {}
+            if (
+                decision.error_code == UNTRUSTED_CONFIRMATION_REQUIRED
+                and not context.is_confirmation_resume
+            ):
+                effect = self.trust_gate.effect_for(context, call.tool_name, arguments)
+                digest = effect_digest(
+                    user_id=context.user_id,
+                    conversation_id=context.conversation_id,
+                    run_id=context.agent_turn_id,
+                    effect_type=effect.effect_type,
+                    target=effect.target,
+                    parameters=effect.parameters,
+                )
+                pending = self.confirmations.create(
+                    context=context,
+                    tool_name=call.tool_name,
+                    arguments=arguments,
+                    effect_type=effect.effect_type,
+                    digest=digest,
+                )
+                pending_data = {
+                    "confirmation_id": pending.confirmation_id,
+                    "confirmation_status": "pending",
+                    "expires_at": pending.expires_at.isoformat(),
+                }
             return AgentToolResult(
                 call_id=call.call_id,
                 tool_name=call.tool_name,
                 status=AgentToolStatus.FAILED,
                 arguments=call.arguments,
+                data=pending_data,
                 error_code=decision.error_code
                 or "untrusted_high_risk_requires_confirmation",
             )

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
@@ -84,3 +84,16 @@ class ChatMessageAcceptedResponse(BaseModel):
     message: ChatHistoryMessageResponse
     turn: ChatAcceptedTurnResponse
     replayed: bool = False
+
+
+class ChatConfirmationResponse(BaseModel):
+    confirmation_id: str
+    status: str
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    effect_type: str
+    created_at: datetime
+    expires_at: datetime
+    result_status: str | None = None
+    result_error: str | None = None
+    result_data: dict[str, Any] = Field(default_factory=dict)

@@ -33,8 +33,7 @@ def _register_web_search_if_configured(registry: ToolRegistry) -> None:
     register_web_search_tool(registry, TavilyWebSearchProvider())
 
 
-@lru_cache(maxsize=1)
-def get_chat_agent() -> OrchestrateChatWithAgent:
+def _build_chat_registry() -> ToolRegistry:
     registry = ToolRegistry()
     register_sticker_tools(registry)
     register_beat_tools(registry)
@@ -47,6 +46,18 @@ def get_chat_agent() -> OrchestrateChatWithAgent:
     register_proactive_tools(registry)
     register_schedule_tools(registry)
     _register_web_search_if_configured(registry)
+    return registry
+
+
+@lru_cache(maxsize=1)
+def get_confirmation_executor() -> ToolExecutor:
+    """Trusted APP confirmation resumes the same tool surface as chat."""
+    return ToolExecutor(_build_chat_registry())
+
+
+@lru_cache(maxsize=1)
+def get_chat_agent() -> OrchestrateChatWithAgent:
+    registry = _build_chat_registry()
     chat_model = ProviderAgentConversationModel(
         max_tokens=settings.chat_max_tokens,
         disable_thinking=True,

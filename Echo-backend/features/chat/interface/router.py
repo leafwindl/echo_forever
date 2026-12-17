@@ -13,6 +13,11 @@ from shared.interface.dependencies import CurrentUser, get_current_user
 from shared.security import RateLimitExceeded, RateLimitRule, request_limiter
 
 from features.agent.domain.entities import ContentPart
+from features.agent.public import (
+    ConfirmationError,
+    get_confirmation_executor,
+    get_default_confirmation_service,
+)
 from features.chat.domain.entities import (
     ChatHistoryMessage,
     ChatQueueFullError,
@@ -23,6 +28,7 @@ from features.chat.infrastructure.events import ChatEvent, get_chat_event_broker
 from features.chat.interface.schemas import (
     AsyncChatMessageRequest,
     ChatAcceptedTurnResponse,
+    ChatConfirmationResponse,
     ChatContentPart,
     ChatHistoryMessageResponse,
     ChatHistoryResponse,
@@ -248,6 +254,62 @@ async def chat_events(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.get("/confirmations", response_model=list[ChatConfirmationResponse])
+async def list_chat_confirmations(
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+):
+    """List server-created high-risk operations awaiting this user's decision."""
+    items = get_default_confirmation_service().list_for_user(current_user.user_id)
+    return [ChatConfirmationResponse(**item.public_dict()) for item in items]
+
+
+@router.post(
+    "/confirmations/{confirmation_id}/confirm",
+    response_model=ChatConfirmationResponse,
+)
+async def confirm_chat_operation(
+    confirmation_id: str,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+):
+    """Trusted APP confirmation: mint a single-use grant and execute once."""
+    try:
+        item = await get_default_confirmation_service().confirm(
+            user_id=current_user.user_id,
+            confirmation_id=confirmation_id,
+            executor=get_confirmation_executor(),
+        )
+    except ConfirmationError as exc:
+        status_code = {
+            "confirmation_not_found": status.HTTP_404_NOT_FOUND,
+            "confirmation_expired": status.HTTP_410_GONE,
+        }.get(exc.code, status.HTTP_409_CONFLICT)
+        raise HTTPException(status_code=status_code, detail=exc.code) from exc
+    return ChatConfirmationResponse(**item.public_dict())
+
+
+@router.post(
+    "/confirmations/{confirmation_id}/reject",
+    response_model=ChatConfirmationResponse,
+)
+async def reject_chat_operation(
+    confirmation_id: str,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+):
+    """Trusted APP rejection: close the request without running its handler."""
+    try:
+        item = get_default_confirmation_service().reject(
+            user_id=current_user.user_id,
+            confirmation_id=confirmation_id,
+        )
+    except ConfirmationError as exc:
+        status_code = {
+            "confirmation_not_found": status.HTTP_404_NOT_FOUND,
+            "confirmation_expired": status.HTTP_410_GONE,
+        }.get(exc.code, status.HTTP_409_CONFLICT)
+        raise HTTPException(status_code=status_code, detail=exc.code) from exc
+    return ChatConfirmationResponse(**item.public_dict())
 
 
 @router.post("/clear", response_model=ClearChatResponse)
