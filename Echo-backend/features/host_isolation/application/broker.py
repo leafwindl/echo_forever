@@ -13,7 +13,6 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Callable, Protocol
 
 from features.host_isolation.domain.policy import (
@@ -24,8 +23,8 @@ from features.host_isolation.domain.policy import (
     OperationType,
     Principal,
     canonicalize_target,
+    match_account_scope,
     parameters_digest,
-    target_within_account_scopes,
 )
 
 logger = logging.getLogger(__name__)
@@ -103,7 +102,12 @@ class AuthorizationBroker:
         except AuthorizationError as exc:
             self._record("grant", principal.user_id, request.target, False, exc.code)
             raise
-        if not target_within_account_scopes(self._root, canonical, user_scopes):
+        try:
+            allowed_scope_root = match_account_scope(self._root, canonical, user_scopes)
+        except AuthorizationError as exc:
+            self._record("grant", principal.user_id, request.target, False, exc.code)
+            raise
+        if allowed_scope_root is None:
             self._record("grant", principal.user_id, request.target, False, "outside_account_scope")
             raise AuthorizationError(
                 "outside_account_scope",
@@ -113,11 +117,6 @@ class AuthorizationBroker:
             self._record("grant", principal.user_id, request.target, False, "parameter_mismatch")
             raise AuthorizationError("parameter_mismatch", "parameters digest does not match")
         now = self._clock()
-        try:
-            resolved_root = str(Path(self._root).resolve(strict=True))
-        except OSError as exc:
-            self._record("grant", principal.user_id, request.target, False, "allowed_root_unavailable")
-            raise AuthorizationError("allowed_root_unavailable", "allowed root is unavailable") from exc
         grant = Grant(
             grant_id=secrets.token_urlsafe(24),
             user_id=principal.user_id,
@@ -127,7 +126,7 @@ class AuthorizationBroker:
             parameters_digest=parameters_digest(request.operation, canonical),
             issued_at=now,
             expires_at=now + self._ttl,
-            allowed_root=resolved_root,
+            allowed_root=allowed_scope_root,
         )
         with self._lock:
             self._grants[grant.grant_id] = grant

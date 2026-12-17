@@ -25,6 +25,8 @@ class ToolExecutionContext:
     prior_results: tuple[AgentToolResult, ...] = field(default_factory=tuple)
     # 本轮已受污染来源（上下文血缘并入当前消息渠道/历史）。
     untrusted_sources: tuple[UntrustedSource, ...] = ()
+    # 服务端从可信用户消息与服务端日程数据推导出的显式取消范围；模型无法写入。
+    trusted_cancel_schedule_ids: tuple[str, ...] = ()
 
 
 

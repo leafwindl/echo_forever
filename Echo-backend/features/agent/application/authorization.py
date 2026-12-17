@@ -184,6 +184,21 @@ class ToolTrustGate:
         )
         if effect_class != EffectClass.HIGH_RISK or not sources:
             return PolicyDecision(allowed=True)
+        if call.tool_name == "cancel_chat_schedule":
+            schedule_id = str(getattr(arguments, "schedule_id", "") or "").strip()
+            explicitly_trusted = tuple(
+                getattr(context, "trusted_cancel_schedule_ids", ()) or ()
+            )
+            if schedule_id and schedule_id in explicitly_trusted:
+                logger.info(
+                    "authorization allowed user_id=%s conversation_id=%s run_id=%s "
+                    "tool=%s explicit_trusted_cancel=true",
+                    context.user_id,
+                    context.conversation_id,
+                    context.agent_turn_id,
+                    call.tool_name,
+                )
+                return PolicyDecision(allowed=True)
         effect = self.effect_for(context, call.tool_name, arguments)
         digest = effect_digest(
             user_id=context.user_id,

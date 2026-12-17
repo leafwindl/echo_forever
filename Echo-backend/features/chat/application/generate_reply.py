@@ -19,6 +19,8 @@ from features.agent.domain.services import ProactiveDecisionPlanner, ProactivePl
 from features.agent.domain.trust import (
     UNTRUSTED_CONFIRMATION_REQUIRED,
     UntrustedSource,
+    explicitly_cancelled_schedule_ids,
+    message_requests_schedule_cancellation,
 )
 from features.chat.application.call_reply_limiter import CallReplyStreamLimiter
 from features.chat.application.blocking import BlockingRunner, run_in_thread
@@ -605,6 +607,26 @@ class GenerateChatReply:
             agent_message = "根据后端批准的主动聊天安全摘要生成自然正文。"
         if presence_cue:
             agent_messages.append({"role": "system", "content": presence_cue})
+        trusted_cancel_schedule_ids: tuple[str, ...] = ()
+        if (
+            not untrusted_sources
+            and conversation_mode != "proactive"
+            and self.schedule_repository is not None
+            and message_requests_schedule_cancellation(clean_message)
+        ):
+            try:
+                schedules = self.schedule_repository.list_schedules(clean_user_id)
+                trusted_cancel_schedule_ids = explicitly_cancelled_schedule_ids(
+                    clean_message,
+                    schedules,
+                )
+            except Exception:
+                logger.warning(
+                    "Explicit schedule cancellation lookup failed; "
+                    "requiring a single-use grant",
+                    exc_info=True,
+                )
+                trusted_cancel_schedule_ids = ()
         agent_kwargs = {
             "conversation_mode": conversation_mode,
             "sticker_intent": sticker_intent,
@@ -625,6 +647,8 @@ class GenerateChatReply:
             agent_kwargs["untrusted_sources"] = untrusted_sources + tuple(
                 getattr(context, "untrusted_sources", ())
             )
+        if "trusted_cancel_schedule_ids" in parameters:
+            agent_kwargs["trusted_cancel_schedule_ids"] = trusted_cancel_schedule_ids
         if "run_id" in parameters:
             agent_kwargs["run_id"] = run_id
             agent_kwargs["claim_attempt"] = claim_attempt

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -61,8 +63,8 @@ _OBSERVE_TOOLS = frozenset(
     }
 )
 # Effects that only change Echo-owned state (presentation, companion state or
-# the user's own Echo-side reminder list) without touching external systems,
-# files, devices or other people.
+# companion relationship state) without touching external systems, files,
+# devices or other people.
 _SELF_STATE_TOOLS = frozenset(
     {
         "emit_chat_beats",
@@ -72,7 +74,6 @@ _SELF_STATE_TOOLS = frozenset(
         "resume_proactive_contact",
         "request_stage_advance",
         "respond_stage_advance",
-        "cancel_chat_schedule",
     }
 )
 
@@ -128,3 +129,75 @@ class PolicyDecision:
 
 
 UNTRUSTED_CONFIRMATION_REQUIRED = "untrusted_high_risk_requires_confirmation"
+
+
+_CANCEL_INTENT_MARKERS = (
+    "取消",
+    "撤销",
+    "删掉",
+    "删除",
+    "关掉",
+    "关闭",
+    "停掉",
+    "停止",
+    "不用提醒",
+    "不要提醒",
+    "别提醒",
+    "别再提醒",
+    "cancel",
+)
+_CANCEL_NEGATIONS = (
+    "不要取消",
+    "别取消",
+    "不用取消",
+    "不要删",
+    "别删",
+    "不用删",
+    "不要关",
+    "别关",
+    "不用关",
+)
+
+
+def message_requests_schedule_cancellation(message: str) -> bool:
+    """Cheap lexical gate before looking up schedules for an explicit cancel."""
+    text = (message or "").strip().casefold()
+    if not text or any(neg in text for neg in _CANCEL_NEGATIONS):
+        return False
+    return any(marker in text for marker in _CANCEL_INTENT_MARKERS)
+
+
+def explicitly_cancelled_schedule_ids(
+    message: str,
+    schedules: Iterable[Any],
+) -> tuple[str, ...]:
+    """Return the single own schedule a trusted message explicitly cancels.
+
+    The trusted current user message must carry a cancel intent and either
+    name the opaque schedule_id or contain exactly one active/paused schedule's
+    user-visible label. Ambiguous or generic cancel requests return no implicit
+    authorization and therefore require a matching single-use grant.
+    """
+    text = (message or "").strip().casefold()
+    if not message_requests_schedule_cancellation(text):
+        return ()
+    id_matches: list[str] = []
+    label_matches: list[str] = []
+    for schedule in schedules:
+        status = str(getattr(schedule, "status", "") or "").strip().casefold()
+        if status not in {"active", "paused"}:
+            continue
+        schedule_id = str(getattr(schedule, "schedule_id", "") or "").strip()
+        if not schedule_id:
+            continue
+        if re.search(
+            rf"(?<![0-9a-z_]){re.escape(schedule_id.casefold())}(?![0-9a-z_])",
+            text,
+        ):
+            id_matches.append(schedule_id)
+            continue
+        label = str(getattr(schedule, "user_visible_label", "") or "").strip().casefold()
+        if len(label) >= 2 and label in text:
+            label_matches.append(schedule_id)
+    matches = list(dict.fromkeys(id_matches or label_matches))
+    return (matches[0],) if len(matches) == 1 else ()

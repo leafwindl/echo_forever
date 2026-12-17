@@ -67,6 +67,8 @@ class AgentTurn:
     owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None
     # 本轮已确认不可信的来源（来自消息渠道/外部历史/上下文血缘）。
     untrusted_sources: tuple[UntrustedSource, ...] = ()
+    # 服务端推导的可信用户显式取消日程范围。
+    trusted_cancel_schedule_ids: tuple[str, ...] = ()
 
 
 def _persisted_status(state: dict | None) -> AgentRunStatus | None:
@@ -278,6 +280,7 @@ class AgentTurnRuntime:
                 on_progress_text=turn.on_progress_text,
                 is_cancelled=_is_cancelled,
                 untrusted_sources=turn.untrusted_sources,
+                trusted_cancel_schedule_ids=turn.trusted_cancel_schedule_ids,
             )
             executed_steps = outcome.model_steps + outcome.tool_calls
             return self._finalize(run_id, outcome, executed_steps, stop_reason)

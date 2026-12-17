@@ -5,6 +5,7 @@ from shared.config import settings
 
 from features.agent.domain.entities import ContentPart, SourceReference
 from features.agent.domain.services import ProactiveDecisionPlanner
+from features.agent.domain.trust import UntrustedSource
 from features.agent.public import plan_proactive_message, run_chat_agent
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
@@ -56,6 +57,8 @@ class ChatAgentOrchestratorAdapter(ChatAgentOrchestrator):
         run_id: str | None = None,
         claim_attempt: int | None = None,
         owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
+        untrusted_sources: tuple[UntrustedSource, ...] = (),
+        trusted_cancel_schedule_ids: tuple[str, ...] = (),
     ):
         return await run_chat_agent(
             user_id,
@@ -72,6 +75,8 @@ class ChatAgentOrchestratorAdapter(ChatAgentOrchestrator):
             run_id=run_id,
             claim_attempt=claim_attempt,
             owner_check=owner_check,
+            untrusted_sources=untrusted_sources,
+            trusted_cancel_schedule_ids=trusted_cancel_schedule_ids,
         )
 
 

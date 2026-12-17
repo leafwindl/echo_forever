@@ -48,3 +48,10 @@
 - 部分验证：WSL Ubuntu 导入 `domain.policy` 与 `infrastructure.container` 成功；因 WSL 缺 `fastapi` 未完成路由/完整应用 Linux 启动验证。Windows 本机真实 AppContainer 集成 3 例仍因 `CreateProcessW` error 5 失败；全量 **847 passed, 3 failed, 153 skipped**，定向 **113 passed, 4 deselected**，架构检查通过。
 - 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆等来源覆盖；A12 Command Worker（含拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、写入/覆盖/删除 only-create 受控提交、Named Pipe/Loopback 授权 IPC 与跨重启防重放、旧 `exec`/Desktop 等全部宿主路径收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。
 - 已清理本轮 4 个测试遗留 `echo_iso_*` 临时目录；建议后续把 staging 放系统临时区并显式回收，避免失败时污染工作区。
+
+## 第三轮复审 P1 修复状态备注（2026-12-17，基于 `e89d789`）
+
+- 已修复：A13-03 取消日程恢复高风险门禁，仅放行服务端可信显式取消白名单（不信任模型自报；否定/歧义/泛化 fail-closed）或匹配的一次性授权，补不可信来源在场无授权取消零写入等 3 例；A12-01 账号 scope 逐级拒绝重解析点，`match_account_scope` 绑定已校验账号目录，补 Junction 指向他账号目录时签发即拒与正常账号成功用例。
+- 验证：定向 16 passed；相关回归 141 passed / 3 skipped / 3 failed（失败为本机 `CreateProcessW(AppContainer) failed: 5` 环境阻断）；架构检查通过。未重跑全量（时间原因），上轮全量 847 passed / 3 failed / 153 skipped 仅作历史记录。
+- 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆来源覆盖；A12 Command Worker（程序策略/拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、只 create 受控提交与覆盖/删除授权、Named Pipe/Loopback IPC 与跨重启防重放、旧宿主入口收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。
+- 后续小改进（非阻断）：显式取消的否定/泛化词表可随中文自然语言表达补充；标签匹配在重名时已按 fail-closed 拒绝，可在后续确认 UI 中让用户直接点选具体日程 ID。

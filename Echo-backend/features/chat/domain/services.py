@@ -37,6 +37,8 @@ class ChatAgentOrchestrator(Protocol):
         run_id: str | None = None,
         claim_attempt: int | None = None,
         owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
+        untrusted_sources: tuple = (),
+        trusted_cancel_schedule_ids: tuple[str, ...] = (),
     ) -> AgentTurnResult: ...
 
 

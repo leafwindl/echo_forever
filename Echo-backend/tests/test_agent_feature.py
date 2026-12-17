@@ -1399,6 +1399,7 @@ class AgentOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             allowed_tool_names=("list_chat_schedules",),
             tool_call_limit=2,
             conversation_id="conv_a",
+            trusted_cancel_schedule_ids=("schedule_owned",),
         )
 
         self.assertEqual(_tool_names(model.calls[0]["tools"]), ["list_chat_schedules"])

@@ -127,6 +127,7 @@ class ModelToolLoop:
         on_progress_text: Callable[[str], Awaitable[None]] | None = None,
         is_cancelled: CancelProbe | None = None,
         untrusted_sources: tuple[UntrustedSource, ...] = (),
+        trusted_cancel_schedule_ids: tuple[str, ...] = (),
     ) -> LoopOutcome:
         agent_messages = [dict(item) for item in messages]
         turn_untrusted_sources: list[UntrustedSource] = list(untrusted_sources)
@@ -316,6 +317,9 @@ class ModelToolLoop:
                                         prior_results=tuple(tool_results),
                                         untrusted_sources=tuple(
                                             turn_untrusted_sources
+                                        ),
+                                        trusted_cancel_schedule_ids=tuple(
+                                            trusted_cancel_schedule_ids
                                         ),
                                     ),
                                     call,

@@ -163,35 +163,90 @@ def parse_account_scopes(raw: str) -> dict[str, tuple[str, ...]]:
     return scopes
 
 
+def _scope_parts(scope: str) -> tuple[str, ...]:
+    if not isinstance(scope, str) or not scope.strip() or "\x00" in scope:
+        raise AuthorizationError("invalid_scope", "account scope is malformed")
+    normalized = scope.strip().replace("\\", "/")
+    if normalized.startswith("/") or ":" in normalized:
+        raise AuthorizationError("invalid_scope", "account scope must be relative")
+    parts = normalized.split("/")
+    if any(part == ".." for part in parts):
+        raise AuthorizationError("invalid_scope", "account scope traversal is forbidden")
+    return tuple(part for part in parts if part not in ("", "."))
+
+
+def resolve_account_scope(root: str, scope: str) -> str:
+    """Return the verified physical directory for one configured account scope.
+
+    Never calls ``resolve()`` on the scope path: a Junction or symlink anywhere
+    between the configured root and the scope directory is rejected, so one
+    account cannot inherit another account's directory by reparse point.
+    """
+    try:
+        root_path = Path(root).resolve(strict=True)
+    except OSError as exc:
+        raise AuthorizationError("allowed_root_unavailable", "allowed root is unavailable") from exc
+    current = root_path
+    for part in _scope_parts(scope):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError as exc:
+            raise AuthorizationError("scope_unavailable", "account scope directory is unavailable") from exc
+        attributes = getattr(info, "st_file_attributes", 0)
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if (attributes & reparse) or stat.S_ISLNK(info.st_mode):
+            raise AuthorizationError(
+                "scope_reparse_point_rejected",
+                "account scope path contains a reparse point",
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise AuthorizationError("scope_not_directory", "account scope must be a directory")
+    try:
+        current.relative_to(root_path)
+    except ValueError as exc:
+        raise AuthorizationError("invalid_scope", "account scope escapes allowed root") from exc
+    return str(current)
+
+
+def match_account_scope(
+    root: str,
+    canonical_target: str,
+    scopes: tuple[str, ...],
+) -> str | None:
+    """Return the verified account scope directory containing canonical_target."""
+    if not scopes:
+        return None
+    try:
+        root_resolved = os.path.normcase(os.path.normpath(str(Path(root).resolve(strict=True))))
+    except OSError:
+        return None
+    target_norm = os.path.normcase(os.path.normpath(canonical_target))
+    for scope in scopes:
+        try:
+            scope_path = resolve_account_scope(root, scope)
+        except AuthorizationError as exc:
+            if exc.code == "scope_unavailable":
+                continue
+            raise
+        scope_norm = os.path.normcase(os.path.normpath(scope_path))
+        try:
+            if os.path.commonpath([root_resolved, scope_norm]) != root_resolved:
+                continue
+            if os.path.commonpath([scope_norm, target_norm]) == scope_norm:
+                return scope_path
+        except ValueError:
+            continue
+    return None
+
+
 def target_within_account_scopes(
     root: str,
     canonical_target: str,
     scopes: tuple[str, ...],
 ) -> bool:
-    """True only if the canonical target stays inside one authorized scope."""
-    if not scopes:
-        return False
-    try:
-        root_resolved = os.path.normcase(os.path.normpath(str(Path(root).resolve(strict=True))))
-    except OSError:
-        return False
-    target_norm = os.path.normcase(os.path.normpath(canonical_target))
-    for scope in scopes:
-        try:
-            scope_path = Path(root) / scope
-            resolved_scope = scope_path.resolve(strict=True)
-        except OSError:
-            continue
-        scope_norm = os.path.normcase(os.path.normpath(str(resolved_scope)))
-        try:
-            if os.path.commonpath([root_resolved, scope_norm]) != root_resolved:
-                continue
-            if os.path.commonpath([scope_norm, target_norm]) != scope_norm:
-                continue
-        except ValueError:
-            continue
-        return True
-    return False
+    """Compatibility wrapper; raises on invalid scopes and returns bool match."""
+    return match_account_scope(root, canonical_target, scopes) is not None
 
 
 def parameters_digest(operation: str, target: str) -> str:

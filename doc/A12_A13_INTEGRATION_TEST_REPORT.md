@@ -75,3 +75,13 @@
   - 全量 `pytest Echo-backend/tests -q` → **847 passed, 3 failed, 153 skipped**；3 failed 仍为 `AppContainerFileWorkerIntegrationTests` 的本机 `CreateProcessW(AppContainer) failed: 5`，环境阻断、未跳过/未弱化，Codex 审查机上一轮全过但本机未重验通过。
   - WSL Ubuntu `python3 -B` 实际导入 `features.host_isolation.domain.policy` 与 `infrastructure.container` 成功（`os.name=posix`）；WSL 未安装 `fastapi`，未完成 `interface.router`/完整应用 Linux 启动验证（部分验证）。
 - 验收状态不变：A13 来源覆盖/真实确认入口、A12 Command/Desktop Worker/受控写入/Named Pipe IPC/旧入口全量收口仍缺失，**S3/S4 未通过，阶段 C 阻断**；最新修复提交待创建（不 Push）。
+
+## 第三轮复审 P1 修复后的验证快照（2026-12-17，基于 `e89d789`）
+
+- 修复内容：A13-03 取消日程恢复 `HIGH_RISK` 门禁；不可信来源在场时仅允许服务端从可信用户消息计算并透传的 `trusted_cancel_schedule_ids`（精确 ID 或唯一 label、排除否定/歧义/泛化）或匹配的未消费一次性授权，否则 `untrusted_high_risk_requires_confirmation` 零副作用拒绝；A12-01 账号 scope 逐级 `lstat` 拒绝重解析点，`match_account_scope` 返回已校验账号目录并绑定 `Grant.allowed_root`，Junction 指向他账号目录时签发即拒。
+- 测试：
+  - `pytest Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_agent_feature.py -k "review or cancel_is_only_exposed or A13CancelGate"` → **16 passed**。
+  - `pytest Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_agent_tool_surface.py Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_untrusted_tool_content.py Echo-backend/tests/test_host_isolation.py Echo-backend/tests/test_internal_history_isolation.py -q` → **141 passed, 3 skipped, 3 failed**；失败均为本机真实 AppContainer 用例 `CreateProcessW(AppContainer) failed: 5`，未跳过/未弱化，真实隔离执行路径本机仍 NOT VERIFIED（Codex 审查机此前 4 项真实用例通过）。
+  - `python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 通过。
+  - `pytest Echo-backend/tests/test_chat_feature.py Echo-backend/tests/test_untrusted_tool_content.py -q` → **54 passed**。
+- 验收状态不变：真实用户确认 UI/通道、A13 全量来源覆盖、A12 Command/Desktop Interaction Worker、受控写入、Named Pipe/Loopback IPC、旧宿主入口收口仍未完成；**S3/S4 未通过，阶段 C 阻断**；本次修复提交待创建（不 Push）。

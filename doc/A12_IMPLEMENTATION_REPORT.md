@@ -68,3 +68,12 @@
 - **验证（2026-12-17）**：定向 `pytest Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_untrusted_tool_content.py Echo-backend/tests/test_host_isolation.py -k "not AppContainerFileWorkerIntegrationTests"` → **113 passed, 4 deselected**；`python -B scripts/check_architecture.py` → **Architecture check passed**；全量 `pytest Echo-backend/tests -q` → **847 passed, 3 failed, 153 skipped**，3 个失败仍为真实 `AppContainerFileWorkerIntegrationTests` 在本机 `CreateProcessW(AppContainer) failed: 5`（环境阻断，未跳过/未弱化；Codex 上一轮在其环境全过，但本轮未重验通过）。
 - **Linux 导入验证**：WSL Ubuntu 用系统 `python3 -B` 实际导入 `features.host_isolation.domain.policy` 与 `features.host_isolation.infrastructure.container` 成功（`os.name=posix`）；WSL 未安装 `fastapi`，因此未完成 `interface.router` 及完整应用在 Linux 启动的验证，如实标记为部分验证/未验证。Windows 交付环境不受该缺失影响。
 - **遗留**：Command Worker、Desktop Interaction Worker、写入/提交服务、Named Pipe/Loopback 授权 IPC、旧入口全量收口仍为 **NOT VERIFIED**，S3/S4 未通过。
+
+## 第三轮复审 P1 修复记录（2026-12-17，基于 `e89d789`）
+
+- **A12-01 账号 scope 拒绝重解析点并绑定已校验目录**：
+  - `Echo-backend/features/host_isolation/domain/policy.py` 的 `target_within_account_scopes` 改为调用新增 `resolve_account_scope(root, scope)`：对每个 scope 及其祖先逐级 `os.lstat`，任一层级为符号链接/Junction 等重解析点即抛 `scope_reparse_point_rejected`，不再用 `Path.resolve()` 把 scope 静默指向其他账号目录；新增 `match_account_scope(root, canonical_target, scopes) -> str | None`，返回命中的已校验账号 scope 目录。
+  - `AuthorizationBroker.issue_grant` 签发前调用 `match_account_scope`，通过后将 `Grant.allowed_root` 绑定为该已校验账号 scope 目录（而不是全局根或解析后的他处路径）；重解析点、未授权账号、越界目标均拒发并审计。
+  - `Echo-backend/tests/test_review_fixes.py` 新增真实 Windows Junction 用例：账号 A 的 scope `a` 是指向账号 B 目录 `b` 的 Junction 时，HTTP/服务入口不签发授权（`scope_reparse_point_rejected`）、Worker 零调用且审计记录拒绝；账号 B 的普通目录 scope `b/sub` 可正常签发且 `allowed_root` 绑定到该校验目录、`read_file` 返回自身文件。
+- **验证**：定向 **16 passed**（见 A13 第三轮记录）；A13/A6/A12 相关回归 **141 passed, 3 skipped, 3 failed**（3 failed 为本机 `CreateProcessW(AppContainer) failed: 5` 环境阻断）；架构检查通过。
+- **遗留不变**：Command Worker、Desktop Interaction Worker、隔离写入/受控提交、最小 IPC、旧宿主入口全量收口仍为 **NOT VERIFIED**；S3 未通过。
