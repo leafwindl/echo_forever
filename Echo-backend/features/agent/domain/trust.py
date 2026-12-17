@@ -131,9 +131,9 @@ class PolicyDecision:
 UNTRUSTED_CONFIRMATION_REQUIRED = "untrusted_high_risk_requires_confirmation"
 
 
-# Only an affirmative, complete, single-target cancellation command may
-# authorize a cancellation without a fresh grant. Questions, hypotheticals,
-# negations and multi-step prose stay conservative and require confirmation.
+# Only an affirmative, complete cancellation command may authorize a
+# cancellation without a fresh grant. Questions, hypotheticals, negations and
+# multi-step prose stay conservative and require confirmation.
 _CANCEL_POLITE_PREFIX = (
     r"(?:请|请你|麻烦|麻烦你|帮我|帮忙|帮我一下|给我|我要|我想|我需要|"
     r"我决定|现在|立即|立刻|马上|直接|就|还是|要)*"
@@ -144,15 +144,14 @@ _DIRECT_CANCEL_COMMAND = re.compile(
     rf"^{_CANCEL_POLITE_PREFIX}{_CANCEL_ACTION}{_CANCEL_TRAILING}$"
 )
 _BA_CANCEL_COMMAND = re.compile(
-    rf"^(?:麻烦|请)?(?:帮我|帮忙|给我)?[把将].+?{_CANCEL_ACTION}{_CANCEL_TRAILING}$"
+    rf"^(?:麻烦|请)?(?:帮我|帮忙|给我)?[把将](?P<target>.+?){_CANCEL_ACTION}{_CANCEL_TRAILING}$"
 )
 _TARGET_FIRST_STOP_COMMAND = re.compile(
-    rf"^.+?(?:不用|不要|不需要|不必|别再?)(?:再)?提醒(?:我)?{_CANCEL_TRAILING}$"
+    rf"^(?P<target>.+?)(?:不用|不要|不需要|不必|别再?)(?:再)?提醒(?:我)?{_CANCEL_TRAILING}$"
 )
 _ACTION_FIRST_TARGET_COMMAND = re.compile(
-    rf"^{_CANCEL_POLITE_PREFIX}{_CANCEL_ACTION}(?:掉)?"
-    r"(?:(?:我|我的|那个|这个|该|这|那)?[^，,。；;！？?!]{0,30}"
-    r"(?:提醒|schedule_[A-Za-z0-9_]+))$"
+    rf"^{_CANCEL_POLITE_PREFIX}{_CANCEL_ACTION}(?:掉|了)?"
+    r"(?P<target>[^，,。；;！？?!\n]+)$"
 )
 _CANCEL_QUESTION_RE = re.compile(
     r"(?:如何|怎么|怎样|为什么|为何|是否|能否|能不能|可不可以|可不可行|"
@@ -163,36 +162,102 @@ _NEGATED_CANCEL_RE = re.compile(
     r"(?:不要|不想|不愿|不打算|没打算|不准备|不用|不必|无需|不需要|别|不|没|未|勿|莫|非)"
     r"[^。；;，,\n]{0,4}(?:取消|撤销|删除|删掉|关掉|关闭|停掉|停止|cancel)"
 )
+# A target phrase is a plain schedule name/id, never an edit/rename or
+# multi-step instruction that merely ends with a cancel keyword.
+_CANCEL_TARGET_PROSE_RE = re.compile(
+    r"(?:改成|改为|设为|变成|变为|当作|作为|重命名|改名|改名叫|修改|编辑|"
+    r"更新|标题|名字|名称|然后|并且|同时|顺便|接着)"
+)
+_CANCEL_TARGET_POSSESSIVE_RE = re.compile(r"^(?:我的|我|那个|这个|该|这|那)")
+_CANCEL_TARGET_SPACE_RE = re.compile(r"\s+")
+
+
+def _normalized_cancel_command(message: str) -> str:
+    text = (message or "").strip().casefold()
+    if not text or "\n" in text:
+        return ""
+    if _CANCEL_QUESTION_RE.search(text) or _CANCEL_HYPOTHETICAL_RE.search(text):
+        return ""
+    if _NEGATED_CANCEL_RE.search(text):
+        return ""
+    # Trim harmless sentence-ending punctuation only; embedded punctuation is
+    # treated as extra prose and falls back to confirmation.
+    text = re.sub(r"[。.!！~～\s]+$", "", text).strip()
+    if not text or re.search(r"[。；;！？?！\n]", text):
+        return ""
+    # Strip harmless sentence-final particles before matching the command.
+    text = re.sub(r"(?:吧|了|呀|啊|哦|嘛|谢谢|谢谢你|麻烦了)+$", "", text).strip()
+    return text
+
+
+def _valid_cancel_target(raw: str) -> bool:
+    target = _CANCEL_TARGET_SPACE_RE.sub(" ", (raw or "").strip().casefold())
+    if not target:
+        return False
+    return not bool(_CANCEL_TARGET_PROSE_RE.search(target))
+
+
+def _cancel_target_candidates(raw: str) -> tuple[str, ...]:
+    """Return exact-match candidates for the extracted target phrase.
+
+    The leading possessive in forms like "取消我明天的提醒" is optional; the
+    raw target itself stays a candidate too so a label that literally starts
+    with "我/我的" is not lost.
+    """
+    normalized = _CANCEL_TARGET_SPACE_RE.sub(" ", raw.strip().casefold()).strip()
+    if not normalized:
+        return ()
+    candidates = [normalized]
+    stripped = normalized
+    while True:
+        next_value = _CANCEL_TARGET_POSSESSIVE_RE.sub("", stripped, count=1).strip()
+        if next_value == stripped:
+            break
+        stripped = next_value
+    if stripped and stripped not in candidates:
+        candidates.append(stripped)
+    return tuple(candidates)
 
 
 def message_requests_schedule_cancellation(message: str) -> bool:
     """Accept only a complete, affirmative cancellation command.
 
-    Questions, negations, hypotheticals and multi-clause explanations return
-    False and therefore always require a fresh single-use confirmation.
+    Questions, negations, hypotheticals, edit instructions and multi-clause
+    explanations return False and require a fresh single-use confirmation.
     """
-    text = (message or "").strip().casefold()
-    if not text or "\n" in text:
-        return False
-    if _CANCEL_QUESTION_RE.search(text) or _CANCEL_HYPOTHETICAL_RE.search(text):
-        return False
-    if _NEGATED_CANCEL_RE.search(text):
-        return False
-    # Trim harmless sentence-ending punctuation only; embedded punctuation is
-    # treated as extra prose and falls back to confirmation.
-    text = re.sub(r"[。.!！~～\s]+$", "", text).strip()
-    if not text or re.search(r"[。；;！？?！\n]", text):
-        return False
-    # Strip harmless sentence-final particles before matching the command.
-    text = re.sub(r"(?:吧|了|呀|啊|哦|嘛|谢谢|谢谢你|麻烦了)+$", "", text).strip()
+    text = _normalized_cancel_command(message)
     if not text:
         return False
-    return bool(
-        _DIRECT_CANCEL_COMMAND.match(text)
-        or _ACTION_FIRST_TARGET_COMMAND.match(text)
-        or _BA_CANCEL_COMMAND.match(text)
-        or _TARGET_FIRST_STOP_COMMAND.match(text)
-    )
+    if _DIRECT_CANCEL_COMMAND.match(text):
+        return True
+    for pattern in (
+        _ACTION_FIRST_TARGET_COMMAND,
+        _BA_CANCEL_COMMAND,
+        _TARGET_FIRST_STOP_COMMAND,
+    ):
+        match = pattern.match(text)
+        if match and _valid_cancel_target(match.group("target") or ""):
+            return True
+    return False
+
+
+def _extracted_cancel_target(message: str) -> tuple[str, ...]:
+    text = _normalized_cancel_command(message)
+    if not text or _DIRECT_CANCEL_COMMAND.match(text):
+        return ()
+    for pattern in (
+        _ACTION_FIRST_TARGET_COMMAND,
+        _BA_CANCEL_COMMAND,
+        _TARGET_FIRST_STOP_COMMAND,
+    ):
+        match = pattern.match(text)
+        if not match:
+            continue
+        raw_target = (match.group("target") or "").strip()
+        if not _valid_cancel_target(raw_target):
+            return ()
+        return _cancel_target_candidates(raw_target)
+    return ()
 
 
 def explicitly_cancelled_schedule_ids(
@@ -201,16 +266,16 @@ def explicitly_cancelled_schedule_ids(
 ) -> tuple[str, ...]:
     """Return the single own schedule a trusted message explicitly cancels.
 
-    The trusted current user message must carry a cancel intent and either
-    name the opaque schedule_id or contain exactly one active/paused schedule's
-    user-visible label. Ambiguous or generic cancel requests return no implicit
-    authorization and therefore require a matching single-use grant.
+    The target phrase is extracted from the matched single-target command
+    form and must equal (case-insensitively) either a schedule_id or the full
+    user-visible label of an active/paused schedule. Extra text, multiple
+    targets, or ambiguous duplicate labels match nothing and therefore require
+    a matching single-use grant.
     """
-    text = (message or "").strip().casefold()
-    if not message_requests_schedule_cancellation(text):
+    targets = _extracted_cancel_target(message)
+    if not targets:
         return ()
-    id_matches: list[str] = []
-    label_matches: list[str] = []
+    matches: list[str] = []
     for schedule in schedules:
         status = str(getattr(schedule, "status", "") or "").strip().casefold()
         if status not in {"active", "paused"}:
@@ -218,14 +283,9 @@ def explicitly_cancelled_schedule_ids(
         schedule_id = str(getattr(schedule, "schedule_id", "") or "").strip()
         if not schedule_id:
             continue
-        if re.search(
-            rf"(?<![0-9a-z_]){re.escape(schedule_id.casefold())}(?![0-9a-z_])",
-            text,
-        ):
-            id_matches.append(schedule_id)
-            continue
+        schedule_id_key = schedule_id.casefold()
         label = str(getattr(schedule, "user_visible_label", "") or "").strip().casefold()
-        if len(label) >= 2 and label in text:
-            label_matches.append(schedule_id)
-    matches = list(dict.fromkeys(id_matches or label_matches))
-    return (matches[0],) if len(matches) == 1 else ()
+        if schedule_id_key in targets or (len(label) >= 2 and label in targets):
+            matches.append(schedule_id)
+    unique = list(dict.fromkeys(matches))
+    return (unique[0],) if len(unique) == 1 else ()

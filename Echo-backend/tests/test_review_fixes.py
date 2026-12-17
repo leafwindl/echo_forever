@@ -229,6 +229,34 @@ class A13CancelGateTests(unittest.IsolatedAsyncioTestCase):
             explicitly_cancelled_schedule_ids("取消提醒吧", schedules),
             (),
         )
+        self.assertEqual(
+            explicitly_cancelled_schedule_ids("取消每周复盘", schedules),
+            ("schedule_weekly",),
+        )
+        self.assertFalse(
+            message_requests_schedule_cancellation("把每周复盘的标题改成取消")
+        )
+        self.assertEqual(
+            explicitly_cancelled_schedule_ids("把每周复盘的标题改成取消", schedules),
+            (),
+        )
+        self.assertEqual(
+            explicitly_cancelled_schedule_ids("取消每周复盘和出门提醒", schedules),
+            (),
+        )
+        only_weekly = tuple(
+            schedule
+            for schedule in schedules
+            if schedule.schedule_id == "schedule_weekly"
+        )
+        self.assertEqual(
+            explicitly_cancelled_schedule_ids("把每周复盘的标题改成取消", only_weekly),
+            (),
+        )
+        self.assertEqual(
+            explicitly_cancelled_schedule_ids("取消每周复盘和出门提醒", only_weekly),
+            (),
+        )
         ambiguous = tuple(
             SimpleNamespace(
                 schedule_id=f"dup_{index}",
@@ -404,6 +432,67 @@ class A13CancelGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, AgentToolStatus.FAILED)
         self.assertEqual(result.error_code, UNTRUSTED_CONFIRMATION_REQUIRED)
         self.assertEqual(repo.deleted, [])
+
+    async def test_prepare_rejects_non_cancel_and_multi_target_commands(self):
+        from features.agent.domain.entities import AgentToolStatus
+        from features.agent.domain.trust import (
+            UNTRUSTED_CONFIRMATION_REQUIRED,
+            UntrustedSource,
+        )
+
+        device_context = UntrustedSource(
+            source_type="device_context",
+            source_ref="ocr",
+        )
+        for message in (
+            "把每周复盘的标题改成取消",
+            "取消每周复盘和出门提醒",
+        ):
+            repo, captured, result = await self._prepare_then_cancel(
+                message=message,
+                message_channel="device_voice",
+                speaker_role="owner",
+                context_sources=(device_context,),
+                target_schedule_id="schedule_weekly",
+            )
+            self.assertEqual(
+                captured["trusted_cancel_schedule_ids"],
+                (),
+                message,
+            )
+            self.assertIn(
+                "external_message",
+                {s.source_type for s in captured["untrusted_sources"]},
+            )
+            self.assertEqual(result.status, AgentToolStatus.FAILED, message)
+            self.assertEqual(
+                result.error_code,
+                UNTRUSTED_CONFIRMATION_REQUIRED,
+                message,
+            )
+            self.assertEqual(repo.deleted, [], message)
+
+    async def test_prepare_owner_voice_cancel_by_exact_label_succeeds(self):
+        from features.agent.domain.entities import AgentToolStatus
+        from features.agent.domain.trust import UntrustedSource
+
+        device_context = UntrustedSource(
+            source_type="device_context",
+            source_ref="ocr",
+        )
+        repo, captured, result = await self._prepare_then_cancel(
+            message="取消每周复盘",
+            message_channel="device_voice",
+            speaker_role="owner",
+            context_sources=(device_context,),
+            target_schedule_id="schedule_weekly",
+        )
+        self.assertEqual(
+            captured["trusted_cancel_schedule_ids"],
+            ("schedule_weekly",),
+        )
+        self.assertEqual(result.status, AgentToolStatus.COMPLETED)
+        self.assertEqual(repo.deleted, [("user_a", "schedule_weekly")])
 
     async def test_prepare_voice_cancel_requires_verified_owner_and_explicit_command(self):
         from features.agent.domain.entities import AgentToolStatus

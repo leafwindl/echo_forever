@@ -54,6 +54,12 @@
 - 已修复：A13-03 取消日程恢复高风险门禁，仅放行服务端可信显式取消白名单（不信任模型自报；否定/歧义/泛化 fail-closed）或匹配的一次性授权，补不可信来源在场无授权取消零写入等 3 例；A12-01 账号 scope 逐级拒绝重解析点，`match_account_scope` 绑定已校验账号目录，补 Junction 指向他账号目录时签发即拒与正常账号成功用例。
 - 验证：定向 16 passed；相关回归 141 passed / 3 skipped / 3 failed（失败为本机 `CreateProcessW(AppContainer) failed: 5` 环境阻断）；架构检查通过。未重跑全量（时间原因），上轮全量 847 passed / 3 failed / 153 skipped 仅作历史记录。
 - 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆来源覆盖；A12 Command Worker（程序策略/拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、只 create 受控提交与覆盖/删除授权、Named Pipe/Loopback IPC 与跨重启防重放、旧宿主入口收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。
+
+## 第五轮复审 P1 修复状态（2026-12-17，基于 `665e6c5`）
+
+- 已修复：取消解析改为从明确定义的单目标句式提取目标 `target`，与当前账号 active/paused 日程的 ID 或完整名称精确匹配，不再整句搜索；编辑/改名类目标被拒绝，多目标句提取完整目标不匹配任何单一日程而返回空白名单；新增仅单一活动日程“每周复盘”的直接解析反例及 `prepare → ToolTrustGate` 两反例零删除回归（`把每周复盘的标题改成取消`、`取消每周复盘和出门提醒`），保留主人语音成功取消与来源传递正例，并新增按名称精确取消正例。
+- 验证：定向 `test_review_fixes.py` 20 passed；相关回归 167 passed / 3 skipped；全量后端测试 856 passed / 3 failed / 153 skipped（3 个失败为本机真实 AppContainer 集成 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过/未弱化）；架构检查与 `git diff --check` 通过。本机真实设备语音验收未重跑。
+- 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆来源覆盖；A12 Command Worker（程序策略/拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、只 create 受控提交与覆盖/删除授权、Named Pipe/Loopback IPC 与跨重启防重放、旧宿主入口收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。S3/S4 完整准入仍未通过，阶段 C 继续阻断。
 - 后续小改进（非阻断）：显式取消的否定/泛化词表可随中文自然语言表达补充；标签匹配在重名时已按 fail-closed 拒绝，可在后续确认 UI 中让用户直接点选具体日程 ID。
 
 ## 第四轮复审 P1 修复状态（2026-12-17，基于 `92bf004`）

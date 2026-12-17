@@ -91,3 +91,9 @@
 - 修复内容：A13-03 取消意图只接受完整肯定单目标指令，问句/否定/假设/多段一律回退一次性授权；`GenerateChatReply.prepare` 在服务端确认 `device_voice + speaker_role=="owner"` 时允许生成显式取消白名单，同时保留 `external_message` 与上下文不可信来源用于工具门禁；越界目标、未验证说话人仍被 `ToolTrustGate` 拒绝且零副作用。
 - 测试结果：`pytest Echo-backend/tests/test_review_fixes.py -q` → **18 passed**（新增 3 例真实 `prepare` → `ToolExecutor/ToolTrustGate` 入口回归及取消解析正反例）；`pytest Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_chat_feature.py Echo-backend/tests/test_review_fixes.py -q` → **143 passed**；`python -B scripts/check_architecture.py` → **Architecture check passed**。
 - 全量后端测试：`pytest Echo-backend/tests -q` → **854 passed, 3 failed, 153 skipped**（3 个失败均为本机真实 AppContainer 集成因 `CreateProcessW(AppContainer) failed: 5` 环境阻断，Codex 审查机此前 4 项真实用例通过）；A12 其余 Command/Desktop Interaction Worker、受控写入、Named Pipe IPC、旧入口收口仍未实现。S3/S4 仍未通过，本次修复提交待创建（不 Push）。
+
+## 第五轮复审 P1 修复后的验证快照（2026-12-17，基于 `665e6c5`）
+
+- 修复内容：取消解析从单目标句式提取 `target`，仅与当前账号 active/paused 日程 `schedule_id` 或完整 `user_visible_label` 精确匹配；`把每周复盘的标题改成取消` 被判定非取消命令，`取消每周复盘和出门提醒` 目标不匹配，均不生成白名单；`device_voice + speaker_role=="owner"` 的显式单目标仍可生成白名单并成功取消，外部消息与上下文不可信来源继续传入门禁。
+- 测试结果：`pytest Echo-backend/tests/test_review_fixes.py -q` → **20 passed**（新增直接解析反例、仅单一活动日程场景、`prepare → ToolTrustGate` 两反例零删除回归、按名称精确取消正例）；`test_review_fixes.py + test_agent_feature.py + test_chat_feature.py + test_untrusted_tool_content.py + test_internal_history_isolation.py` → **167 passed, 3 skipped**；全量 `pytest Echo-backend/tests -q` → **856 passed, 3 failed, 153 skipped**（3 个失败仍为本机真实 AppContainer 集成 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过/未弱化）；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 通过。
+- 未验证/边界：本机真实 AppContainer 集成未通过，本机真实设备语音验收未重跑；A12 其余 Command/Desktop Interaction Worker、受控写入、Named Pipe IPC、旧入口收口仍未实现。S3/S4 仍未通过，本次修复提交待 Codex 复审（不 Push）。
