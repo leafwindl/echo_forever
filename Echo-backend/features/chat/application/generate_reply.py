@@ -16,6 +16,7 @@ from features.agent.domain.entities import (
     ProactiveDecision,
 )
 from features.agent.domain.services import ProactiveDecisionPlanner, ProactivePlannerError
+from features.agent.domain.tools import ToolExecutionContext
 from features.agent.domain.trust import (
     UNTRUSTED_CONFIRMATION_REQUIRED,
     UntrustedSource,
@@ -151,6 +152,7 @@ class GenerateChatReply:
         call_reply_max_chars: int = 80,
         presence_cue_provider: Callable[[str], str] | None = None,
         offload: BlockingRunner | None = None,
+        confirmation_service=None,
     ):
         self.conversation_repository = conversation_repository
         self.context_provider = context_provider
@@ -164,6 +166,7 @@ class GenerateChatReply:
         self.call_reply_max_chars = call_reply_max_chars
         self.presence_cue_provider = presence_cue_provider
         self._offload = offload or run_in_thread
+        self.confirmation_service = confirmation_service
         self._summary_tasks: set[asyncio.Task[bool]] = set()
 
     async def _update_summary(self, user_id: str, conversation_id: str) -> bool:
@@ -425,15 +428,40 @@ class GenerateChatReply:
             if reminder is not None:
                 if untrusted_sources:
                     # 外部渠道消息中的“帮我建提醒”不能直接产生日程副作用；
-                    # 需可信用户通道的显式授权（当前先 fail-closed）。
+                    # 把它作为服务端绑定的待确认操作交给可信 APP 授权，
+                    # 确认后仍走同一 ToolExecutor 门禁，只执行这一次。
+                    from features.agent.public import request_confirmation_for_context
+
+                    confirmation_context = ToolExecutionContext(
+                        user_id=clean_user_id,
+                        conversation_id=conversation_id,
+                        conversation_mode=conversation_mode,
+                        trigger_message=clean_message,
+                        agent_turn_id=run_id or "",
+                        untrusted_sources=untrusted_sources,
+                    )
+                    pending = request_confirmation_for_context(
+                        context=confirmation_context,
+                        tool_name="create_chat_schedule",
+                        arguments={
+                            "intent": reminder.intent,
+                            "schedule_type": "once",
+                            "local_datetime": reminder.local_datetime.isoformat(),
+                            "timezone": reminder.timezone,
+                            "user_visible_label": reminder.user_visible_label,
+                        },
+                        confirmations=self.confirmation_service,
+                    )
                     logger.warning(
-                        "Explicit reminder blocked: untrusted channel channel=%s",
+                        "Explicit reminder awaiting confirmation: channel=%s confirmation_id=%s",
                         message_channel,
+                        pending.confirmation_id,
                     )
                     return PreparedChatReply(
                         reply="",
                         reply_segments=(),
                         error_code=UNTRUSTED_CONFIRMATION_REQUIRED,
+                        run_id=run_id or "",
                     )
                 # 创建提醒前先确认本次领取仍归属本 Run；失效或检查异常都不落库。
                 owner_reason = await _reminder_owner_lost(owner_check, clean_user_id)

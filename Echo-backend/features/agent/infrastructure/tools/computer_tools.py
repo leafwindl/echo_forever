@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from features.agent.domain.entities import AgentToolResult, AgentToolStatus, ToolSpecification
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
+from features.agent.domain.trust import ContentTrust, UntrustedSource
 from features.desktop.domain.entities import DesktopError
 from features.desktop.public import execute_desktop_action, run_desktop_command
 
@@ -74,6 +75,8 @@ def _completed(
     *,
     safe_for_model: str,
     data: dict | None = None,
+    trust: ContentTrust = ContentTrust.UNTRUSTED,
+    untrusted_sources: tuple[UntrustedSource, ...] = (),
 ) -> AgentToolResult:
     return AgentToolResult(
         call_id="",
@@ -81,6 +84,8 @@ def _completed(
         status=AgentToolStatus.COMPLETED,
         data=data or {},
         safe_for_model=safe_for_model,
+        trust=trust,
+        untrusted_sources=untrusted_sources,
     )
 
 
@@ -315,6 +320,13 @@ def register_computer_tools(registry: ToolRegistry) -> None:
             "wechat_messages",
             safe_for_model=f"微信消息：{output[:2500]}",
             data={"output": output[:6000]},
+            trust=ContentTrust.UNTRUSTED,
+            untrusted_sources=(
+                UntrustedSource(
+                    source_type="wechat_tool",
+                    source_ref=f"wechat_messages:{parsed.chat[:80]}",
+                ),
+            ),
         )
 
     async def wechat_sessions_handler(context: ToolExecutionContext, arguments: BaseModel):
@@ -330,6 +342,13 @@ def register_computer_tools(registry: ToolRegistry) -> None:
             "wechat_sessions",
             safe_for_model=f"微信会话：{output[:2000]}",
             data={"output": output[:4000]},
+            trust=ContentTrust.UNTRUSTED,
+            untrusted_sources=(
+                UntrustedSource(
+                    source_type="wechat_tool",
+                    source_ref="wechat_sessions",
+                ),
+            ),
         )
 
     async def launch_handler(context: ToolExecutionContext, arguments: BaseModel):

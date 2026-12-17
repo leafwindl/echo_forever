@@ -20,6 +20,7 @@ from features.agent.application.confirmations import (
 )
 from features.agent.domain.trust import (
     UNTRUSTED_CONFIRMATION_REQUIRED,
+    UntrustedSource,
     effect_digest,
 )
 
@@ -168,6 +169,16 @@ class ToolExecutor:
                 arguments=call.arguments,
                 error_code=type(exc).__name__,
             )
+        untrusted_sources = tuple(
+            source
+            if source.tool_call_id
+            else UntrustedSource(
+                source_type=source.source_type,
+                source_ref=source.source_ref,
+                tool_call_id=call.call_id,
+            )
+            for source in result.untrusted_sources
+        )
         return AgentToolResult(
             call_id=call.call_id,
             tool_name=call.tool_name,
@@ -182,5 +193,5 @@ class ToolExecutor:
             sticker_placement=result.sticker_placement,
             context_notes=result.context_notes,
             trust=result.trust,
-            untrusted_sources=result.untrusted_sources,
+            untrusted_sources=untrusted_sources,
         )

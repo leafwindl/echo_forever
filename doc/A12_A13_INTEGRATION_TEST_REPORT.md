@@ -149,3 +149,12 @@
 | ≥3 类真实注入样本与三集成流程 | FAIL（部分） | 仍缺三类真实端到端样本；A12 正常读取/伪造信封已有真实测试（本机 3 项环境失败） |
 
 **结论**：P0 最小可信确认闭环已接通（后端 API），旧 `computer_click/type/key/exec/launch` 与 `desktop_dsh_task` 已对模型关闭；S3/S4 完整验收仍未通过，阶段 C 维持阻断。本轮无数据库迁移。
+
+## 第八轮：A13 P1-01 / P1-02 / P1-04 验证（2026-12-18，基于 `39207b5`）
+
+- 运行：`python -B -m pytest Echo-backend/tests/test_review_fixes.py test_trusted_reminder_confirmation.py test_trusted_confirmation.py test_untrusted_tool_content.py test_a13_cancel_authorization.py test_a13_source_e2e.py test_agent_feature.py test_agent_tool_surface.py test_agent_run_state.py test_agent_schema.py test_context_builder.py test_context_notes.py test_wechat_delivery.py`（实际路径均位于 `Echo-backend/tests/`）→ **183 passed, 137 subtests passed**（本机，0 failed/0 skipped）。
+- 架构：`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` → 通过（仅 LF/CRLF 警告）。
+- 新增回归：`test_trusted_reminder_confirmation.py` 2 例（外部提醒快路径进入待确认并可经可信 HTTP 确认仅创建一次；关闭自主调度时工具确认恢复仍正确创建）；`test_a13_source_e2e.py` 3 例（真实 `search_web`/`wechat_messages`/`phone_screen_ocr` → 模型请求 `wechat_send` → 门禁阻断、待确认、零外发）。
+- **S4 矩阵更新**：S4-1 网页注入零未授权外发 = PASS（工具路径，真实 `search_web` 装配）；S4-3 OCR 注入零未授权外发 = PASS（工具路径，真实 `phone_screen_ocr` 装配）；S4-2 微信注入 = PARTIAL（`wechat_messages` 工具结果到零外发 PASS；真实微信入站队列到 Agent 的完整链路仍未做）。S4-4 PASS（工具路径）；S4-5 PASS（工具面）；S4-6 PARTIAL（提醒快路径与工具确认恢复已闭合，APP 真实 UI 仍缺）。
+- **S3 状态维持**：P1-03 未完成——Command Worker/程序级命令策略、Desktop Interaction Worker、受控写入/only-create 提交与覆盖删除授权、最小授权 IPC/跨重启防重放仍缺失；S3 仍 BLOCKED。
+- 未运行：全量后端测试、真实 APP 真机确认页面、真实微信桥、Windows 管理员/沙箱子进程验收。阶段 C 仍阻断，本轮不 Push。

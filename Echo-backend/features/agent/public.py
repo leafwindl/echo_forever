@@ -7,6 +7,7 @@ from features.agent.application.tool_availability import load_tool_availability
 from features.agent.application.confirmations import (
     ConfirmationError,
     get_default_confirmation_service,
+    request_confirmation_for_context,
 )
 from features.agent.domain.action_registry import (
     ACTION_SPECS,

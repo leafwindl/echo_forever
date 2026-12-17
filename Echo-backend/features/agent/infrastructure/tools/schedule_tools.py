@@ -55,7 +55,11 @@ def register_schedule_tools(
         context: ToolExecutionContext, arguments: BaseModel
     ) -> AgentToolResult:
         parsed = CreateChatScheduleArguments.model_validate(arguments)
-        explicit = _is_explicit_user_request(context.trigger_message)
+        # 可信用户确认后的显式提醒授权与原始直接指令走同一合法语义；
+        # 模型/工具结果不能伪造 is_confirmation_resume，它只由确认服务设置。
+        explicit = context.is_confirmation_resume or _is_explicit_user_request(
+            context.trigger_message
+        )
         creator = "user_request" if explicit else "echo_agent"
         preference = schedules.get_preferences(context.user_id)
         if creator == "echo_agent" and (

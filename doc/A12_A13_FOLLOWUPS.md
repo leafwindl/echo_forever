@@ -83,3 +83,9 @@
 - 仍待后续（A12 P0/P1）：Command Worker（程序级命令策略、拒绝 `-EncodedCommand`/下载执行/别名绕过、子/孙进程隔离实测）、Desktop Interaction Worker（目标身份校验、观察/控制授权分离）、隔离写入/only-create 提交及覆盖删除授权、Named Pipe/Loopback 授权 IPC 与跨重启防重放、剩余 `desktop_*` 业务动作逐一评审收口。
 - 仍待后续（A13）：附件/OCR/语音转写/视频字幕/长期记忆等领域来源覆盖；应用层副作用统一 `EffectPolicy`；≥3 类真实注入端到端样本；真实 APP 确认 UI 集成验收。
 - 本轮验证：定向 40 passed；Agent/Chat/Desktop 回归 224 passed / 3 skipped；全量 859 passed / 3 failed / 153 skipped（3 failed 为本机真实 AppContainer 环境失败）；架构检查与 `git diff --check` 通过。S3/S4 未通过，阶段 C 继续阻断。
+
+## 第八轮状态：A13 P1-01/02/04 修复（2026-12-18，基于 `39207b5`）
+
+- 已关闭：P1-01 提醒快路径提交服务端绑定待确认请求，可信 API 可确认；P1-02 `PendingConfirmation` 保留 `trigger_message`，确认恢复设置 `is_confirmation_resume`，关闭自主调度时确认后仍合法创建一次并继续校验归属/参数/业务限制；P1-04 网页、微信工具、手机 OCR 三类生产工具来源贯通并各自端到端验证零外发。
+- 仍待后续（P1）：**A12 P1-03 未完成**——Command Worker 与程序级命令策略、Desktop Interaction Worker 与目标校验、受控写入/only-create 提交及覆盖删除授权、最小授权 IPC 与跨重启防重放、实际 Windows 权限/子进程验证；因此 S3 仍 BLOCKED。A13：真实微信入站队列 → Agent 全链、语音转写、视频字幕、附件、长期记忆等领域来源覆盖；统一应用层 EffectPolicy；真实 APP 确认页面/客户端消费者与 SSE 通知；多进程/持久化确认服务。
+- 本轮验证：定向 + 受影响回归 **183 passed, 137 subtests passed**；架构检查与 `git diff --check` 通过；未重跑全量后端。A13-03 结案状态保持不变；S4 部分关闭但完整准入未通过，阶段 C 继续阻断。

@@ -12,6 +12,7 @@ from features.agent.domain.entities import (
     ToolSpecification,
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
+from features.agent.domain.trust import ContentTrust, UntrustedSource
 from features.mobile_agent.application.skills import AppSkillError, run_app_skill
 from features.mobile_agent.domain.entities import MobileAgentError
 from features.mobile_agent.public import (
@@ -113,7 +114,12 @@ def _failed(tool_name: str, code: str, message: str) -> AgentToolResult:
 
 
 def _completed(
-    tool_name: str, *, safe_for_model: str, data: dict[str, Any] | None = None
+    tool_name: str,
+    *,
+    safe_for_model: str,
+    data: dict[str, Any] | None = None,
+    trust: ContentTrust = ContentTrust.UNTRUSTED,
+    untrusted_sources: tuple[UntrustedSource, ...] = (),
 ) -> AgentToolResult:
     return AgentToolResult(
         call_id="",
@@ -121,6 +127,8 @@ def _completed(
         status=AgentToolStatus.COMPLETED,
         data=data or {},
         safe_for_model=safe_for_model,
+        trust=trust,
+        untrusted_sources=untrusted_sources,
     )
 
 
@@ -281,6 +289,13 @@ def register_mobile_agent_tools(registry: ToolRegistry) -> None:
             "phone_screen_ocr",
             safe_for_model=f"手机屏幕 OCR 文本：\n{text}",
             data=data,
+            trust=ContentTrust.UNTRUSTED,
+            untrusted_sources=(
+                UntrustedSource(
+                    source_type="phone_ocr",
+                    source_ref=str(getattr(device, "device_id", "") or "phone_screen_ocr"),
+                ),
+            ),
         )
 
     async def launch_app_handler(context: ToolExecutionContext, arguments: BaseModel):

@@ -12,6 +12,7 @@ from features.agent.domain.entities import (
     ToolSpecification,
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
+from features.agent.domain.trust import ContentTrust, UntrustedSource
 
 
 class SearchWebArguments(BaseModel):
@@ -67,6 +68,13 @@ def register_web_search_tool(
             data=data,
             safe_for_model=json.dumps(safe_results, ensure_ascii=False),
             sources=sources,
+            trust=ContentTrust.UNTRUSTED,
+            untrusted_sources=(
+                UntrustedSource(
+                    source_type="web_search",
+                    source_ref=parsed.query.strip()[:200],
+                ),
+            ),
         )
 
     registry.register(

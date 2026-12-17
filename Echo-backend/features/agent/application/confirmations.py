@@ -15,6 +15,7 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from features.agent.application.authorization import (
+    ToolTrustGate,
     UserAuthorizationService,
     canonical_model_dump,
     get_default_authorization_service,
@@ -52,6 +53,7 @@ class PendingConfirmation:
     user_id: str
     conversation_id: str | None
     conversation_mode: str
+    trigger_message: str
     run_id: str
     tool_name: str
     arguments: dict[str, Any]
@@ -141,6 +143,7 @@ class ConfirmationService:
                 user_id=context.user_id,
                 conversation_id=context.conversation_id,
                 conversation_mode=context.conversation_mode,
+                trigger_message=context.trigger_message,
                 run_id=context.agent_turn_id,
                 tool_name=tool_name,
                 arguments=dumped,
@@ -231,6 +234,7 @@ class ConfirmationService:
                 user_id=item.user_id,
                 conversation_id=item.conversation_id,
                 conversation_mode=item.conversation_mode,
+                trigger_message=item.trigger_message,
                 agent_turn_id=item.run_id,
                 untrusted_sources=item.untrusted_sources,
                 is_confirmation_resume=True,
@@ -272,6 +276,33 @@ class ConfirmationService:
             raise ConfirmationError("confirmation_execution_failed", "操作执行失败") from exc
 
 
+def request_confirmation_for_context(
+    *,
+    context: ToolExecutionContext,
+    tool_name: str,
+    arguments: Any,
+    confirmations: ConfirmationService | None = None,
+) -> PendingConfirmation:
+    """Submit one server-bound operation to the trusted confirmation store."""
+    gate = ToolTrustGate(get_default_authorization_service())
+    effect = gate.effect_for(context, tool_name, arguments)
+    digest = effect_digest(
+        user_id=context.user_id,
+        conversation_id=context.conversation_id,
+        run_id=context.agent_turn_id,
+        effect_type=effect.effect_type,
+        target=effect.target,
+        parameters=effect.parameters,
+    )
+    return (confirmations or get_default_confirmation_service()).create(
+        context=context,
+        tool_name=tool_name,
+        arguments=arguments,
+        effect_type=effect.effect_type,
+        digest=digest,
+    )
+
+
 _default_confirmations = ConfirmationService(get_default_authorization_service())
 
 
@@ -285,4 +316,5 @@ __all__ = [
     "DEFAULT_CONFIRMATION_TTL_SECONDS",
     "PendingConfirmation",
     "get_default_confirmation_service",
+    "request_confirmation_for_context",
 ]
