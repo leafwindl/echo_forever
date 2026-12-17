@@ -85,3 +85,9 @@
   - `python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 通过。
   - `pytest Echo-backend/tests/test_chat_feature.py Echo-backend/tests/test_untrusted_tool_content.py -q` → **54 passed**。
 - 验收状态不变：真实用户确认 UI/通道、A13 全量来源覆盖、A12 Command/Desktop Interaction Worker、受控写入、Named Pipe/Loopback IPC、旧宿主入口收口仍未完成；**S3/S4 未通过，阶段 C 阻断**；本次修复提交待创建（不 Push）。
+
+## 第四轮复审 P1 修复后的验证快照（2026-12-17，基于 `92bf004`）
+
+- 修复内容：A13-03 取消意图只接受完整肯定单目标指令，问句/否定/假设/多段一律回退一次性授权；`GenerateChatReply.prepare` 在服务端确认 `device_voice + speaker_role=="owner"` 时允许生成显式取消白名单，同时保留 `external_message` 与上下文不可信来源用于工具门禁；越界目标、未验证说话人仍被 `ToolTrustGate` 拒绝且零副作用。
+- 测试结果：`pytest Echo-backend/tests/test_review_fixes.py -q` → **18 passed**（新增 3 例真实 `prepare` → `ToolExecutor/ToolTrustGate` 入口回归及取消解析正反例）；`pytest Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_chat_feature.py Echo-backend/tests/test_review_fixes.py -q` → **143 passed**；`python -B scripts/check_architecture.py` → **Architecture check passed**。
+- 全量后端测试：`pytest Echo-backend/tests -q` → **854 passed, 3 failed, 153 skipped**（3 个失败均为本机真实 AppContainer 集成因 `CreateProcessW(AppContainer) failed: 5` 环境阻断，Codex 审查机此前 4 项真实用例通过）；A12 其余 Command/Desktop Interaction Worker、受控写入、Named Pipe IPC、旧入口收口仍未实现。S3/S4 仍未通过，本次修复提交待创建（不 Push）。

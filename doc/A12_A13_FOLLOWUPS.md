@@ -55,3 +55,9 @@
 - 验证：定向 16 passed；相关回归 141 passed / 3 skipped / 3 failed（失败为本机 `CreateProcessW(AppContainer) failed: 5` 环境阻断）；架构检查通过。未重跑全量（时间原因），上轮全量 847 passed / 3 failed / 153 skipped 仅作历史记录。
 - 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆来源覆盖；A12 Command Worker（程序策略/拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、只 create 受控提交与覆盖/删除授权、Named Pipe/Loopback IPC 与跨重启防重放、旧宿主入口收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。
 - 后续小改进（非阻断）：显式取消的否定/泛化词表可随中文自然语言表达补充；标签匹配在重名时已按 fail-closed 拒绝，可在后续确认 UI 中让用户直接点选具体日程 ID。
+
+## 第四轮复审 P1 修复状态（2026-12-17，基于 `92bf004`）
+
+- 已修复：A13-03 取消意图改为完整肯定单目标指令匹配，问句/否定/假设/多段不再触发可信白名单；`GenerateChatReply.prepare` 将已验证主人的 `device_voice` 当前指令视为可信指令来源（`speaker_role == "owner"`），保留 `external_message` 及上下文不可信来源并继续经过 `ToolTrustGate` 高风险门禁；新增 3 例真实 `prepare` → 门禁入口回归与解析正反例。
+- 验证：定向 `test_review_fixes.py` 18 passed；Agent/Chat/Review 相关回归 143 passed；全量后端测试 854 passed / 3 failed / 153 skipped（失败为本机真实 AppContainer 集成 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过/未弱化）；架构检查通过。
+- 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆来源覆盖；A12 Command Worker（程序策略/拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、只 create 受控提交与覆盖/删除授权、Named Pipe/Loopback IPC 与跨重启防重放、旧宿主入口收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。

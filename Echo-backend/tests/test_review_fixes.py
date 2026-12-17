@@ -193,6 +193,30 @@ class A13CancelGateTests(unittest.IsolatedAsyncioTestCase):
         schedules = repo.list_schedules("user_a")
         self.assertTrue(message_requests_schedule_cancellation("取消我明天的提醒"))
         self.assertFalse(message_requests_schedule_cancellation("不要取消我明天的提醒"))
+        for trusted_command in (
+            "帮我取消明天的提醒",
+            "取消提醒吧",
+            "取消 schedule_owned",
+            "把明天的提醒取消掉",
+            "明天的提醒不用提醒我了",
+        ):
+            self.assertTrue(
+                message_requests_schedule_cancellation(trusted_command),
+                trusted_command,
+            )
+        for untrusted_text in (
+            "如何取消每周复盘？",
+            "我不想取消每周复盘",
+            "能不能取消每周复盘",
+            "不要取消我明天的提醒",
+            "如果取消每周复盘会怎样",
+            "别取消每周复盘",
+            "取消每周复盘，然后帮我发消息",
+        ):
+            self.assertFalse(
+                message_requests_schedule_cancellation(untrusted_text),
+                untrusted_text,
+            )
         self.assertEqual(
             explicitly_cancelled_schedule_ids("取消我明天的提醒", schedules),
             ("schedule_owned",),
@@ -237,6 +261,178 @@ class A13CancelGateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(allowed.status, AgentToolStatus.COMPLETED)
         self.assertEqual(repo.deleted, [("user_a", "schedule_owned")])
+
+    async def _prepare_then_cancel(
+        self,
+        *,
+        message: str,
+        message_channel: str,
+        speaker_role: str | None,
+        context_sources=(),
+        target_schedule_id: str = "schedule_owned",
+    ):
+        from features.agent.domain.entities import AgentToolCall
+        from features.agent.domain.tools import ToolExecutionContext
+        from features.chat.application.generate_reply import GenerateChatReply
+
+        repo, _registry, _service, _gate, executor, _source = self._build()
+        captured: dict = {}
+
+        class Provider:
+            async def build_context(
+                self, user_id, text, conversation_id, conversation_mode, **kwargs
+            ):
+                return SimpleNamespace(
+                    messages=[{"role": "user", "content": text}],
+                    untrusted_sources=tuple(context_sources),
+                    pause_followup_questions=False,
+                    suppress_repeated_greeting=False,
+                    temporal_context={},
+                )
+
+        class Orchestrator:
+            result = None
+
+            async def run(
+                self,
+                user_id,
+                text,
+                messages,
+                untrusted_sources=(),
+                trusted_cancel_schedule_ids=(),
+                **kwargs,
+            ):
+                captured.update(kwargs)
+                captured["untrusted_sources"] = tuple(untrusted_sources)
+                captured["trusted_cancel_schedule_ids"] = tuple(
+                    trusted_cancel_schedule_ids
+                )
+                context = ToolExecutionContext(
+                    user_id=user_id,
+                    conversation_id="conv_a",
+                    agent_turn_id="run_1",
+                    trigger_message=text,
+                    untrusted_sources=tuple(untrusted_sources),
+                    trusted_cancel_schedule_ids=tuple(trusted_cancel_schedule_ids),
+                )
+                self.result = await executor.execute(
+                    context,
+                    AgentToolCall(
+                        call_id="cancel_from_prepare",
+                        tool_name="cancel_chat_schedule",
+                        arguments={"schedule_id": target_schedule_id},
+                    ),
+                )
+                return SimpleNamespace(
+                    reply_text="好的",
+                    reply_segments=("好的",),
+                    sources=(),
+                    content_parts=(),
+                    sticker_placement=None,
+                    run_id="run_1",
+                    error_code=None,
+                    context_notes=(),
+                )
+
+        orchestrator = Orchestrator()
+        use_case = GenerateChatReply(
+            conversation_repository=None,
+            context_provider=Provider(),
+            summary_updater=None,
+            memory_scheduler=None,
+            agent_orchestrator=orchestrator,
+            schedule_repository=repo,
+        )
+        await use_case.prepare(
+            user_id="user_a",
+            message=message,
+            conversation_id="conv_a",
+            conversation_mode="chat",
+            message_channel=message_channel,
+            speaker_role=speaker_role,
+        )
+        return repo, captured, orchestrator.result
+
+    async def test_prepare_app_chat_cancel_generates_trusted_whitelist(self):
+        from features.agent.domain.entities import AgentToolStatus
+
+        repo, captured, result = await self._prepare_then_cancel(
+            message="取消我明天的提醒",
+            message_channel="app_chat",
+            speaker_role=None,
+        )
+        self.assertEqual(
+            captured["trusted_cancel_schedule_ids"], ("schedule_owned",)
+        )
+        self.assertEqual(result.status, AgentToolStatus.COMPLETED)
+        self.assertEqual(repo.deleted, [("user_a", "schedule_owned")])
+
+    async def test_prepare_verified_owner_voice_cancel_keeps_untrusted_sources(self):
+        from features.agent.domain.entities import AgentToolStatus
+        from features.agent.domain.trust import (
+            UNTRUSTED_CONFIRMATION_REQUIRED,
+            UntrustedSource,
+        )
+
+        device_context = UntrustedSource(
+            source_type="device_context",
+            source_ref="ocr",
+        )
+        repo, captured, result = await self._prepare_then_cancel(
+            message="取消我明天的提醒",
+            message_channel="device_voice",
+            speaker_role="owner",
+            context_sources=(device_context,),
+        )
+        self.assertEqual(
+            captured["trusted_cancel_schedule_ids"], ("schedule_owned",)
+        )
+        source_types = {s.source_type for s in captured["untrusted_sources"]}
+        self.assertEqual(source_types, {"external_message", "device_context"})
+        self.assertEqual(result.status, AgentToolStatus.COMPLETED)
+        self.assertEqual(repo.deleted, [("user_a", "schedule_owned")])
+
+        # Untrusted context is preserved and still blocks a schedule outside
+        # the trusted command's explicit single target.
+        repo, captured, result = await self._prepare_then_cancel(
+            message="取消我明天的提醒",
+            message_channel="device_voice",
+            speaker_role="owner",
+            context_sources=(device_context,),
+            target_schedule_id="schedule_weekly",
+        )
+        self.assertEqual(result.status, AgentToolStatus.FAILED)
+        self.assertEqual(result.error_code, UNTRUSTED_CONFIRMATION_REQUIRED)
+        self.assertEqual(repo.deleted, [])
+
+    async def test_prepare_voice_cancel_requires_verified_owner_and_explicit_command(self):
+        from features.agent.domain.entities import AgentToolStatus
+        from features.agent.domain.trust import UNTRUSTED_CONFIRMATION_REQUIRED
+
+        for speaker_role, message in (
+            ("known", "取消我明天的提醒"),
+            (None, "取消我明天的提醒"),
+            ("unknown", "取消明天提醒"),
+            ("owner", "如何取消每周复盘？"),
+            ("owner", "我不想取消每周复盘"),
+        ):
+            repo, captured, result = await self._prepare_then_cancel(
+                message=message,
+                message_channel="device_voice",
+                speaker_role=speaker_role,
+            )
+            self.assertEqual(
+                captured["trusted_cancel_schedule_ids"],
+                (),
+                (speaker_role, message),
+            )
+            self.assertIn(
+                "external_message",
+                {s.source_type for s in captured["untrusted_sources"]},
+            )
+            self.assertEqual(result.status, AgentToolStatus.FAILED)
+            self.assertEqual(result.error_code, UNTRUSTED_CONFIRMATION_REQUIRED)
+            self.assertEqual(repo.deleted, [])
 
     async def test_cancel_with_matching_single_use_grant_succeeds_once(self):
         from features.agent.domain.entities import AgentToolCall, AgentToolStatus

@@ -131,40 +131,68 @@ class PolicyDecision:
 UNTRUSTED_CONFIRMATION_REQUIRED = "untrusted_high_risk_requires_confirmation"
 
 
-_CANCEL_INTENT_MARKERS = (
-    "取消",
-    "撤销",
-    "删掉",
-    "删除",
-    "关掉",
-    "关闭",
-    "停掉",
-    "停止",
-    "不用提醒",
-    "不要提醒",
-    "别提醒",
-    "别再提醒",
-    "cancel",
+# Only an affirmative, complete, single-target cancellation command may
+# authorize a cancellation without a fresh grant. Questions, hypotheticals,
+# negations and multi-step prose stay conservative and require confirmation.
+_CANCEL_POLITE_PREFIX = (
+    r"(?:请|请你|麻烦|麻烦你|帮我|帮忙|帮我一下|给我|我要|我想|我需要|"
+    r"我决定|现在|立即|立刻|马上|直接|就|还是|要)*"
 )
-_CANCEL_NEGATIONS = (
-    "不要取消",
-    "别取消",
-    "不用取消",
-    "不要删",
-    "别删",
-    "不用删",
-    "不要关",
-    "别关",
-    "不用关",
+_CANCEL_ACTION = r"(?:取消|撤销|删除|删掉|关掉|关闭|停掉|停止|cancel|(?:不用|不要|不需要|不必|别再?)(?:再)?提醒)"
+_CANCEL_TRAILING = r"(?:掉|了|吧|啊|呀|哦|嘛|谢谢|谢谢你|麻烦了)*"
+_DIRECT_CANCEL_COMMAND = re.compile(
+    rf"^{_CANCEL_POLITE_PREFIX}{_CANCEL_ACTION}{_CANCEL_TRAILING}$"
+)
+_BA_CANCEL_COMMAND = re.compile(
+    rf"^(?:麻烦|请)?(?:帮我|帮忙|给我)?[把将].+?{_CANCEL_ACTION}{_CANCEL_TRAILING}$"
+)
+_TARGET_FIRST_STOP_COMMAND = re.compile(
+    rf"^.+?(?:不用|不要|不需要|不必|别再?)(?:再)?提醒(?:我)?{_CANCEL_TRAILING}$"
+)
+_ACTION_FIRST_TARGET_COMMAND = re.compile(
+    rf"^{_CANCEL_POLITE_PREFIX}{_CANCEL_ACTION}(?:掉)?"
+    r"(?:(?:我|我的|那个|这个|该|这|那)?[^，,。；;！？?!]{0,30}"
+    r"(?:提醒|schedule_[A-Za-z0-9_]+))$"
+)
+_CANCEL_QUESTION_RE = re.compile(
+    r"(?:如何|怎么|怎样|为什么|为何|是否|能否|能不能|可不可以|可不可行|"
+    r"要不要|该不该|是不是|有没有|什么|啥|请问|告诉我|想知道|吗|呢|[?？])"
+)
+_CANCEL_HYPOTHETICAL_RE = re.compile(r"(?:如果|假如|要是|的话|万一|一旦|假设|比如|例如)")
+_NEGATED_CANCEL_RE = re.compile(
+    r"(?:不要|不想|不愿|不打算|没打算|不准备|不用|不必|无需|不需要|别|不|没|未|勿|莫|非)"
+    r"[^。；;，,\n]{0,4}(?:取消|撤销|删除|删掉|关掉|关闭|停掉|停止|cancel)"
 )
 
 
 def message_requests_schedule_cancellation(message: str) -> bool:
-    """Cheap lexical gate before looking up schedules for an explicit cancel."""
+    """Accept only a complete, affirmative cancellation command.
+
+    Questions, negations, hypotheticals and multi-clause explanations return
+    False and therefore always require a fresh single-use confirmation.
+    """
     text = (message or "").strip().casefold()
-    if not text or any(neg in text for neg in _CANCEL_NEGATIONS):
+    if not text or "\n" in text:
         return False
-    return any(marker in text for marker in _CANCEL_INTENT_MARKERS)
+    if _CANCEL_QUESTION_RE.search(text) or _CANCEL_HYPOTHETICAL_RE.search(text):
+        return False
+    if _NEGATED_CANCEL_RE.search(text):
+        return False
+    # Trim harmless sentence-ending punctuation only; embedded punctuation is
+    # treated as extra prose and falls back to confirmation.
+    text = re.sub(r"[。.!！~～\s]+$", "", text).strip()
+    if not text or re.search(r"[。；;！？?！\n]", text):
+        return False
+    # Strip harmless sentence-final particles before matching the command.
+    text = re.sub(r"(?:吧|了|呀|啊|哦|嘛|谢谢|谢谢你|麻烦了)+$", "", text).strip()
+    if not text:
+        return False
+    return bool(
+        _DIRECT_CANCEL_COMMAND.match(text)
+        or _ACTION_FIRST_TARGET_COMMAND.match(text)
+        or _BA_CANCEL_COMMAND.match(text)
+        or _TARGET_FIRST_STOP_COMMAND.match(text)
+    )
 
 
 def explicitly_cancelled_schedule_ids(

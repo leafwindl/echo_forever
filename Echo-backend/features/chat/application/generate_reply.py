@@ -30,6 +30,7 @@ from features.chat.domain.dialogue_style import (
 )
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
+    CHAT_CHANNEL_DEVICE,
     CHAT_VISIBILITY_MAIN,
     ChatTurnResult,
     ChatValidationError,
@@ -608,8 +609,15 @@ class GenerateChatReply:
         if presence_cue:
             agent_messages.append({"role": "system", "content": presence_cue})
         trusted_cancel_schedule_ids: tuple[str, ...] = ()
+        # Device voice is authenticated by server-side speaker verification;
+        # owner is therefore a trusted direct instruction source. The channel
+        # remains in untrusted_sources so device context and tool results
+        # still gate risky side effects.
+        instruction_trusted = not untrusted_sources or (
+            message_channel == CHAT_CHANNEL_DEVICE and speaker_role == "owner"
+        )
         if (
-            not untrusted_sources
+            instruction_trusted
             and conversation_mode != "proactive"
             and self.schedule_repository is not None
             and message_requests_schedule_cancellation(clean_message)
