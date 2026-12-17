@@ -67,6 +67,7 @@ class AuthorizationBroker:
         worker: IsolatedReadPort,
         *,
         account_scopes: Mapping[str, Sequence[str]],
+        write_scopes: Mapping[str, Sequence[str]] | None = None,
         grant_ttl_seconds: float = 30.0,
         max_file_bytes: int = 4 * 1024 * 1024,
         clock: Callable[[], float] = time.time,
@@ -75,6 +76,10 @@ class AuthorizationBroker:
         self._root = allowed_root
         self._account_scopes = {
             user_id: tuple(scopes) for user_id, scopes in account_scopes.items()
+        }
+        self._write_scopes = {
+            user_id: tuple(scopes)
+            for user_id, scopes in (write_scopes or {}).items()
         }
         self._worker = worker
         self._ttl = grant_ttl_seconds
@@ -122,6 +127,12 @@ class AuthorizationBroker:
                 "account is not authorized for host operations",
             )
         if request.operation is OperationType.RUN_COMMAND:
+            if not self._write_scopes.get(principal.user_id):
+                self._record("grant", principal.user_id, request.target, False, "write_not_authorized")
+                raise AuthorizationError(
+                    "write_not_authorized",
+                    "account lacks explicit permission for host commands",
+                )
             try:
                 canonical = CommandPolicy.validate(request.target)
             except AuthorizationError as exc:
@@ -148,6 +159,24 @@ class AuthorizationBroker:
                     "outside_account_scope",
                     "target is outside this account's authorized scope",
                 )
+            if request.operation in (
+                OperationType.CREATE_FILE,
+                OperationType.OVERWRITE_FILE,
+                OperationType.DELETE_FILE,
+            ):
+                write_scopes = self._write_scopes.get(principal.user_id, ())
+                if not write_scopes:
+                    self._record("grant", principal.user_id, request.target, False, "write_not_authorized")
+                    raise AuthorizationError(
+                        "write_not_authorized",
+                        "account lacks explicit permission for host file mutations",
+                    )
+                if match_account_scope(self._root, canonical, write_scopes) is None:
+                    self._record("grant", principal.user_id, request.target, False, "outside_write_scope")
+                    raise AuthorizationError(
+                        "outside_write_scope",
+                        "target is outside this account's explicit write scope",
+                    )
         expected_digest = operation_digest(request.operation.value, canonical, request.payload_digest)
         if request.parameters_digest and request.parameters_digest != expected_digest:
             self._record("grant", principal.user_id, request.target, False, "parameter_mismatch")
@@ -183,6 +212,62 @@ class AuthorizationBroker:
                 raise AuthorizationError("replayed", "grant was already consumed")
             if now > grant.expires_at:
                 raise AuthorizationError("expired", "grant expired")
+            grant.consumed_at = now
+            grant.max_uses -= 1
+            return grant
+
+    def _consume_approval(
+        self,
+        principal: Principal,
+        approval_id: str,
+        operation: OperationType,
+        target: str,
+        payload_digest: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> Grant:
+        """Consume a pre-issued, exact-operation approval atomically.
+
+        The HTTP approval endpoint issues the grant; execution only consumes
+        that same server-side identifier and never mints a replacement grant.
+        A replay, changed target/parameters, wrong user, expiry or revocation
+        is rejected before consumption/dispatch.
+        """
+        if not principal.authenticated or not principal.user_id:
+            raise AuthorizationError("unauthenticated", "principal is not authenticated")
+        user_scopes = self._account_scopes.get(principal.user_id, ())
+        if not user_scopes:
+            raise AuthorizationError("account_not_authorized", "account is not authorized for host operations")
+        write_scopes = self._write_scopes.get(principal.user_id, ())
+        if not write_scopes:
+            raise AuthorizationError("write_not_authorized", "account lacks explicit elevated permission")
+        if operation is not OperationType.RUN_COMMAND:
+            if match_account_scope(self._root, target, user_scopes) is None:
+                raise AuthorizationError("outside_account_scope", "target is outside this account's authorized scope")
+            if match_account_scope(self._root, target, write_scopes) is None:
+                raise AuthorizationError("outside_write_scope", "target is outside this account's explicit write scope")
+        if max_bytes is not None and max_bytes > self._max_bytes:
+            raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
+        expected = operation_digest(operation.value, target, payload_digest)
+        now = self._clock()
+        with self._lock:
+            grant = self._grants.get(approval_id)
+            if grant is None:
+                raise AuthorizationError("unknown_or_replayed", "approval does not exist or was already used")
+            if grant.user_id != principal.user_id:
+                raise AuthorizationError("principal_mismatch", "approval belongs to another user")
+            if grant.revoked:
+                raise AuthorizationError("revoked", "approval was revoked")
+            if grant.consumed_at is not None or grant.max_uses <= 0:
+                raise AuthorizationError("replayed", "approval was already consumed")
+            if now > grant.expires_at:
+                raise AuthorizationError("expired", "approval expired")
+            if grant.operation is not operation:
+                raise AuthorizationError("operation_mismatch", "approval operation does not match")
+            if grant.canonical_target != target:
+                raise AuthorizationError("target_mismatch", "approval target does not match")
+            if grant.payload_digest != payload_digest or grant.parameters_digest != expected:
+                raise AuthorizationError("parameter_mismatch", "approval parameters do not match")
             grant.consumed_at = now
             grant.max_uses -= 1
             return grant
@@ -307,6 +392,11 @@ class AuthorizationBroker:
                 )
                 if scope is None:
                     raise AuthorizationError("outside_account_scope", "target left account scope")
+                write_scopes = self._write_scopes.get(principal.user_id, ())
+                if not write_scopes:
+                    raise AuthorizationError("write_not_authorized", "account lacks explicit write permission")
+                if match_account_scope(self._root, canonical, write_scopes) is None:
+                    raise AuthorizationError("outside_write_scope", "target left account write scope")
                 fd = os.open(canonical, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
                 try:
                     with os.fdopen(fd, "wb") as handle:
@@ -328,21 +418,107 @@ class AuthorizationBroker:
         self._record("create_file", principal.user_id, grant.canonical_target, True, "executed")
         return grant.canonical_target
 
+    def approve_overwrite(
+        self,
+        principal: Principal,
+        target: str,
+        data: bytes,
+        expected_sha256: str,
+        *,
+        conversation_id: str = "",
+    ) -> Grant:
+        """Issue the single-use approval that an overwrite execution must bind to."""
+        if len(data) > self._max_bytes:
+            self._record("overwrite_file", principal.user_id, target, False, "too_large")
+            raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
+        data_digest = hashlib.sha256(data).hexdigest()
+        payload = f"{expected_sha256.strip().lower()}:{data_digest}"
+        return self.issue_grant(
+            principal,
+            AuthorizationRequest(
+                user_id=principal.user_id,
+                conversation_id=conversation_id,
+                operation=OperationType.OVERWRITE_FILE,
+                target=target,
+                payload_digest=payload,
+            ),
+        )
+
+    def _reject_consumed_approval(self, principal: Principal, approval_id: str) -> None:
+        """Keep replay reporting stable even after a successful delete/overwrite
+        removed the original target, while never disclosing other users' grants."""
+        with self._lock:
+            existing = self._grants.get(approval_id)
+            if (
+                existing is not None
+                and existing.user_id == principal.user_id
+                and (existing.consumed_at is not None or existing.max_uses <= 0)
+            ):
+                raise AuthorizationError("replayed", "approval was already consumed")
+
+    def approve_delete(
+        self,
+        principal: Principal,
+        target: str,
+        expected_sha256: str,
+        *,
+        conversation_id: str = "",
+    ) -> Grant:
+        """Issue the single-use approval that a delete execution must bind to."""
+        return self.issue_grant(
+            principal,
+            AuthorizationRequest(
+                user_id=principal.user_id,
+                conversation_id=conversation_id,
+                operation=OperationType.DELETE_FILE,
+                target=target,
+                payload_digest=expected_sha256.strip().lower(),
+            ),
+        )
+
+    def approve_command(
+        self,
+        principal: Principal,
+        program: str,
+        args: Sequence[str] = (),
+        *,
+        conversation_id: str = "",
+    ) -> Grant:
+        """Issue the single-use approval bound to one allowlisted command request."""
+        try:
+            normalized = CommandPolicy.validate(program, tuple(args))
+        except AuthorizationError as exc:
+            self._record("grant", principal.user_id, program, False, exc.code)
+            raise
+        payload = hashlib.sha256(("\x1f".join((normalized, *args))).encode("utf-8")).hexdigest()
+        return self.issue_grant(
+            principal,
+            AuthorizationRequest(
+                user_id=principal.user_id,
+                conversation_id=conversation_id,
+                operation=OperationType.RUN_COMMAND,
+                target=normalized,
+                payload_digest=payload,
+            ),
+        )
+
     def overwrite_file(
         self, principal: Principal, target: str, data: bytes, expected_sha256: str,
-        *, conversation_id: str = "",
+        *, approval_id: str, conversation_id: str = "",
     ) -> str:
-        """Overwrite requires a single-use grant bound to target, old and new digests."""
+        """Overwrite executes only a pre-issued single-use approval bound to
+        target, old digest and new digest."""
         if len(data) > self._max_bytes:
             self._record("overwrite_file", principal.user_id, target, False, "too_large")
             raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
         data_digest = hashlib.sha256(data).hexdigest()
         payload = f"{expected_sha256.strip().lower()}:{data_digest}"
         try:
-            grant = self._authorize_and_consume(
-                principal, OperationType.OVERWRITE_FILE, target,
-                payload_digest=payload, conversation_id=conversation_id,
-                max_bytes=len(data),
+            self._reject_consumed_approval(principal, approval_id)
+            canonical = canonicalize_target(self._root, target)
+            grant = self._consume_approval(
+                principal, approval_id, OperationType.OVERWRITE_FILE, canonical,
+                payload, max_bytes=len(data),
             )
             with self._fs_lock:
                 canonical = self._verify_grant(grant, OperationType.OVERWRITE_FILE, self._root)
@@ -384,13 +560,14 @@ class AuthorizationBroker:
 
     def delete_file(
         self, principal: Principal, target: str, expected_sha256: str,
-        *, conversation_id: str = "",
+        *, approval_id: str, conversation_id: str = "",
     ) -> str:
         try:
-            grant = self._authorize_and_consume(
-                principal, OperationType.DELETE_FILE, target,
-                payload_digest=expected_sha256.strip().lower(),
-                conversation_id=conversation_id,
+            self._reject_consumed_approval(principal, approval_id)
+            canonical = canonicalize_target(self._root, target)
+            grant = self._consume_approval(
+                principal, approval_id, OperationType.DELETE_FILE, canonical,
+                expected_sha256.strip().lower(),
             )
             with self._fs_lock:
                 canonical = self._verify_grant(grant, OperationType.DELETE_FILE, self._root)
@@ -411,7 +588,7 @@ class AuthorizationBroker:
 
     def run_command(
         self, principal: Principal, program: str, args: Sequence[str] = (),
-        *, conversation_id: str = "",
+        *, approval_id: str, conversation_id: str = "",
     ) -> CommandResult:
         try:
             normalized = CommandPolicy.validate(program, tuple(args))
@@ -420,12 +597,12 @@ class AuthorizationBroker:
             raise
         payload = hashlib.sha256(("\x1f".join((normalized, *args))).encode("utf-8")).hexdigest()
         try:
-            grant = self._authorize_and_consume(
-                principal, OperationType.RUN_COMMAND, normalized,
-                payload_digest=payload, conversation_id=conversation_id,
-            )
+            self._reject_consumed_approval(principal, approval_id)
             if self._command_worker is None:
                 raise AuthorizationError("command_worker_unavailable", "isolated command worker is not configured")
+            grant = self._consume_approval(
+                principal, approval_id, OperationType.RUN_COMMAND, normalized, payload,
+            )
             with self._fs_lock:
                 self._verify_grant(grant, OperationType.RUN_COMMAND, self._root)
                 result = self._command_worker.run(normalized, tuple(args))

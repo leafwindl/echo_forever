@@ -30,14 +30,31 @@ class WriteFileRequest(BaseModel):
 
 class OverwriteFileRequest(WriteFileRequest):
     expected_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    approval_id: str = Field(min_length=1, max_length=256)
 
 
 class DeleteFileRequest(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
     expected_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    approval_id: str = Field(min_length=1, max_length=256)
 
 
 class RunCommandRequest(BaseModel):
+    program: str = Field(min_length=1, max_length=128)
+    args: list[str] = Field(default_factory=list, max_length=8)
+    approval_id: str = Field(min_length=1, max_length=256)
+
+
+class ApproveOverwriteRequest(WriteFileRequest):
+    expected_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+
+
+class ApproveDeleteRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    expected_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+
+
+class ApproveCommandRequest(BaseModel):
     program: str = Field(min_length=1, max_length=128)
     args: list[str] = Field(default_factory=list, max_length=8)
 
@@ -56,8 +73,10 @@ def _trusted_principal_and_broker(current_user: CurrentUser):
             detail={"code": "host_isolation_unsupported_platform"},
         )
     scopes_json = getattr(settings, "host_isolation_account_scopes_json", "")
+    write_scopes_json = getattr(settings, "host_isolation_write_scopes_json", "")
     try:
         scopes = parse_account_scopes(scopes_json)
+        parse_account_scopes(write_scopes_json)
     except AuthorizationError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -73,7 +92,7 @@ def _trusted_principal_and_broker(current_user: CurrentUser):
         session_id="bearer-token",
         authenticated=True,
     )
-    return principal, get_host_isolation_broker(root, scopes_json)
+    return principal, get_host_isolation_broker(root, scopes_json, write_scopes_json)
 
 
 def _to_http(exc: AuthorizationError) -> HTTPException:
@@ -91,6 +110,10 @@ def _decode_content(body: WriteFileRequest) -> bytes:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={"code": "invalid_content", "message": "content_base64 is malformed"},
         ) from exc
+
+
+def _approval_response(issued) -> dict[str, object]:
+    return {"approval_id": issued.grant_id, "expires_at": issued.expires_at}
 
 
 @router.post("/read")
@@ -131,7 +154,11 @@ def overwrite_isolated_file(
     principal, broker = _trusted_principal_and_broker(current_user)
     try:
         path = broker.overwrite_file(
-            principal, body.path, _decode_content(body), body.expected_sha256
+            principal,
+            body.path,
+            _decode_content(body),
+            body.expected_sha256,
+            approval_id=body.approval_id,
         )
     except AuthorizationError as exc:
         raise _to_http(exc) from exc
@@ -146,7 +173,12 @@ def delete_isolated_file(
     """Explicit trusted-user delete bound to the expected content digest."""
     principal, broker = _trusted_principal_and_broker(current_user)
     try:
-        path = broker.delete_file(principal, body.path, body.expected_sha256)
+        path = broker.delete_file(
+            principal,
+            body.path,
+            body.expected_sha256,
+            approval_id=body.approval_id,
+        )
     except AuthorizationError as exc:
         raise _to_http(exc) from exc
     return {"path": path}
@@ -160,7 +192,56 @@ def run_isolated_command(
     """Explicit trusted-user command execution through the program allowlist."""
     principal, broker = _trusted_principal_and_broker(current_user)
     try:
-        result = broker.run_command(principal, body.program, tuple(body.args))
+        result = broker.run_command(
+            principal,
+            body.program,
+            tuple(body.args),
+            approval_id=body.approval_id,
+        )
     except AuthorizationError as exc:
         raise _to_http(exc) from exc
     return {"exit_code": result.exit_code, "stdout": result.stdout, "stderr": result.stderr}
+
+
+@router.post("/files/overwrite-approvals")
+def approve_isolated_overwrite(
+    body: ApproveOverwriteRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, object]:
+    """Trusted-user approval issuance bound to exact target, old and new content."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        grant = broker.approve_overwrite(
+            principal, body.path, _decode_content(body), body.expected_sha256
+        )
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
+    return _approval_response(grant)
+
+
+@router.post("/files/delete-approvals")
+def approve_isolated_delete(
+    body: ApproveDeleteRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, object]:
+    """Trusted-user approval issuance bound to exact target and expected content."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        grant = broker.approve_delete(principal, body.path, body.expected_sha256)
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
+    return _approval_response(grant)
+
+
+@router.post("/commands/approvals")
+def approve_isolated_command(
+    body: ApproveCommandRequest,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, object]:
+    """Trusted-user approval issuance bound to one allowlisted command request."""
+    principal, broker = _trusted_principal_and_broker(current_user)
+    try:
+        grant = broker.approve_command(principal, body.program, tuple(body.args))
+    except AuthorizationError as exc:
+        raise _to_http(exc) from exc
+    return _approval_response(grant)

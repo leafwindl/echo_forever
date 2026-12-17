@@ -94,3 +94,10 @@
 
 - 已落地（PARTIAL）：Broker + 认证 HTTP 受控文件 create/overwrite/delete（一次性授权绑定目标、旧/新内容摘要；only-create 拒绝覆盖；重解析点/硬链接复核；原子替换；审计）；程序级命令白名单（仅 `whoami.exe`/`hostname.exe` 无参数）与真实 AppContainer 命令执行；`test_host_isolation_ops.py` 9 例新增（含真实 Windows 集成 1 例）。`test_host_isolation_ops.py + test_host_isolation.py` → **24 passed, 6 subtests passed**；全量后端 **876 passed, 153 skipped, 0 failed, 221 subtests passed**；架构检查通过；实现提交 `8123ecc`。
 - 仍待后续（P1）：Desktop Interaction Worker（目标应用/窗口身份校验、有限业务动作、观察与控制授权分离）；Named Pipe/Loopback 最小授权 IPC 与 Worker 重启后过期授权不可复用真实 Windows 实测；文件/命令入口的真实 APP 确认端到端与旧宿主入口剩余 `desktop_*` 业务动作逐一收口；子/孙进程隔离专项验收；确认服务持久化/多进程化与 APP 确认 UI/SSE。S3 仍 BLOCKED，阶段 C 继续阻断，不 Push。
+
+## 第十轮状态：A12 P1-A12-04 / P1-A12-05 修复（2026-12-18，基于 `85a0be2`）
+
+- 已关闭：P1-A12-04 旧读 scope 自动放行写/删/命令——新增 `HOST_ISOLATION_WRITE_SCOPES_JSON` 显式写权限，默认拒绝，读 scope 保留只读；P1-A12-05 重复命令/覆盖/删除——新增服务端预签发单次审批端点，执行只消费与账号/操作/目标/参数摘要绑定的 `approval_id`，重复、错配、过期、撤销均零执行。测试见 `test_host_isolation_ops.py` 18 例（含真实 AppContainer 命令 1 例）。
+- 可信确认入口现状：已提供认证 HTTP 审批签发/执行后端流程（`Depends(get_current_user)` + 账号 scope + 单次 `approval_id`）；真实 APP 确认页面/SSE 推送仍未实现，不能声称端到端 APP 验收通过。
+- 仍待后续（P1）：Desktop Interaction Worker；Named Pipe/Loopback 最小授权 IPC 与跨重启防重放；文件对象/外部并发修改证据与真实 APP 确认端到端；子/孙进程隔离专项；旧宿主剩余 `desktop_*` 动作收口；确认服务持久化/多进程化（A13）与 APP 确认 UI/SSE。
+- 本轮验证：定向 **45 passed, 6 subtests passed**；全量后端 **885 passed, 153 skipped, 0 failed, 221 subtests passed**；架构检查通过；`git diff --check` 通过。实现提交见本轮独立 Commit；S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。

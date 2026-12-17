@@ -166,3 +166,11 @@
 - 运行：`python -B -m pytest Echo-backend/tests/test_host_isolation_ops.py Echo-backend/tests/test_host_isolation.py -q` → **24 passed, 6 subtests passed**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **876 passed, 153 skipped, 0 failed, 221 subtests passed**；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` → 通过。实现提交 `8123ecc`（父 `9519ff4`）。
 - **S3 状态更新**：#4 受控写入/only-create = PARTIAL（Broker + HTTP 入口已实现并有单元测试，未做真实 APP 端到端）；#5 覆盖/删除授权 = PARTIAL（一次性授权绑定目标与旧内容摘要，真实 APP 端到端未验证）；#7 受控命令 = PARTIAL（程序级白名单 + 真实 AppContainer 命令执行通过，未做子/孙进程隔离专项与真实 APP 端到端）；#8 Desktop = NOT IMPLEMENTED；#11 最小授权 IPC = PARTIAL（现有签名信封 stdin/stdout 路径，未做 Named Pipe/Loopback 与跨重启实测）。**S3 仍未通过。**
 - 未运行：真实 APP 真机调用新增文件/命令入口、真实微信桥、子/孙进程隔离专项验收。阶段 C 仍阻断，不 Push。
+
+## 第十轮：P1-A12-04 / P1-A12-05 定向与全量验证（2026-12-18，基于 `85a0be2`）
+
+- 定向运行：`python -B -m pytest Echo-backend/tests/test_host_isolation_ops.py Echo-backend/tests/test_host_isolation.py Echo-backend/tests/test_review_fixes.py -q` → **45 passed, 6 subtests passed**（0 failed/0 skipped）。
+- 全量后端：`python -B -m pytest Echo-backend/tests -q` → **885 passed, 153 skipped, 2 warnings, 221 subtests passed**（0 failed）；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 通过。
+- 新增/更新覆盖：只读账号对 create/审批/overwrite/delete/命令全部拒绝且不改文件、不派发 Worker；写账号显式写 scope 可窄于读 scope；覆盖/删除/命令审批绑定账号、操作、目标、参数/旧内容摘要；重复执行、换用户、换目标、换参数、过期、撤销均零副作用；HTTP `Depends(get_current_user)` 路由上只读与可写账号路径、缺失 `approval_id` 返回 422、禁止命令零派发。审批端点返回的 `approval_id` 绑定具体请求，执行端点仅消费预签发审批。
+- **S3 状态**：#4 only-create/受控写入 = PARTIAL（写 scope 显式授权已实现，真实 APP 端到端未验）；#5 覆盖/删除 = PARTIAL（单次审批 + 摘要绑定已测试，真实 APP UI 未验）；#7 命令 = PARTIAL（显式写 scope + 单次审批 + 真实 AppContainer `whoami.exe` 通过，子/孙进程未专项验）；#8 Desktop = NOT IMPLEMENTED；#11 最小授权 IPC = PARTIAL（stdin/stdout 签名信封，Named Pipe/Loopback 与跨重启实测未做）。**S3 仍未通过，阶段 C 仍阻断。**
+- 未运行：真实 APP 真机调用新增审批/文件/命令入口、真实微信桥、子/孙进程隔离专项验收、Named Pipe/Loopback 跨重启验证。不 Push，等待 Codex 复验。

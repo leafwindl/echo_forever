@@ -139,6 +139,16 @@ class Settings(BaseSettings):
             "empty denies every account (fail closed)."
         ),
     )
+    host_isolation_write_scopes_json: str = Field(
+        default="",
+        validation_alias="HOST_ISOLATION_WRITE_SCOPES_JSON",
+        description=(
+            "A12 per-account explicit elevated-permission ACL as JSON "
+            "{user_id: [relative_path, ...]} for controlled file writes/deletes "
+            "and allowlisted commands; empty denies every write or command. "
+            "Targets for file mutations must also be inside the read ACL."
+        ),
+    )
     desktop_vision_enabled: bool = Field(
         default=True,
         validation_alias="DESKTOP_VISION_ENABLED",
