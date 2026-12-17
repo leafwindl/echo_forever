@@ -131,6 +131,14 @@ class Settings(BaseSettings):
         validation_alias="HOST_ISOLATION_ALLOWED_ROOT",
         description="A12 isolated file-read root; empty disables the entry (fail closed).",
     )
+    host_isolation_account_scopes_json: str = Field(
+        default="",
+        validation_alias="HOST_ISOLATION_ACCOUNT_SCOPES_JSON",
+        description=(
+            "A12 per-account read ACL as JSON {user_id: [relative_path, ...]}; "
+            "empty denies every account (fail closed)."
+        ),
+    )
     desktop_vision_enabled: bool = Field(
         default=True,
         validation_alias="DESKTOP_VISION_ENABLED",

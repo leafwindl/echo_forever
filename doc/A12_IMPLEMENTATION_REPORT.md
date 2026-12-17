@@ -53,3 +53,18 @@
   - 测试新增于 `Echo-backend/tests/test_review_fixes.py`（硬链接拒绝）；真实 AppContainer 集成测试在本轮运行环境出现 `CreateProcessW(AppContainer) failed: 5`（Windows 拒绝创建 AppContainer 子进程，Broker 单元 12 passed；此前审查轮曾真实通过），本轮无法在该环境重验真实 AppContainer 执行路径，标记为环境阻断/NOT VERIFIED，不能宣称真实 Windows 集成全绿。
 - 回归：定向 155 passed（A13/A6 相关，追加 2 例后该批为 157）+ 29 passed（desktop/wechat）+ 12 passed（Broker 单测）+ 架构检查通过；全量 841 passed / 153 skipped / 3 failed；`test_host_isolation.py` 3 个真实 AppContainer 集成用例在本轮环境失败（见上）。
 - 仍未完成：Command Worker（程序级命令策略、拒绝 `-EncodedCommand`/下载执行/别名绕过、独立白名单、子进程隔离实测）、Desktop Interaction Worker（白名单业务动作、目标身份校验、观察/控制授权分离）、隔离写入/受控 only-create 提交服务、Named Pipe/Loopback 最小授权 IPC 与重启过期授权不可复用实测、旧 DesktopService/DesktopNodeHub 其它入口统一收口。S3 仍未通过。
+
+## 第二轮复审 P1 修复记录（2026-12-17，基于 `8c3cd9f`）
+
+- **A12-01 认证入口按账号限定范围**：
+  - `Echo-backend/features/host_isolation/domain/policy.py` 新增 `parse_account_scopes`（解析服务端配置 JSON `{user_id: [relative_path, ...]}`，拒绝绝对路径、盘符、`..`、空值；空配置表示无人可读）与 `target_within_account_scopes`（解析 scope 真实路径，要求仍在允许根内且目标位于该 scope 下）。
+  - `AuthorizationBroker.issue_grant` 在规范化前检查账号是否已配置读权限，规范化后检查目标是否落在该账号 scope 内；`Grant` 增加 `allowed_root`，写入根目录的真实规范路径。无权限/越界分别拒绝为 `account_not_authorized`/`outside_account_scope` 并审计。
+  - `Echo-backend/features/host_isolation/interface/router.py` 接入 `HOST_ISOLATION_ACCOUNT_SCOPES_JSON`（`settings.py` 新增，默认空）；根目录未配置、平台不支持、scope 配置无效、账号未授权均 fail-closed 403。HTTP 仍以现有 Bearer `get_current_user` 身份构造 Principal，仅开放 `READ_FILE`；未授权账号即使知道另一账号文件路径也无法取得授权。
+  - `Echo-backend/features/host_isolation/infrastructure/container.py` 改为在函数内延迟导入 `AppContainerFileWorker`，Broker 必须传入 `account_scopes`。`Echo-backend/tests/test_review_fixes.py` 新增真实 Broker + 只读 Fake Worker + TestClient 两账号集成测试：user-a 读取自身 scope 成功、user-b 读取 user-a 文件被拒且零执行、未列名账号被拒，审计仅记录 user-a 的 `read_file` 成功。
+  - 仍未完成：这仅收口新 HTTP 入口；旧 Desktop/`exec` 等宿主执行路径未统一接入 Broker（S3 仍不通过），用户确认 UI 等 A13 主流程限制仍在。
+- **A12-02 读取字节前绑定打开对象与授权根/目标**：
+  - `Echo-backend/features/host_isolation/infrastructure/appcontainer.py` 的 `_read_verified_source` 在 `open_osfhandle`/读取字节之前调用 `GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED)`，将已打开对象的最终规范路径与 `allowed_root`、`expected_target` 比对；不在根内拒绝为 `source_outside_allowed_root`，与已授权目标不一致拒绝为 `source_path_mismatch`，避免路径检查与实际打开对象分离。
+  - 移除 `appcontainer.py` 顶层 `import msvcrt` 并延迟到读取函数内，修复 Linux 启动时导入隔离路由触发 `ModuleNotFoundError: No module named 'msvcrt'`；新增 `test_review_fixes.py` 断言导入 `features.host_isolation.interface.router` / `infrastructure.container` 不会加载 `appcontainer` 模块；真实 Windows 句柄校验测试覆盖正确读取、目标不一致拒绝、根外拒绝。
+- **验证（2026-12-17）**：定向 `pytest Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_untrusted_tool_content.py Echo-backend/tests/test_host_isolation.py -k "not AppContainerFileWorkerIntegrationTests"` → **113 passed, 4 deselected**；`python -B scripts/check_architecture.py` → **Architecture check passed**；全量 `pytest Echo-backend/tests -q` → **847 passed, 3 failed, 153 skipped**，3 个失败仍为真实 `AppContainerFileWorkerIntegrationTests` 在本机 `CreateProcessW(AppContainer) failed: 5`（环境阻断，未跳过/未弱化；Codex 上一轮在其环境全过，但本轮未重验通过）。
+- **Linux 导入验证**：WSL Ubuntu 用系统 `python3 -B` 实际导入 `features.host_isolation.domain.policy` 与 `features.host_isolation.infrastructure.container` 成功（`os.name=posix`）；WSL 未安装 `fastapi`，因此未完成 `interface.router` 及完整应用在 Linux 启动的验证，如实标记为部分验证/未验证。Windows 交付环境不受该缺失影响。
+- **遗留**：Command Worker、Desktop Interaction Worker、写入/提交服务、Named Pipe/Loopback 授权 IPC、旧入口全量收口仍为 **NOT VERIFIED**，S3/S4 未通过。

@@ -12,7 +12,7 @@ from features.agent.domain.entities import (
     AgentToolStatus,
     ToolSpecification,
 )
-from features.agent.domain.trust import ContentTrust
+from features.agent.domain.trust import ContentTrust, UntrustedSource
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
@@ -126,20 +126,38 @@ def register_schedule_tools(
             "schedules": [
                 {
                     "schedule_id": item.schedule_id,
-                    "label": item.user_visible_label,
-                    "intent": item.intent,
                     "status": item.status,
                     "next_run_at": item.next_run_at.isoformat(),
                     "timezone": item.timezone,
                 }
                 for item in items[:20]
-            ]
+            ],
+            # 用户可写自由文本不是服务端事实：单独列出，只能作为不可信内容进入上下文。
+            "untrusted_schedule_text": [
+                {
+                    "schedule_id": item.schedule_id,
+                    "label": item.user_visible_label,
+                    "intent": item.intent,
+                }
+                for item in items[:20]
+                if item.user_visible_label or item.intent
+            ],
         }
+        untrusted_sources = tuple(
+            UntrustedSource(
+                source_type="schedule_user_text",
+                source_ref=item.schedule_id,
+            )
+            for item in items[:20]
+            if item.user_visible_label or item.intent
+        )
         return AgentToolResult(
             call_id="",
             tool_name="list_chat_schedules",
             status=AgentToolStatus.COMPLETED,
+            # 只有服务端归属/结构化字段可信；自由文本随 untrusted_sources 单独计数。
             trust=ContentTrust.TRUSTED,
+            untrusted_sources=untrusted_sources,
             data=payload,
             safe_for_model=json.dumps(payload, ensure_ascii=False),
         )

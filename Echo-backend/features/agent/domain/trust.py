@@ -60,8 +60,9 @@ _OBSERVE_TOOLS = frozenset(
         "list_chat_schedules",
     }
 )
-# Effects that only change Echo-owned presentation/companion state without
-# touching external systems, files, devices or other people.
+# Effects that only change Echo-owned state (presentation, companion state or
+# the user's own Echo-side reminder list) without touching external systems,
+# files, devices or other people.
 _SELF_STATE_TOOLS = frozenset(
     {
         "emit_chat_beats",
@@ -71,6 +72,7 @@ _SELF_STATE_TOOLS = frozenset(
         "resume_proactive_contact",
         "request_stage_advance",
         "respond_stage_advance",
+        "cancel_chat_schedule",
     }
 )
 

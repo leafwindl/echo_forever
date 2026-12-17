@@ -53,7 +53,13 @@ class AuthorizationBrokerUnitTests(unittest.TestCase):
         self.secret.write_text("hello", encoding="utf-8")
         self.clock = FakeClock()
         self.worker = CountingWorker()
-        self.broker = AuthorizationBroker(str(self.root), self.worker, grant_ttl_seconds=10.0, clock=self.clock)
+        self.broker = AuthorizationBroker(
+            str(self.root),
+            self.worker,
+            account_scopes={"u1": (".",)},
+            grant_ttl_seconds=10.0,
+            clock=self.clock,
+        )
         self.principal = Principal(user_id="u1", session_id="s1")
 
     def test_authorized_read_executes_worker_once(self) -> None:
@@ -182,7 +188,9 @@ class AppContainerFileWorkerIntegrationTests(unittest.TestCase):
         content = "隔离读取 hello AppContainer\n".encode("utf-8")
         target = self.root / "doc.txt"
         target.write_bytes(content)
-        broker = AuthorizationBroker(str(self.root), self.worker, grant_ttl_seconds=30.0)
+        broker = AuthorizationBroker(
+            str(self.root), self.worker, account_scopes={"u1": (".",)}, grant_ttl_seconds=30.0
+        )
         data = broker.read_file(self.principal, str(target), conversation_id="c1")
         self.assertEqual(data, content)
         events = broker.audit_events
@@ -191,7 +199,9 @@ class AppContainerFileWorkerIntegrationTests(unittest.TestCase):
     def test_outside_root_read_is_rejected_before_worker(self) -> None:
         outside = self.tmp / "outside.txt"
         outside.write_text("nope", encoding="utf-8")
-        broker = AuthorizationBroker(str(self.root), self.worker, grant_ttl_seconds=30.0)
+        broker = AuthorizationBroker(
+            str(self.root), self.worker, account_scopes={"u1": (".",)}, grant_ttl_seconds=30.0
+        )
         with self.assertRaises(AuthorizationError) as ctx:
             broker.read_file(self.principal, str(outside))
         self.assertEqual(ctx.exception.code, "outside_allowed_root")

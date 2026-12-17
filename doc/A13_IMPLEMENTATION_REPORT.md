@@ -50,3 +50,13 @@
 - **A13-03 可信日程列表与取消回归**：`Echo-backend/features/agent/infrastructure/tools/schedule_tools.py` 的 `list_chat_schedules` 结果显式标记为服务端可信事实（`trust=ContentTrust.TRUSTED`），不污染本轮不可信集合；取消日程仍受“存在不可信来源时需绑定具体操作的确认”门禁约束。
 - **旧回归结论更正**：原报告将 `test_call_cancel_is_only_exposed_after_listing_owned_schedules` 的 `RuntimeError: DATABASE_URL is required` 归因为环境问题；实际是 `list_chat_schedules` 被默认标 untrusted 引发的代码回归，已修复。修复后定向回归 `Echo-backend/tests/test_review_fixes.py`、`test_async_chat_feature.py`、`test_agent_feature.py`、`test_untrusted_tool_content.py`、`test_context_builder.py` 共 **155 passed in 5.48s**（追加 HTTP 入口 2 例后 `test_review_fixes.py` 7 passed），`test_desktop_feature.py` + `test_wechat_delivery.py` **29 passed in 1.96s**，`scripts/check_architecture.py` 通过；全量 `python -B -m pytest Echo-backend/tests -q`：**841 passed, 3 failed, 153 skipped**，3 个失败均为真实 AppContainer 集成用例（`CreateProcessW(AppContainer) failed: 5`）。
 - 仍未完成：真实用户可信确认 UI、完整来源入口覆盖、跨进程/多进程授权存储；S4 仍不可宣称通过。
+
+## 第二轮复审 P1 修复记录（2026-12-17，基于 `8c3cd9f`）
+
+- **A13-03 日程列表只信任服务端结构化字段，自由文本单独标不可信**：
+  - `Echo-backend/features/agent/infrastructure/tools/schedule_tools.py` 的 `list_chat_schedules` 结果把服务端生成的 `schedule_id/status/next_run_at/timezone` 放入 `schedules`（可信事实），把用户可写的 `user_visible_label`/`intent` 移到 `untrusted_schedule_text`，并为含自由文本的条目生成 `UntrustedSource(source_type="schedule_user_text", source_ref=schedule_id)`。
+  - `Echo-backend/features/agent/application/model_loop.py` 只要工具结果带有 `untrusted_sources` 就并入本轮来源集合（即使结果整体 `trust=TRUSTED`）；`_tool_result_message` 在 `trust=TRUSTED` 且存在来源时输出 `trust="mixed"` 信封，模型可见不可信来源标注，不能把自由文本当可信事实。
+  - `Echo-backend/features/agent/domain/trust.py` 将 `cancel_chat_schedule` 归为 `SELF_STATE`（用户取消自己的提醒，绑定到具体 `schedule_id`，不是外发/命令/文件/设备高危操作），保留合法语音“列出后取消”回归；创建提醒等高风险操作在存在不可信来源时仍需绑定具体操作的确认，门禁不放松。
+  - `Echo-backend/tests/test_review_fixes.py` 新增混合信封测试：断言结构字段与自由文本分离、自由文本来源进入 `untrusted_sources`、信封 `trust="mixed"`，并保留语音取消回归测试（`test_agent_feature.py`）。
+- **验证（2026-12-17）**：定向 `pytest Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_untrusted_tool_content.py Echo-backend/tests/test_host_isolation.py -k "not AppContainerFileWorkerIntegrationTests"` → **113 passed, 4 deselected**；`python -B scripts/check_architecture.py` → **Architecture check passed**；全量 `pytest Echo-backend/tests -q` → **847 passed, 3 failed, 153 skipped**，3 个失败为真实 AppContainer 集成用例的本机 `CreateProcessW(AppContainer) failed: 5`（环境阻断，未跳过/未弱化）。
+- **仍未完成**：真实用户可信确认 UI/通道、附件/OCR/语音/视频/长期记忆等全量来源覆盖、跨进程授权存储；S4 仍不通过，不得宣称 PASS。

@@ -11,7 +11,9 @@ import logging
 import secrets
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Protocol
 
 from features.host_isolation.domain.policy import (
@@ -23,6 +25,7 @@ from features.host_isolation.domain.policy import (
     Principal,
     canonicalize_target,
     parameters_digest,
+    target_within_account_scopes,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,11 +52,15 @@ class AuthorizationBroker:
         allowed_root: str,
         worker: IsolatedReadPort,
         *,
+        account_scopes: Mapping[str, Sequence[str]],
         grant_ttl_seconds: float = 30.0,
         max_file_bytes: int = 4 * 1024 * 1024,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._root = allowed_root
+        self._account_scopes = {
+            user_id: tuple(scopes) for user_id, scopes in account_scopes.items()
+        }
         self._worker = worker
         self._ttl = grant_ttl_seconds
         self._max_bytes = max_file_bytes
@@ -84,15 +91,33 @@ class AuthorizationBroker:
         if request.operation not in (OperationType.READ_FILE,):
             self._record("grant", principal.user_id, request.target, False, "unsupported_operation")
             raise AuthorizationError("unsupported_operation", "operation is not authorized")
+        user_scopes = self._account_scopes.get(principal.user_id, ())
+        if not user_scopes:
+            self._record("grant", principal.user_id, request.target, False, "account_not_authorized")
+            raise AuthorizationError(
+                "account_not_authorized",
+                "account is not authorized for host file reads",
+            )
         try:
             canonical = canonicalize_target(self._root, request.target)
         except AuthorizationError as exc:
             self._record("grant", principal.user_id, request.target, False, exc.code)
             raise
+        if not target_within_account_scopes(self._root, canonical, user_scopes):
+            self._record("grant", principal.user_id, request.target, False, "outside_account_scope")
+            raise AuthorizationError(
+                "outside_account_scope",
+                "target is outside this account's authorized scope",
+            )
         if parameters_digest(request.operation, canonical) != request.parameters_digest and request.parameters_digest:
             self._record("grant", principal.user_id, request.target, False, "parameter_mismatch")
             raise AuthorizationError("parameter_mismatch", "parameters digest does not match")
         now = self._clock()
+        try:
+            resolved_root = str(Path(self._root).resolve(strict=True))
+        except OSError as exc:
+            self._record("grant", principal.user_id, request.target, False, "allowed_root_unavailable")
+            raise AuthorizationError("allowed_root_unavailable", "allowed root is unavailable") from exc
         grant = Grant(
             grant_id=secrets.token_urlsafe(24),
             user_id=principal.user_id,
@@ -102,6 +127,7 @@ class AuthorizationBroker:
             parameters_digest=parameters_digest(request.operation, canonical),
             issued_at=now,
             expires_at=now + self._ttl,
+            allowed_root=resolved_root,
         )
         with self._lock:
             self._grants[grant.grant_id] = grant

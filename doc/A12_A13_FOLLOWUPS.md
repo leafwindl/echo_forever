@@ -41,3 +41,10 @@
 - 部分完成/仍待后续：A12-01 的全量旧 Host 收口（`exec` 等其它入口）、Command Worker 与 Desktop Interaction Worker；A12-02 的系统性写入/覆盖/删除受控提交与 OS 级隔离真实集成重验。
 - 环境记录：本轮真实 AppContainer 集成测试 3 例在 `CreateProcessW(AppContainer)` 返回 error 5（Broker 单测通过）；需在可创建 AppContainer 子进程的 Windows 环境复跑 `test_host_isolation.py`，在此之前对应真实隔离验收仍为 NOT VERIFIED。
 - `Echo-backend/tests/test_host_isolation.py` 运行失败会在工作区遗留 `echo_iso_*` 临时目录（icacls 修改 ACL 后清理失败），已在测试后手工清理；后续可改为授予 AppContainer SID 权限后先撤销再删除，或把 staging 放到系统临时区并显式回收。
+
+## 第二轮复审 P1 修复状态备注（2026-12-17，基于 `8c3cd9f`）
+
+- 已修复：A13-03 日程列表自由文本注入（服务端结构字段与 `untrusted_schedule_text` 分离，混合信封 `trust=mixed`，`cancel_chat_schedule` 归 `SELF_STATE` 保留合法取消）；A12-01 新认证入口的账号级读权限/资源范围（`HOST_ISOLATION_ACCOUNT_SCOPES_JSON` 默认空 fail-closed，`issue_grant` 签发前拒绝无权限/越界）；A12-02 句柄绑定最终路径校验（`GetFinalPathNameByHandleW` 在读取字节前比对允许根与授权目标）；Linux 启动导入回归（`appcontainer.py` 移除顶层 `import msvcrt`，延迟加载）。
+- 部分验证：WSL Ubuntu 导入 `domain.policy` 与 `infrastructure.container` 成功；因 WSL 缺 `fastapi` 未完成路由/完整应用 Linux 启动验证。Windows 本机真实 AppContainer 集成 3 例仍因 `CreateProcessW` error 5 失败；全量 **847 passed, 3 failed, 153 skipped**，定向 **113 passed, 4 deselected**，架构检查通过。
+- 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆等来源覆盖；A12 Command Worker（含拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、写入/覆盖/删除 only-create 受控提交、Named Pipe/Loopback 授权 IPC 与跨重启防重放、旧 `exec`/Desktop 等全部宿主路径收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。
+- 已清理本轮 4 个测试遗留 `echo_iso_*` 临时目录；建议后续把 staging 放系统临时区并显式回收，避免失败时污染工作区。

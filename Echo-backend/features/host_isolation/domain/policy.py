@@ -6,6 +6,7 @@ authenticated principal, a single operation and one normalized target path.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import time
@@ -54,6 +55,7 @@ class Grant:
     parameters_digest: str
     issued_at: float
     expires_at: float
+    allowed_root: str = ""
     max_uses: int = 1
     consumed_at: float | None = None
     revoked: bool = False
@@ -122,6 +124,74 @@ def canonicalize_target(root: str, target: str) -> str:
     if link_count > 1:
         raise AuthorizationError("hard_link_rejected", "hard-linked files are not allowed")
     return str(resolved)
+
+
+def parse_account_scopes(raw: str) -> dict[str, tuple[str, ...]]:
+    """Parse the per-account scope ACL (JSON: {user_id: [relative_path, ...]}).
+
+    Empty configuration grants nobody access. Paths are relative to the
+    configured allowed root; absolute paths and traversal are rejected.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise AuthorizationError("host_isolation_config_invalid", "account scope ACL is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise AuthorizationError("host_isolation_config_invalid", "account scope ACL must be an object")
+    scopes: dict[str, tuple[str, ...]] = {}
+    for user_id, entries in value.items():
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise AuthorizationError("host_isolation_config_invalid", "account id must be a non-empty string")
+        if not isinstance(entries, list) or not entries:
+            raise AuthorizationError("host_isolation_config_invalid", "account scopes must be a non-empty list")
+        cleaned: list[str] = []
+        for entry in entries:
+            if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+                raise AuthorizationError("host_isolation_config_invalid", "scope path is malformed")
+            normalized = entry.strip().replace("\\", "/")
+            if normalized.startswith("/") or ":" in normalized:
+                raise AuthorizationError("host_isolation_config_invalid", "scope path must be relative")
+            parts = normalized.split("/")
+            if any(part == ".." for part in parts):
+                raise AuthorizationError("host_isolation_config_invalid", "scope path traversal is forbidden")
+            parts = [part for part in parts if part not in ("", ".")]
+            cleaned.append("/".join(parts) or ".")
+        scopes[user_id.strip()] = tuple(dict.fromkeys(cleaned))
+    return scopes
+
+
+def target_within_account_scopes(
+    root: str,
+    canonical_target: str,
+    scopes: tuple[str, ...],
+) -> bool:
+    """True only if the canonical target stays inside one authorized scope."""
+    if not scopes:
+        return False
+    try:
+        root_resolved = os.path.normcase(os.path.normpath(str(Path(root).resolve(strict=True))))
+    except OSError:
+        return False
+    target_norm = os.path.normcase(os.path.normpath(canonical_target))
+    for scope in scopes:
+        try:
+            scope_path = Path(root) / scope
+            resolved_scope = scope_path.resolve(strict=True)
+        except OSError:
+            continue
+        scope_norm = os.path.normcase(os.path.normpath(str(resolved_scope)))
+        try:
+            if os.path.commonpath([root_resolved, scope_norm]) != root_resolved:
+                continue
+            if os.path.commonpath([scope_norm, target_norm]) != scope_norm:
+                continue
+        except ValueError:
+            continue
+        return True
+    return False
 
 
 def parameters_digest(operation: str, target: str) -> str:

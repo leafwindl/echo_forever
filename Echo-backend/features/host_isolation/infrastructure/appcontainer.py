@@ -13,7 +13,6 @@ import ctypes
 import ctypes.wintypes as w
 import json
 import logging
-import msvcrt
 import os
 import secrets
 import subprocess
@@ -48,10 +47,44 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
     ]
 
 
-def _read_verified_source(path: str, max_bytes: int) -> bytes:
+def _final_path_from_handle(kernel32: Any, handle: Any) -> str:
+    """Return the normalized final path of an already-opened handle."""
+    kernel32.GetFinalPathNameByHandleW.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD]
+    kernel32.GetFinalPathNameByHandleW.restype = w.DWORD
+    buffer_size = 512
+    while True:
+        buffer = ctypes.create_unicode_buffer(buffer_size)
+        needed = kernel32.GetFinalPathNameByHandleW(handle, buffer, buffer_size, 0)
+        if needed == 0:
+            raise AuthorizationError("source_open_failed", "opened source path cannot be resolved")
+        if needed < buffer_size:
+            break
+        buffer_size = needed + 1
+    raw = buffer.value
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    return os.path.normcase(os.path.normpath(raw))
+
+
+def _read_verified_source(
+    path: str,
+    max_bytes: int,
+    *,
+    allowed_root: str,
+    expected_target: str | None = None,
+) -> bytes:
     """Open the source without following a final reparse point and read the
     verified handle itself, so the bytes cannot be swapped between check/copy.
+    Before any byte is read, the opened object's own final path is checked to
+    stay under the grant's allowed root (and at the authorized target), which
+    defeats parent-directory swaps between canonicalization and open.
     """
+    if not allowed_root:
+        raise AuthorizationError("grant_root_missing", "grant has no authorized root")
+    import msvcrt
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.argtypes = [
         w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE,
@@ -86,6 +119,24 @@ def _read_verified_source(path: str, max_bytes: int) -> bytes:
         size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
         if size > max_bytes:
             raise AuthorizationError("file_too_large", "file exceeds configured read limit")
+        final_path = _final_path_from_handle(kernel32, handle)
+        root_norm = os.path.normcase(os.path.normpath(allowed_root))
+        try:
+            inside_root = os.path.commonpath([root_norm, final_path]) == root_norm
+        except ValueError:
+            inside_root = False
+        if not inside_root:
+            raise AuthorizationError(
+                "source_outside_allowed_root",
+                "opened object is no longer inside the authorized root",
+            )
+        if expected_target is not None:
+            target_norm = os.path.normcase(os.path.normpath(expected_target))
+            if final_path != target_norm:
+                raise AuthorizationError(
+                    "source_path_mismatch",
+                    "opened object does not match the authorized target",
+                )
         fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
         handle = None  # fd now owns the handle
         with os.fdopen(fd, "rb") as stream:
@@ -379,7 +430,12 @@ class AppContainerFileWorker:
         source = Path(grant.canonical_target)
         # Verify and read through one handle; the staging copy is written from
         # these verified bytes, never re-opened from the original path.
-        verified_bytes = _read_verified_source(str(source), max_bytes)
+        verified_bytes = _read_verified_source(
+            str(source),
+            max_bytes,
+            allowed_root=str(getattr(grant, "allowed_root", "")),
+            expected_target=str(source),
+        )
         staging_root = tempfile.mkdtemp(prefix="echo_iso_")
         try:
             input_dir = Path(staging_root) / "input"

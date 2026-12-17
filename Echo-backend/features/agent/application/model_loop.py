@@ -325,7 +325,10 @@ class ModelToolLoop:
                             tool_call_count += 1
 
                         tool_results.append(tool_result)
-                        if tool_result.trust != ContentTrust.TRUSTED:
+                        if (
+                            tool_result.trust != ContentTrust.TRUSTED
+                            or tool_result.untrusted_sources
+                        ):
                             new_sources = tool_result.untrusted_sources or (
                                 UntrustedSource(
                                     source_type="tool_result",
@@ -874,12 +877,16 @@ class ModelToolLoop:
                     tool_call_id=result.call_id,
                 ),
             )
+        trust_label = result.trust.value
+        if result.trust == ContentTrust.TRUSTED and message_sources:
+            # 同一结果同时含可信结构化字段与不可信自由文本时，不冒充整体可信。
+            trust_label = "mixed"
         payload = {
             "status": result.status.value,
             "result": safe_result,
             "error_code": result.error_code,
             # 结构化信任信封：模型看到来源与信任级别，但不能自改它们。
-            "trust": result.trust.value,
+            "trust": trust_label,
             "untrusted_sources": [
                 source.to_payload() for source in message_sources
             ],

@@ -65,3 +65,13 @@
 - Auth 入口：`POST /api/host-isolation/read` 已接 Bearer `get_current_user`，未配置根目录 fail-closed 403；旧 `dsh_task` 在 DesktopService 与桌面节点客户端被 Broker 门禁关闭。
 - `Echo-backend/tests/test_host_isolation.py`：Broker 单元 12 passed；3 个真实 AppContainer 集成用例在本轮环境因 `CreateProcessW(AppContainer) failed: 5` 失败（环境阻断，未跳过、未弱化测试），真实隔离执行与伪造信封拒绝本轮未重新验证通过。
 - 结论更新：A13 的三个 P1 已修复并有回归；A12 的认证入口/旧入口关闭与句柄绑定读取已落地，但 Command/Desktop Worker、写入提交服务、Named Pipe 授权 IPC 等仍缺失 → **S3/S4 仍不通过，C 阶段仍阻断**。
+
+## 第二轮复审 P1 修复后的验证快照（2026-12-17，基于 `8c3cd9f`）
+
+- 修复内容：A13-03 日程列表分离可信结构字段与不可信自由文本（`schedules` vs `untrusted_schedule_text`，混合信封 `trust=mixed`，`cancel_chat_schedule` 归 `SELF_STATE`）；A12-01 认证入口按 `HOST_ISOLATION_ACCOUNT_SCOPES_JSON` 做账号级宿主读权限与资源范围校验（默认空=无人可读，签发前拒绝无权限/越界账号）；A12-02 打开句柄后读取字节前用 `GetFinalPathNameByHandleW` 绑定最终路径到允许根与已授权目标，并移除 `appcontainer.py` 顶层 `import msvcrt` 以修复 Linux 启动导入回归。
+- 执行结果：
+  - `pytest Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_untrusted_tool_content.py Echo-backend/tests/test_host_isolation.py -k "not AppContainerFileWorkerIntegrationTests"` → **113 passed, 4 deselected**（含真实 Broker + 只读 Fake Worker + HTTP 两账号越权拒绝测试、Windows 句柄校验测试、日程混合信封测试）。
+  - `python -B scripts/check_architecture.py` → **Architecture check passed**。
+  - 全量 `pytest Echo-backend/tests -q` → **847 passed, 3 failed, 153 skipped**；3 failed 仍为 `AppContainerFileWorkerIntegrationTests` 的本机 `CreateProcessW(AppContainer) failed: 5`，环境阻断、未跳过/未弱化，Codex 审查机上一轮全过但本机未重验通过。
+  - WSL Ubuntu `python3 -B` 实际导入 `features.host_isolation.domain.policy` 与 `infrastructure.container` 成功（`os.name=posix`）；WSL 未安装 `fastapi`，未完成 `interface.router`/完整应用 Linux 启动验证（部分验证）。
+- 验收状态不变：A13 来源覆盖/真实确认入口、A12 Command/Desktop Worker/受控写入/Named Pipe IPC/旧入口全量收口仍缺失，**S3/S4 未通过，阶段 C 阻断**；最新修复提交待创建（不 Push）。
