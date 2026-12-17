@@ -108,6 +108,35 @@ class ChatApi {
     return ClearChatResponseDto.fromJson(response.data!);
   }
 
+  Future<List<ChatConfirmationDto>> listConfirmations() async {
+    final response = await _client.get<List<dynamic>>('/chat/confirmations');
+    final raw = response.data ?? const <dynamic>[];
+    return raw
+        .whereType<Map>()
+        .map(
+          (item) => ChatConfirmationDto.fromJson(
+            Map<String, dynamic>.from(item),
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  Future<ChatConfirmationDto> confirmOperation(String confirmationId) async {
+    final encoded = Uri.encodeComponent(confirmationId);
+    final response = await _client.post<Map<String, dynamic>>(
+      '/chat/confirmations/$encoded/confirm',
+    );
+    return ChatConfirmationDto.fromJson(response.data!);
+  }
+
+  Future<ChatConfirmationDto> rejectOperation(String confirmationId) async {
+    final encoded = Uri.encodeComponent(confirmationId);
+    final response = await _client.post<Map<String, dynamic>>(
+      '/chat/confirmations/$encoded/reject',
+    );
+    return ChatConfirmationDto.fromJson(response.data!);
+  }
+
   CancelToken? _bindCancellation(ChatCancellation? cancellation) {
     if (cancellation == null) {
       return null;

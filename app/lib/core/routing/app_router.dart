@@ -6,6 +6,7 @@ import 'package:echo_app/features/auth/presentation/auth_controller.dart';
 import 'package:echo_app/features/auth/presentation/phone_login_page.dart';
 import 'package:echo_app/features/auth/presentation/verification_code_page.dart';
 import 'package:echo_app/features/chat/presentation/chat_page.dart';
+import 'package:echo_app/features/chat/presentation/confirmations_page.dart';
 import 'package:echo_app/features/devices/presentation/devices_page.dart';
 import 'package:echo_app/features/letters/presentation/letters_page.dart';
 import 'package:echo_app/features/memory/presentation/memory_page.dart';
@@ -142,6 +143,11 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         path: '/scheduled-tasks',
         name: RouteNames.scheduledTasks,
         builder: (context, state) => const ScheduledTasksPage(),
+      ),
+      GoRoute(
+        path: '/confirmations',
+        name: RouteNames.confirmations,
+        builder: (context, state) => const ConfirmationsPage(),
       ),
       GoRoute(
         path: '/study-focus',

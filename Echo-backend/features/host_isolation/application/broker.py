@@ -72,6 +72,7 @@ class AuthorizationBroker:
         max_file_bytes: int = 4 * 1024 * 1024,
         clock: Callable[[], float] = time.time,
         command_worker: IsolatedCommandPort | None = None,
+        file_commit: object | None = None,
     ) -> None:
         self._root = allowed_root
         self._account_scopes = {
@@ -86,6 +87,11 @@ class AuthorizationBroker:
         self._max_bytes = max_file_bytes
         self._clock = clock
         self._command_worker = command_worker
+        if file_commit is None:
+            from features.host_isolation.infrastructure.win32_file import WindowsFileCommit
+
+            file_commit = WindowsFileCommit()
+        self._file_commit = file_commit
         self._lock = threading.Lock()
         self._fs_lock = threading.Lock()
         self._grants: dict[str, Grant] = {}
@@ -431,9 +437,11 @@ class AuthorizationBroker:
         if len(data) > self._max_bytes:
             self._record("overwrite_file", principal.user_id, target, False, "too_large")
             raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
+        canonical = canonicalize_target(self._root, target)
+        identity = self._file_commit.approval_identity(canonical, self._root, canonical)
         data_digest = hashlib.sha256(data).hexdigest()
-        payload = f"{expected_sha256.strip().lower()}:{data_digest}"
-        return self.issue_grant(
+        payload = f"{expected_sha256.strip().lower()}:{data_digest}:{identity}"
+        grant = self.issue_grant(
             principal,
             AuthorizationRequest(
                 user_id=principal.user_id,
@@ -443,6 +451,7 @@ class AuthorizationBroker:
                 payload_digest=payload,
             ),
         )
+        return grant
 
     def _reject_consumed_approval(self, principal: Principal, approval_id: str) -> None:
         """Keep replay reporting stable even after a successful delete/overwrite
@@ -465,6 +474,8 @@ class AuthorizationBroker:
         conversation_id: str = "",
     ) -> Grant:
         """Issue the single-use approval that a delete execution must bind to."""
+        canonical = canonicalize_target(self._root, target)
+        identity = self._file_commit.approval_identity(canonical, self._root, canonical)
         return self.issue_grant(
             principal,
             AuthorizationRequest(
@@ -472,7 +483,7 @@ class AuthorizationBroker:
                 conversation_id=conversation_id,
                 operation=OperationType.DELETE_FILE,
                 target=target,
-                payload_digest=expected_sha256.strip().lower(),
+                payload_digest=f"{expected_sha256.strip().lower()}:{identity}",
             ),
         )
 
@@ -506,49 +517,64 @@ class AuthorizationBroker:
         self, principal: Principal, target: str, data: bytes, expected_sha256: str,
         *, approval_id: str, conversation_id: str = "",
     ) -> str:
-        """Overwrite executes only a pre-issued single-use approval bound to
-        target, old digest and new digest."""
+        """Overwrite a pinned file object bound to the pre-issued approval."""
         if len(data) > self._max_bytes:
             self._record("overwrite_file", principal.user_id, target, False, "too_large")
             raise AuthorizationError("too_large", "payload exceeds the authorized size limit")
         data_digest = hashlib.sha256(data).hexdigest()
-        payload = f"{expected_sha256.strip().lower()}:{data_digest}"
         try:
             self._reject_consumed_approval(principal, approval_id)
             canonical = canonicalize_target(self._root, target)
-            grant = self._consume_approval(
-                principal, approval_id, OperationType.OVERWRITE_FILE, canonical,
-                payload, max_bytes=len(data),
-            )
             with self._fs_lock:
-                canonical = self._verify_grant(grant, OperationType.OVERWRITE_FILE, self._root)
-                actual = canonicalize_target(self._root, canonical)
-                if os.path.normcase(actual) != os.path.normcase(canonical):
-                    raise AuthorizationError("target_changed", "target changed after authorization")
-                old_sha, new_sha = grant.payload_digest.split(":", 1)
-                if self._sha256_file(canonical) != old_sha:
-                    raise AuthorizationError("precondition_failed", "existing content changed")
-                if hashlib.sha256(data).hexdigest() != new_sha:
-                    raise AuthorizationError("payload_mismatch", "payload does not match grant")
-                temp = f"{canonical}.echo-{secrets.token_hex(8)}.tmp"
-                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                pinned = self._file_commit.pin(canonical, self._root, canonical)
+                renamed = False
+                created = False
+                backup = f"{canonical}.echo-{secrets.token_hex(8)}.bak"
                 try:
+                    payload = f"{expected_sha256.strip().lower()}:{data_digest}:{pinned.identity}"
+                    grant = self._consume_approval(
+                        principal, approval_id, OperationType.OVERWRITE_FILE, canonical,
+                        payload, max_bytes=len(data),
+                    )
+                    canonical = self._verify_grant(grant, OperationType.OVERWRITE_FILE, self._root)
+                    old_sha, new_sha, _ = grant.payload_digest.split(":", 2)
+                    if hashlib.sha256(data).hexdigest() != new_sha:
+                        raise AuthorizationError("payload_mismatch", "payload does not match grant")
+                    if pinned.sha256() != old_sha:
+                        raise AuthorizationError("precondition_failed", "existing content changed")
+                    if pinned.size > self._max_bytes:
+                        raise AuthorizationError("too_large", "file exceeds the authorized size limit")
+                    # Move the exact checked object out of the target name, then
+                    # create the replacement with O_EXCL. No path re-open exists
+                    # between verification and the bound rename/delete.
+                    pinned.rename_to(backup)
+                    renamed = True
+                    fd = os.open(
+                        canonical,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                        0o600,
+                    )
+                    created = True
                     with os.fdopen(fd, "wb") as handle:
                         handle.write(data)
                         handle.flush()
                         os.fsync(handle.fileno())
-                    # Re-check links and content immediately before the atomic swap.
-                    if os.path.normcase(canonicalize_target(self._root, canonical)) != os.path.normcase(canonical):
-                        raise AuthorizationError("target_changed", "target changed during overwrite")
-                    if self._sha256_file(canonical) != old_sha:
-                        raise AuthorizationError("precondition_failed", "existing content changed")
-                    os.replace(temp, canonical)
-                finally:
-                    if os.path.lexists(temp):
+                    pinned.delete_on_close()
+                    pinned.close()
+                except Exception:
+                    if created:
                         try:
-                            os.unlink(temp)
+                            os.unlink(canonical)
                         except OSError:
                             pass
+                    if renamed:
+                        try:
+                            pinned.rename_to(canonical)
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    pinned.close()
         except AuthorizationError as exc:
             self._record("overwrite_file", principal.user_id, target, False, exc.code)
             raise
@@ -565,18 +591,21 @@ class AuthorizationBroker:
         try:
             self._reject_consumed_approval(principal, approval_id)
             canonical = canonicalize_target(self._root, target)
-            grant = self._consume_approval(
-                principal, approval_id, OperationType.DELETE_FILE, canonical,
-                expected_sha256.strip().lower(),
-            )
             with self._fs_lock:
-                canonical = self._verify_grant(grant, OperationType.DELETE_FILE, self._root)
-                actual = canonicalize_target(self._root, canonical)
-                if os.path.normcase(actual) != os.path.normcase(canonical):
-                    raise AuthorizationError("target_changed", "target changed after authorization")
-                if self._sha256_file(canonical) != grant.payload_digest:
-                    raise AuthorizationError("precondition_failed", "existing content changed")
-                os.unlink(canonical)
+                pinned = self._file_commit.pin(canonical, self._root, canonical)
+                try:
+                    payload = f"{expected_sha256.strip().lower()}:{pinned.identity}"
+                    grant = self._consume_approval(
+                        principal, approval_id, OperationType.DELETE_FILE, canonical,
+                        payload,
+                    )
+                    canonical = self._verify_grant(grant, OperationType.DELETE_FILE, self._root)
+                    if pinned.sha256() != grant.payload_digest.split(":", 1)[0]:
+                        raise AuthorizationError("precondition_failed", "existing content changed")
+                    # Deletes exactly the verified handle, never a re-resolved path.
+                    pinned.delete_on_close()
+                finally:
+                    pinned.close()
         except AuthorizationError as exc:
             self._record("delete_file", principal.user_id, target, False, exc.code)
             raise

@@ -213,6 +213,35 @@ class ControlledFileCommitTests(unittest.TestCase):
         self.assertTrue(target.exists())
         self.assertTrue(link.exists())
 
+    def test_overwrite_rejects_file_replaced_after_approval(self) -> None:
+        target = self.root / "work" / "a.txt"
+        target.write_bytes(b"old")
+        grant = self.broker.approve_overwrite(self.principal, str(target), b"new", _sha(b"old"))
+        replacement = self.root / "work" / "replacement.txt"
+        replacement.write_bytes(b"old")
+        os.replace(replacement, target)
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.overwrite_file(
+                self.principal, str(target), b"new", _sha(b"old"), approval_id=grant.grant_id
+            )
+        self.assertEqual(ctx.exception.code, "parameter_mismatch")
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertFalse((self.root / "work" / "a.txt.bak").exists())
+
+    def test_delete_rejects_file_replaced_after_approval(self) -> None:
+        target = self.root / "work" / "a.txt"
+        target.write_bytes(b"keep")
+        grant = self.broker.approve_delete(self.principal, str(target), _sha(b"keep"))
+        replacement = self.root / "work" / "replacement.txt"
+        replacement.write_bytes(b"keep")
+        os.replace(replacement, target)
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.delete_file(
+                self.principal, str(target), _sha(b"keep"), approval_id=grant.grant_id
+            )
+        self.assertEqual(ctx.exception.code, "parameter_mismatch")
+        self.assertEqual(target.read_bytes(), b"keep")
+
 
 class IsolatedCommandPolicyTests(unittest.TestCase):
     def setUp(self) -> None:

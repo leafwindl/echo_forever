@@ -101,3 +101,12 @@
 - 可信确认入口现状：已提供认证 HTTP 审批签发/执行后端流程（`Depends(get_current_user)` + 账号 scope + 单次 `approval_id`）；真实 APP 确认页面/SSE 推送仍未实现，不能声称端到端 APP 验收通过。
 - 仍待后续（P1）：Desktop Interaction Worker；Named Pipe/Loopback 最小授权 IPC 与跨重启防重放；文件对象/外部并发修改证据与真实 APP 确认端到端；子/孙进程隔离专项；旧宿主剩余 `desktop_*` 动作收口；确认服务持久化/多进程化（A13）与 APP 确认 UI/SSE。
 - 本轮验证：定向 **45 passed, 6 subtests passed**；全量后端 **885 passed, 153 skipped, 0 failed, 221 subtests passed**；架构检查通过；`git diff --check` 通过。实现提交见本轮独立 Commit；S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。
+
+## 第十一轮状态：收尾轮（2026-12-18，基于 `99f5cc7`）
+
+- 已关闭：文件提交最终对象绑定——审批绑定文件身份，提交时 pin 同一句柄校验卷序列号/文件索引/旧内容摘要，审批后同内容替换目标亦拒绝且无 `.bak` 残留（`test_host_isolation_ops.py` 两例，`ControlledFileCommitTests` 10 passed）；最小客户端可信确认入口——Flutter `ConfirmationsPage`、`ChatApi` 列表/确认/拒绝 API、路由与菜单入口、展示服务端操作/目标/参数/状态/结果，Widget/API 测试 4 passed（`test/features/chat` 31 passed）。
+- 已关闭（证据更新）：真实 Windows 临时文件上的 only-create、覆盖、删除审批与重放/错配拒绝；后端网页/微信工具/OCR 三类来源到零外发回归复跑通过。
+- **仍阻断（P1）**：Desktop Interaction Worker 白名单业务动作、观察/控制授权分离、派发前与执行时目标校验、旧 `desktop_*` 宿主入口完整收口；Named Pipe/Loopback 最小授权 IPC、调用者身份验证、Worker 重启后已消费/过期授权防重放实测；子/孙进程 OS 隔离专项。
+- **NOT VERIFIED / 环境阻断**：本机真实 AppContainer 进程启动 `CreateProcessW(AppContainer) failed: 5`，4 个真实 AppContainer 用例失败（未跳过/未弱化），OS 层实际阻断、受控命令真实执行、子/孙进程证据本轮未取得；全量 883 passed / 4 failed / 153 skipped。
+- **仍待后续**：真实 APP 真机确认正反验收（本机 `adb` 无设备）、真实微信入站全链、真实 APP 宿主对 A12 文件/命令/覆盖/删除确认端到端、确认服务持久化/多进程化与 SSE 推送；确认页当前 5s 轮询、进程内存储，不具备重启恢复/多进程可用性。
+- **结论**：S3/S4 仍未完整通过，阶段 C 继续阻断；不 Push、不合并 main、不部署，等待 Codex 验收。

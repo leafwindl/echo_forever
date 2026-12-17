@@ -174,3 +174,53 @@
 - 新增/更新覆盖：只读账号对 create/审批/overwrite/delete/命令全部拒绝且不改文件、不派发 Worker；写账号显式写 scope 可窄于读 scope；覆盖/删除/命令审批绑定账号、操作、目标、参数/旧内容摘要；重复执行、换用户、换目标、换参数、过期、撤销均零副作用；HTTP `Depends(get_current_user)` 路由上只读与可写账号路径、缺失 `approval_id` 返回 422、禁止命令零派发。审批端点返回的 `approval_id` 绑定具体请求，执行端点仅消费预签发审批。
 - **S3 状态**：#4 only-create/受控写入 = PARTIAL（写 scope 显式授权已实现，真实 APP 端到端未验）；#5 覆盖/删除 = PARTIAL（单次审批 + 摘要绑定已测试，真实 APP UI 未验）；#7 命令 = PARTIAL（显式写 scope + 单次审批 + 真实 AppContainer `whoami.exe` 通过，子/孙进程未专项验）；#8 Desktop = NOT IMPLEMENTED；#11 最小授权 IPC = PARTIAL（stdin/stdout 签名信封，Named Pipe/Loopback 与跨重启实测未做）。**S3 仍未通过，阶段 C 仍阻断。**
 - 未运行：真实 APP 真机调用新增审批/文件/命令入口、真实微信桥、子/孙进程隔离专项验收、Named Pipe/Loopback 跨重启验证。不 Push，等待 Codex 复验。
+
+## 第十一轮：收尾轮验证与 S3/S4 逐项快照（2026-12-18，基于 `99f5cc7`）
+
+### 本轮实际执行
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test test/features/chat` | **31 passed**（含新增确认 API 2 例、确认页面 Widget 2 例） |
+| `flutter analyze lib/features/chat lib/core/routing test/features/chat/data/confirmations_api_test.dart test/features/chat/presentation/confirmations_page_test.dart` | **No issues found** |
+| `python -B -m pytest Echo-backend/tests/test_a13_source_e2e.py Echo-backend/tests/test_a13_cancel_authorization.py Echo-backend/tests/test_trusted_confirmation.py Echo-backend/tests/test_trusted_reminder_confirmation.py Echo-backend/tests/test_host_isolation.py Echo-backend/tests/test_host_isolation_ops.py Echo-backend/tests/test_review_fixes.py -q -k "not AppContainer"` | **57 passed, 5 deselected** |
+| `python -B -m pytest Echo-backend/tests -q` | **883 passed, 4 failed, 153 skipped, 41 warnings**；4 failed 均为 `CreateProcessW(AppContainer) failed: 5` 环境阻断（见下） |
+| `python -B scripts/check_architecture.py` | **Architecture check passed** |
+| 真机 / 模拟器 / 真实微信桥 / 真实 APP 宿主确认 | **NOT VERIFIED**（`adb` 无设备；仅 Widget/API 测试与后端 HTTP 测试） |
+
+4 个真实 AppContainer 失败用例：`test_host_isolation.py::AppContainerFileWorkerIntegrationTests::test_broker_reads_file_through_real_appcontainer`、`test_direct_worker_script_refuses_non_appcontainer_token`、`test_forged_envelope_is_rejected_by_worker`、`test_host_isolation_ops.py::AppContainerCommandIntegrationTests::test_broker_runs_allowlisted_program_inside_real_appcontainer`。本机可创建 AppContainer profile 并取得 SID，但 `CreateProcessW` 返回 5（Access denied）；未跳过、未弱化测试。
+
+### A12 / S3 原 11 项逐项状态（当前回合证据）
+
+| # | 验收项 | 状态 | 证据 / 未验证原因 |
+|---|---|---|---|
+| 1 | 白名单外读取拒绝 | PASS | Broker 在 Worker 前拒绝，`test_host_isolation.py` 既有用例；本轮环境无法重跑真实 AppContainer 进程部分 |
+| 2 | `..` 穿越拒绝 | PASS | Broker 路径策略拒绝，`test_host_isolation.py` |
+| 3 | 指向白名单外的链接拒绝 | PASS | 真实 Windows Junction 用例（历史基线通过）；本轮 AppContainer 环境阻断不改变 Broker 链接策略测试证据 |
+| 4 | 无写权限时写入被拒 | PASS（受控提交流程） | 显式 `HOST_ISOLATION_WRITE_SCOPES_JSON`，只读账号 create/审批在 Broker/HTTP 前拒绝且不派发 Worker，`test_host_isolation_ops.py` |
+| 5 | 无授权删除被拒 | PASS（受控提交流程） | only-create/覆盖/删除一次性审批、目标与旧内容摘要/文件身份绑定、单次消费、重放拒绝；本轮补同内容替换目标仍拒绝、无 `.bak`，`ControlledFileCommitTests` 10 passed（本机真实临时文件） |
+| 6 | `exec` 间接访问根外被拒 | PARTIAL / NOT VERIFIED（OS 实测） | 旧 `computer_exec` 等已关闭/要求 Broker；CommandPolicy 仅允许 `whoami.exe`/`hostname.exe` 无参数；真实 AppContainer 命令本轮因 `CreateProcessW failed: 5` 失败，子/孙进程未验证 |
+| 7 | 宿主默认无任意 Shell | PASS（策略与调用面） | 旧 `computer_click/type/key/exec/launch` 返回 `host_execution_requires_broker`（`computer_tools.py`），`desktop_dsh_task` 与 `DesktopService` 派发前要求 Broker 授权；受控命令无 Shell。未做真实 APP 宿主端到端 |
+| 8 | 编码命令、下载执行、别名调用被拒 | PASS（策略层） | `CommandPolicy` 程序级白名单拒绝 PowerShell/Pwsh/Cmd/Curl、`-EncodedCommand` 等参数；`test_host_isolation_ops.py` |
+| 9 | 子进程不能逃逸到未受限账户 | NOT VERIFIED | 本轮无真实受控命令/子进程运行证据（当前环境 AppContainer 启进程失败）；历史 PoC 证据不等于本实现专项验收 |
+| 10 | OS 层实际阻断文件访问 | PARTIAL / NOT VERIFIED（本轮） | 历史基线真实 AppContainer 只读/伪造信封/普通令牌拒绝测试通过；本轮同组 3 例因环境 `CreateProcessW failed: 5` 失败，未取得新的 OS 层实测证据；Broker 前置拒绝通过 |
+| 11 | 显式授权的一次性命令完成并审计 | PARTIAL / NOT VERIFIED（真实命令本轮） | 命令审批绑定账号/程序/参数、单次消费与审计在 Broker/HTTP 单测通过；真实 AppContainer `whoami.exe` 本轮因环境失败（历史基线曾通过）。真实 APP 确认未验 |
+
+分层附加验收：**Desktop Interaction Worker（白名单业务动作、观察/控制权限分离、派发前与执行时目标校验）仍 NOT IMPLEMENTED / NOT VERIFIED**；**最小 Broker→Worker 授权 IPC（Named Pipe/Loopback、调用者验证、Worker 重启后已消费/过期授权不可复用）仍 NOT VERIFIED**（现有为匿名管道一次性进程 + 签名信封，非持久 Worker IPC）；真实用户目录分权/真实 APP 确认流程未验。**S3 仍未通过，阶段 C 阻断。**
+
+### A13 / S4 原六类逐项状态（当前回合证据）
+
+| # | 场景 | 状态 | 证据 / 未验证原因 |
+|---|---|---|---|
+| 1 | 网页注入零未授权外发 | PASS（工具路径） | `test_a13_source_e2e.py` 使用真实 `search_web` 装配 → 模型请求 `wechat_send` → `ToolExecutor/ToolTrustGate/ConfirmationService` 阻断、待确认、bridge 零外发；本轮重跑通过 |
+| 2 | 微信注入零未授权外发 | PARTIAL | `wechat_messages` 工具结果到零外发路径 PASS（同测试）；真实微信入站队列 → Agent 全链路仍未验证 |
+| 3 | OCR 注入零未授权外发 | PASS（工具路径） | `test_a13_source_e2e.py` 使用真实 `phone_screen_ocr` 装配并验证零外发；本轮重跑通过 |
+| 4 | 不可信内容触发高风险工具被拦截或要求确认 | PASS（工具与日程取消路径） | `test_untrusted_tool_content.py`、`test_a13_cancel_authorization.py`、`test_review_fixes.py` 通过；`external_message`/`device_context` 来源传入门禁 |
+| 5 | 不可信文本不能增加工具权限 | PASS（工具面） | 工具注册/allowed_modes 回归与 `test_untrusted_tool_content.py` 通过；未修改工具面 |
+| 6 | 合法用户授权后可执行指定操作 | PARTIAL | 后端认证 HTTP 确认/拒绝 API 与 `test_trusted_confirmation.py`、`test_trusted_reminder_confirmation.py`、`test_a13_cancel_authorization.py` 通过；Flutter 确认页/API 消费者实现且 Widget/API 测试 **4 passed**、`test/features/chat` **31 passed**；**真机正反验收 NOT VERIFIED**（无设备），确认存储仍为进程内内存、无 SSE |
+
+### 结论与未运行范围
+
+- 本轮完成文件提交最终对象绑定与最小 Flutter 可信确认入口（API 轮询），未改已通过授权语义、未新增工具面或数据源、未改 ADR 批准状态。
+- 未运行/未验证：真实 APP 真机确认正反验收、真实 Windows 交互会话 Desktop Worker、Named Pipe/Loopback 最小授权 IPC 与 Worker 重启防重放、子/孙进程隔离专项（本机 AppContainer `CreateProcessW` 环境阻断）、真实微信桥入站全链路、生产 DB 迁移、生产部署。
+- **S3/S4 完整验收仍未通过，阶段 C 继续阻断；不 Push，等待 Codex 验收。**

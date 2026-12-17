@@ -1,4 +1,4 @@
-class AsyncChatMessageRequestDto {
+﻿class AsyncChatMessageRequestDto {
   const AsyncChatMessageRequestDto.text({
     required this.clientMessageId,
     required this.text,
@@ -237,6 +237,57 @@ class ClearChatResponseDto {
 
   final int deletedMessages;
   final int resetConversations;
+}
+
+/// Server-owned pending confirmation. Display text is derived only from the
+/// stored tool call and effect type, never from a model's own description.
+class ChatConfirmationDto {
+  const ChatConfirmationDto({
+    required this.confirmationId,
+    required this.status,
+    required this.toolName,
+    required this.arguments,
+    required this.effectType,
+    required this.createdAt,
+    required this.expiresAt,
+    this.resultStatus,
+    this.resultError,
+    this.resultData = const <String, dynamic>{},
+  });
+
+  factory ChatConfirmationDto.fromJson(Map<String, dynamic> json) {
+    final rawArguments = json['arguments'];
+    final rawResult = json['result_data'];
+    return ChatConfirmationDto(
+      confirmationId: json['confirmation_id'] as String? ?? '',
+      status: json['status'] as String? ?? 'expired',
+      toolName: json['tool_name'] as String? ?? '',
+      arguments: rawArguments is Map
+          ? Map<String, dynamic>.from(rawArguments)
+          : const <String, dynamic>{},
+      effectType: json['effect_type'] as String? ?? '',
+      createdAt: DateTime.tryParse(json['created_at'] as String? ?? ''),
+      expiresAt: DateTime.tryParse(json['expires_at'] as String? ?? ''),
+      resultStatus: json['result_status'] as String?,
+      resultError: json['result_error'] as String?,
+      resultData: rawResult is Map
+          ? Map<String, dynamic>.from(rawResult)
+          : const <String, dynamic>{},
+    );
+  }
+
+  final String confirmationId;
+  final String status;
+  final String toolName;
+  final Map<String, dynamic> arguments;
+  final String effectType;
+  final DateTime? createdAt;
+  final DateTime? expiresAt;
+  final String? resultStatus;
+  final String? resultError;
+  final Map<String, dynamic> resultData;
+
+  bool get isPending => status == 'pending';
 }
 
 List<int> _intList(Object? value) {
