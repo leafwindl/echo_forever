@@ -77,7 +77,6 @@ class OrchestrateChatWithAgent:
         claim_attempt: int | None = None,
         owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
         untrusted_sources: tuple[UntrustedSource, ...] = (),
-        trusted_cancel_schedule_ids: tuple[str, ...] = (),
     ) -> AgentTurnResult:
         return await self.runtime.run(
             AgentTurn(
@@ -100,6 +99,5 @@ class OrchestrateChatWithAgent:
                 claim_attempt=claim_attempt,
                 owner_check=owner_check,
                 untrusted_sources=untrusted_sources,
-                trusted_cancel_schedule_ids=trusted_cancel_schedule_ids,
             )
         )

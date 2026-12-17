@@ -67,3 +67,11 @@
 - 已修复：A13-03 取消意图改为完整肯定单目标指令匹配，问句/否定/假设/多段不再触发可信白名单；`GenerateChatReply.prepare` 将已验证主人的 `device_voice` 当前指令视为可信指令来源（`speaker_role == "owner"`），保留 `external_message` 及上下文不可信来源并继续经过 `ToolTrustGate` 高风险门禁；新增 3 例真实 `prepare` → 门禁入口回归与解析正反例。
 - 验证：定向 `test_review_fixes.py` 18 passed；Agent/Chat/Review 相关回归 143 passed；全量后端测试 854 passed / 3 failed / 153 skipped（失败为本机真实 AppContainer 集成 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过/未弱化）；架构检查通过。
 - 仍待后续（不因本轮修复消失）：真实用户可信确认 UI/通道；附件/OCR/语音/视频/长期记忆来源覆盖；A12 Command Worker（程序策略/拒绝 `-EncodedCommand`/下载执行/别名绕过）、Desktop Interaction Worker 与目标校验、只 create 受控提交与覆盖/删除授权、Named Pipe/Loopback IPC 与跨重启防重放、旧宿主入口收口、子/孙进程隔离实测；跨进程授权存储与多进程部署。
+
+
+## 第六轮收口：A13-03 取消授权状态（2026-12-17，基于 `63f4abd`）
+
+- 已关闭：自然语言推导/透传 `trusted_cancel_schedule_ids` 的取消授权旁路已整条删除，`ToolTrustGate` 不再按白名单放行取消；`cancel_chat_schedule` 保持 HIGH_RISK，只接受现有 `UserAuthorizationService` 的一次性授权（绑定用户、会话、执行轮次、工具、具体日程与参数），换目标、参数不符、过期、已消费与重放均在 handler 前拒绝。
+- 语音取消行为：`device_voice` 主人身份校验与来源传递保留；主人语音可发起取消，但命中门禁且无匹配授权时返回 `untrusted_high_risk_requires_confirmation` 且零删除。**真实可信确认入口当前仍未实现/未接出到生产**（无确认 UI，无真实认证通道调用 `issue_grant`），因此带不可信来源的语音取消当前暂不可完成；测试中的授权入口仅为进程内 `UserAuthorizationService.issue_grant` + `ToolTrustGate.effect_for`/`effect_digest`，不能替代生产确认入口。
+- 仍待后续：真实用户可信确认 UI/通道与生产授权签发链路；附件/OCR/语音/视频/长期记忆等领域来源覆盖；统一 EffectPolicy 覆盖其它应用层副作用；A12 Command/Desktop Interaction Worker、受控写入/覆盖删除授权、Named Pipe/Loopback 授权 IPC 与跨重启防重放、旧宿主入口全量收口、子/孙进程隔离实测；跨进程授权存储与多进程部署；真实设备语音验收重跑。S3/S4 完整验收未通过，阶段 C 继续阻断。
+- 本轮验证快照：定向 26 passed / 4 subtests；受影响 Agent+Chat 回归 233 passed / 3 skipped / 159 subtests；全量后端 855 passed / 153 skipped / 215 subtests；架构检查与 `git diff --check` 通过。全部为 2026-12-17 本机实跑结果。

@@ -1378,14 +1378,47 @@ class AgentOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 AgentModelResponse(text="好，这个提醒已经取消了。"),
             ]
         )
+        from features.agent.application.authorization import (
+            ToolTrustGate,
+            UserAuthorizationService,
+        )
+        from features.agent.domain.trust import effect_digest
+
         schedule_repository = ScheduleRepository()
         registry = ToolRegistry()
         register_schedule_tools(registry, schedule_repository)
+        authorizations = UserAuthorizationService()
+        gate = ToolTrustGate(authorizations)
+        definition = registry.get("cancel_chat_schedule")
+        self.assertIsNotNone(definition)
+        context = ToolExecutionContext(
+            user_id="user_a",
+            conversation_id="conv_a",
+            agent_turn_id="run_cancel_test",
+        )
+        arguments = definition.arguments_model.model_validate(
+            {"schedule_id": "schedule_owned"}
+        )
+        effect = gate.effect_for(context, "cancel_chat_schedule", arguments)
+        authorizations.issue_grant(
+            user_id="user_a",
+            conversation_id="conv_a",
+            run_id="run_cancel_test",
+            effect_type=effect.effect_type,
+            digest=effect_digest(
+                user_id="user_a",
+                conversation_id="conv_a",
+                run_id="run_cancel_test",
+                effect_type=effect.effect_type,
+                target=effect.target,
+                parameters=effect.parameters,
+            ),
+        )
         orchestrator = OrchestrateChatWithAgent(
             repository=FakeAgentRunRepository(),
             model=model,
             registry=registry,
-            executor=ToolExecutor(registry),
+            executor=ToolExecutor(registry, gate),
             max_steps=4,
             max_tool_calls=2,
             run_timeout_seconds=45,
@@ -1399,7 +1432,7 @@ class AgentOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             allowed_tool_names=("list_chat_schedules",),
             tool_call_limit=2,
             conversation_id="conv_a",
-            trusted_cancel_schedule_ids=("schedule_owned",),
+            run_id="run_cancel_test",
         )
 
         self.assertEqual(_tool_names(model.calls[0]["tools"]), ["list_chat_schedules"])

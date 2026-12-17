@@ -97,3 +97,14 @@
 - 修复内容：取消解析从单目标句式提取 `target`，仅与当前账号 active/paused 日程 `schedule_id` 或完整 `user_visible_label` 精确匹配；`把每周复盘的标题改成取消` 被判定非取消命令，`取消每周复盘和出门提醒` 目标不匹配，均不生成白名单；`device_voice + speaker_role=="owner"` 的显式单目标仍可生成白名单并成功取消，外部消息与上下文不可信来源继续传入门禁。
 - 测试结果：`pytest Echo-backend/tests/test_review_fixes.py -q` → **20 passed**（新增直接解析反例、仅单一活动日程场景、`prepare → ToolTrustGate` 两反例零删除回归、按名称精确取消正例）；`test_review_fixes.py + test_agent_feature.py + test_chat_feature.py + test_untrusted_tool_content.py + test_internal_history_isolation.py` → **167 passed, 3 skipped**；全量 `pytest Echo-backend/tests -q` → **856 passed, 3 failed, 153 skipped**（3 个失败仍为本机真实 AppContainer 集成 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过/未弱化）；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 通过。
 - 未验证/边界：本机真实 AppContainer 集成未通过，本机真实设备语音验收未重跑；A12 其余 Command/Desktop Interaction Worker、受控写入、Named Pipe IPC、旧入口收口仍未实现。S3/S4 仍未通过，本次修复提交待 Codex 复审（不 Push）。
+
+
+## 第六轮收口：A13-03 取消授权（2026-12-17，基于 `63f4abd`）
+
+- 修复内容：删除由自然语言生成/透传 `trusted_cancel_schedule_ids` 的整条路径及解析测试；`cancel_chat_schedule` 保持 `HIGH_RISK`，仅现有一次性授权服务可放行（绑定 user/conversation/run/tool/具体 schedule_id/参数摘要）；保留 `device_voice` 主人校验与 `external_message`、`device_context` 来源传递。
+- 测试入口：`Echo-backend/tests/test_a13_cancel_authorization.py` 用真实 `GenerateChatReply.prepare()` → 真实 `ToolExecutor` / `ToolTrustGate` → 内存日程仓储，断言删除列表；授权由 `UserAuthorizationService.issue_grant` 签发，摘要由 `ToolTrustGate.effect_for` + `effect_digest` 计算。覆盖无授权（含「到家」「到家了」）零删除、匹配授权仅删目标一次、换目标/重放拒绝、可信 app_chat 直接取消正例；并断言两种不可信来源继续传入。
+- 定向结果：`pytest Echo-backend/tests/test_a13_cancel_authorization.py Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_untrusted_tool_content.py -q` → **26 passed, 4 subtests passed**。
+- 受影响回归：`pytest Echo-backend/tests/test_agent_feature.py Echo-backend/tests/test_agent_tool_surface.py Echo-backend/tests/test_chat_feature.py Echo-backend/tests/test_async_chat_feature.py Echo-backend/tests/test_review_fixes.py Echo-backend/tests/test_untrusted_tool_content.py Echo-backend/tests/test_internal_history_isolation.py Echo-backend/tests/test_context_builder.py -q` → **233 passed, 3 skipped, 159 subtests passed**。
+- 全量：`pytest Echo-backend/tests -q` → **855 passed, 153 skipped, 215 subtests passed**；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` → **通过**。
+- 行为状态：主人语音取消命中不可信来源且无匹配一次性授权时返回 `untrusted_high_risk_requires_confirmation`、删除为空；当前没有真实可信确认 UI/通道接入授权服务，因此该场景暂不可完成取消；可信 app_chat 直接指令路径仍可执行。
+- 验收状态维持：仅关闭 A13-03；S3/S4 完整验收仍为 **FAIL/PARTIAL**，阶段 C 维持阻断，不得以本轮通过宣称整体 PASS。
