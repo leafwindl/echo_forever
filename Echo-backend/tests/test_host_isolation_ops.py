@@ -402,8 +402,10 @@ class ControlledFileCommitTests(unittest.TestCase):
 
         work = self.root / "work"
         target = work / "broken.txt"
-        target.write_bytes(b"partial")
         old, new = b"original", b"replacement"
+        # A genuine interrupted forward write: new[:4] + old[4:].
+        interrupted = new[:4] + old[4:]
+        target.write_bytes(interrupted)
         tx_root = self.root / ".echo-host-isolation-tx"
         tx_root.mkdir()
         tx_dir = tx_root / ("a" * 32)
@@ -424,7 +426,7 @@ class ControlledFileCommitTests(unittest.TestCase):
             str(self.root), _NoReadWorker(),
             account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
         )
-        self.assertEqual(target.read_bytes(), b"partial")
+        self.assertEqual(target.read_bytes(), interrupted)
         self.assertTrue(tx_dir.is_dir())
         self.assertEqual((tx_dir / "backup.bin").read_bytes(), b"tampered")
 
@@ -462,6 +464,139 @@ class ControlledFileCommitTests(unittest.TestCase):
         )
         self.assertEqual(outside_target.read_bytes(), b"outside-old")
         self.assertTrue(outside_tx.is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_startup_recovery_preserves_unattributable_later_content_and_blocks_commits(self) -> None:
+        import features.host_isolation.infrastructure.win32_file as wf
+
+        work = self.root / "work"
+        target = work / "a.txt"
+        tx_root = self.root / ".echo-host-isolation-tx"
+        old, new = b"original-old", b"replacement-new"
+        # Longer than both artifacts and sharing the old prefix + new suffix:
+        # a later successful update must not be mistaken for a rollback mix.
+        later = old + new
+        target.write_bytes(old)
+        old_identity = wf.approval_identity(str(target), str(self.root), str(target.resolve()))
+        tx_dir = tx_root / ("c" * 32)
+        tx_dir.mkdir(parents=True)
+        (tx_dir / "backup.bin").write_bytes(old)
+        (tx_dir / "staging.bin").write_bytes(new)
+        manifest = {
+            "magic": "echo-host-isolation-tx/v1",
+            "version": 1,
+            "txn_id": "c" * 32,
+            "target": str(target.resolve()),
+            "old_identity": old_identity,
+            "old_sha256": _sha(old),
+            "new_sha256": _sha(new),
+        }
+        (tx_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        # Simulate a later successful update that existed before this transaction
+        # guard was deployed; startup recovery must not roll it back.
+        target.write_bytes(later)
+        AuthorizationBroker(
+            str(self.root), _NoReadWorker(),
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+        self.assertEqual(target.read_bytes(), later)
+        self.assertTrue(tx_dir.is_dir())
+        grant = self.broker.approve_overwrite(self.principal, str(target), b"newer", _sha(later))
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.overwrite_file(
+                self.principal, str(target), b"newer", _sha(later), approval_id=grant.grant_id
+            )
+        self.assertEqual(ctx.exception.code, "pending_transaction")
+        self.assertEqual(target.read_bytes(), later)
+        delete_grant = self.broker.approve_delete(self.principal, str(target), _sha(later))
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.delete_file(
+                self.principal, str(target), _sha(later), approval_id=delete_grant.grant_id
+            )
+        self.assertEqual(ctx.exception.code, "pending_transaction")
+        self.assertTrue(target.exists())
+        self.assertTrue(tx_dir.is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_failed_first_overwrite_blocks_second_commit_until_recovery(self) -> None:
+        import features.host_isolation.infrastructure.win32_file as wf
+
+        work = self.root / "work"
+        target = work / "a.txt"
+        tx_root = self.root / ".echo-host-isolation-tx"
+        old, new = b"original", b"replacement"
+        target.write_bytes(old)
+
+        def persistent_failure(self, data):
+            os.lseek(self._osfd, 0, os.SEEK_SET)
+            os.write(self._osfd, data[: len(data) // 2])
+            raise OSError("injected persistent write failure")
+
+        first = self.broker.approve_overwrite(self.principal, str(target), new, _sha(old))
+        with patch.object(wf.PinnedFile, "_write_contents", persistent_failure):
+            with self.assertRaises(AuthorizationError) as ctx:
+                self.broker.overwrite_file(
+                    self.principal, str(target), new, _sha(old), approval_id=first.grant_id
+                )
+        self.assertEqual(ctx.exception.code, "commit_failure")
+        interrupted = target.read_bytes()
+        self.assertNotIn(interrupted, (old, new))
+        tx_dirs = [entry for entry in tx_root.iterdir() if entry.is_dir()]
+        self.assertEqual(len(tx_dirs), 1)
+
+        second = self.broker.approve_overwrite(
+            self.principal, str(target), b"later-success", _sha(interrupted)
+        )
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.overwrite_file(
+                self.principal, str(target), b"later-success", _sha(interrupted),
+                approval_id=second.grant_id,
+            )
+        self.assertEqual(ctx.exception.code, "pending_transaction")
+        self.assertEqual(target.read_bytes(), interrupted)
+        self.assertEqual(len([entry for entry in tx_root.iterdir() if entry.is_dir()]), 1)
+
+        AuthorizationBroker(
+            str(self.root), _NoReadWorker(),
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+        self.assertEqual(target.read_bytes(), old)
+        self.assertEqual(list(tx_root.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_transaction_material_is_reserved_from_regular_file_apis(self) -> None:
+        work = self.root / "work"
+        tx_root = self.root / ".echo-host-isolation-tx"
+        tx_dir = tx_root / ("d" * 32)
+        tx_dir.mkdir(parents=True)
+        backup = tx_dir / "backup.bin"
+        backup.write_bytes(b"recovery-secret")
+        worker = _NoReadWorker()
+        broker = AuthorizationBroker(
+            str(self.root), worker,
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+
+        with self.assertRaises(AuthorizationError) as ctx:
+            broker.read_file(self.principal, str(backup))
+        self.assertEqual(ctx.exception.code, "reserved_transaction_path")
+        self.assertEqual(worker.calls, 0)
+        with self.assertRaises(AuthorizationError) as ctx:
+            broker.approve_delete(self.principal, str(backup), _sha(b"recovery-secret"))
+        self.assertEqual(ctx.exception.code, "reserved_transaction_path")
+        with self.assertRaises(AuthorizationError) as ctx:
+            broker.approve_overwrite(self.principal, str(backup), b"x", _sha(b"recovery-secret"))
+        self.assertEqual(ctx.exception.code, "reserved_transaction_path")
+        with self.assertRaises(AuthorizationError) as ctx:
+            broker.create_file(self.principal, str(tx_dir / "new.bin"), b"x")
+        self.assertEqual(ctx.exception.code, "reserved_transaction_path")
+        self.assertEqual(backup.read_bytes(), b"recovery-secret")
+        self.assertFalse((tx_dir / "new.bin").exists())
+        self.assertTrue(any(
+            event.action == "grant" and not event.allowed
+            and event.reason == "reserved_transaction_path"
+            for event in broker.audit_events
+        ))
 
     def test_overwrite_rejects_parent_directory_replaced_after_approval(self) -> None:
         work = self.root / "work"

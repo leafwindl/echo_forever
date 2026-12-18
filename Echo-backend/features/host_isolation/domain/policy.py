@@ -23,6 +23,28 @@ class AuthorizationError(PermissionError):
         self.code = code
 
 
+HOST_TRANSACTION_DIR_NAME = ".echo-host-isolation-tx"
+
+
+def is_reserved_transaction_path(root: str, target: str) -> bool:
+    """Return whether *target* is service-owned recovery material.
+
+    The recovery directory is reserved at every depth under the configured
+    host root. Regular file APIs must never read, approve or mutate it; only
+    the commit service may create, verify or clean transaction artifacts.
+    """
+    try:
+        root_norm = os.path.normcase(os.path.normpath(str(Path(root).resolve(strict=True))))
+        target_norm = os.path.normcase(os.path.normpath(target))
+        relative = os.path.relpath(target_norm, root_norm)
+        if relative == ".." or relative.startswith(".." + os.sep) or os.path.isabs(relative):
+            return True
+    except (OSError, ValueError):
+        return True
+    reserved = HOST_TRANSACTION_DIR_NAME.casefold()
+    return any(part.casefold() == reserved for part in Path(relative).parts)
+
+
 class OperationType(StrEnum):
     READ_FILE = "read_file"
     CREATE_FILE = "create_file"

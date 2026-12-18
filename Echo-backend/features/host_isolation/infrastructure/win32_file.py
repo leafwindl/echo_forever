@@ -27,11 +27,15 @@ import re
 import secrets
 import stat
 
-from features.host_isolation.domain.policy import AuthorizationError
+from features.host_isolation.domain.policy import (
+    HOST_TRANSACTION_DIR_NAME,
+    AuthorizationError,
+    is_reserved_transaction_path,
+)
 
 logger = logging.getLogger(__name__)
 
-_TX_DIR_NAME = ".echo-host-isolation-tx"
+_TX_DIR_NAME = HOST_TRANSACTION_DIR_NAME
 _TX_MAGIC = "echo-host-isolation-tx/v1"
 _TX_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -149,6 +153,11 @@ def _open_verified(
             raise AuthorizationError("outside_allowed_root", "file is outside the authorized root")
         if final_path != _norm(expected_target):
             raise AuthorizationError("target_changed", "file object does not match the approved target")
+        if is_reserved_transaction_path(allowed_root, final_path):
+            raise AuthorizationError(
+                "reserved_transaction_path",
+                "transaction recovery material is reserved for the commit service",
+            )
         return k, handle, info, msvcrt
     except Exception:
         k.CloseHandle(handle)
@@ -370,6 +379,11 @@ class PinnedFile:
 
     def overwrite_with(self, data: bytes, *, old_sha256: str | None = None) -> None:
         """Overwrite the pinned object in place with a durable recovery bundle."""
+        if _pending_transaction_for(self._allowed_root, self._expected_target) is not None:
+            raise AuthorizationError(
+                "pending_transaction",
+                "target has an unresolved recovery transaction",
+            )
         old_bytes = self.read_all()
         old_digest = hashlib.sha256(old_bytes).hexdigest()
         if old_sha256 is not None and old_digest != old_sha256.strip().lower():
@@ -448,6 +462,54 @@ class PinnedFile:
 
 def _tx_root(allowed_root: str) -> str:
     return os.path.join(os.path.abspath(allowed_root), _TX_DIR_NAME)
+
+
+def _pending_transaction_for(allowed_root: str, target: str) -> str | None:
+    """Return an unresolved service transaction that owns *target*, if any."""
+    tx_root = _tx_root(allowed_root)
+    if not os.path.lexists(tx_root):
+        return None
+    if _is_reparse_or_symlink(tx_root) or not os.path.isdir(tx_root):
+        raise AuthorizationError("commit_failure", "transaction root is not a regular directory")
+    target_norm = _norm(target)
+    try:
+        entries = list(os.scandir(tx_root))
+    except OSError as exc:
+        raise AuthorizationError(
+            "commit_failure", f"transaction state cannot be inspected: {exc}"
+        ) from exc
+    for entry in entries:
+        if not _TX_ID_RE.fullmatch(entry.name):
+            continue
+        if _is_reparse_or_symlink(entry.path):
+            continue
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        manifest_path = os.path.join(entry.path, "manifest.json")
+        if _is_reparse_or_symlink(manifest_path):
+            continue
+        try:
+            if os.path.getsize(manifest_path) > 65536:
+                continue
+            with open(manifest_path, "rb") as handle:
+                raw = handle.read(65537)
+            if len(raw) > 65536:
+                continue
+            manifest = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        if manifest.get("magic") != _TX_MAGIC or manifest.get("version") != 1:
+            continue
+        if manifest.get("txn_id") != entry.name:
+            continue
+        recorded = manifest.get("target")
+        if not isinstance(recorded, str) or not os.path.isabs(recorded):
+            continue
+        if _norm(recorded) == target_norm:
+            return entry.path
+    return None
 
 
 def _is_reparse_or_symlink(path: str) -> bool:
@@ -592,6 +654,84 @@ def _artifact_valid(path: str, expected_sha: str) -> bool:
         return False
 
 
+def _common_prefix_len(left: bytes, right: bytes) -> int:
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[index] == right[index]:
+        index += 1
+    return index
+
+
+def _common_suffix_len(left: bytes, right: bytes) -> int:
+    limit = min(len(left), len(right))
+    matched = 0
+    while matched < limit and left[-1 - matched] == right[-1 - matched]:
+        matched += 1
+    return matched
+
+
+def _is_own_partial_state(old: bytes, new: bytes, current: bytes) -> bool:
+    """Whether *current* is an attributable mix of this transaction's old/new data.
+
+    A crash during the forward write can leave ``new[:j] + old[j:]``. A failed
+    in-place rollback (or a crash during startup recovery) writes old bytes
+    over such a prefix and leaves ``old[:k] + new[k:j] + old[j:]``. Anything
+    else -- for example a later successful update -- is not ours to overwrite.
+    """
+    if current == old or current == new:
+        return True
+    old_len, new_len, cur_len = len(old), len(new), len(current)
+    if cur_len > old_len:
+        # Forward write beyond the old length: new[:cur_len].
+        if cur_len <= new_len and current == new[:cur_len]:
+            return True
+        # Rollback prefix over a longer new-prefix state: old[:k] + new[k:].
+        # That state has exactly the new length; a later, differently sized
+        # update must be preserved rather than attributed to this transaction.
+        if cur_len != new_len:
+            return False
+        prefix_old = _common_prefix_len(current, old)
+        suffix_new = _common_suffix_len(current, new)
+        low = max(0, cur_len - suffix_new)
+        high = min(prefix_old, old_len, cur_len)
+        return low <= high
+    if cur_len < old_len:
+        if cur_len == new_len:
+            prefix_old = _common_prefix_len(current, old)
+            suffix_new = _common_suffix_len(current, new)
+            low = max(0, cur_len - suffix_new)
+            high = min(prefix_old, cur_len)
+            if low <= high:
+                return True
+        # A rollback that grew a previously truncated-new file to an old prefix.
+        return cur_len > new_len and old.startswith(current)
+    # cur_len == old_len: forward partial, or rollback prefix over it.
+    prefix_new = _common_prefix_len(current, new)
+    suffix_old = _common_suffix_len(current, old)
+    low = max(0, cur_len - suffix_old)
+    high = min(prefix_new, new_len, cur_len)
+    if low <= high:
+        return True
+    prefix_old = _common_prefix_len(current, old)
+    j_low = max(0, old_len - suffix_old)
+    j_high = min(old_len, new_len)
+    if j_low > j_high:
+        return False
+    suffix_new_prefix = 0
+    for j in range(1, j_high + 1):
+        if current[j - 1] == new[j - 1]:
+            suffix_new_prefix += 1
+        else:
+            suffix_new_prefix = 0
+        if j < j_low:
+            continue
+        k_min = j - suffix_new_prefix
+        k_max = min(j, prefix_old, old_len)
+        if k_min <= k_max:
+            return True
+    return False
+
+
 def _recover_one_transaction(allowed_root: str, tx_dir: str, write_roots: tuple[str, ...]) -> None:
     manifest_path = os.path.join(tx_dir, "manifest.json")
     if _is_reparse_or_symlink(manifest_path):
@@ -638,7 +778,8 @@ def _recover_one_transaction(allowed_root: str, tx_dir: str, write_roots: tuple[
     if _is_reparse_or_symlink(backup_path) or _is_reparse_or_symlink(staging_path):
         return
     backup_bytes = _read_artifact(backup_path, old_sha)
-    if backup_bytes is None or not _artifact_valid(staging_path, new_sha):
+    staging_bytes = _read_artifact(staging_path, new_sha)
+    if backup_bytes is None or staging_bytes is None:
         return
     try:
         pinned = PinnedFile.open(target, allowed_root, target, writable=True)
@@ -647,9 +788,16 @@ def _recover_one_transaction(allowed_root: str, tx_dir: str, write_roots: tuple[
     try:
         if pinned.identity != old_identity:
             return
-        current_sha = pinned.sha256()
-        if current_sha in (old_sha, new_sha):
+        current_bytes = pinned.read_all()
+        if current_bytes == backup_bytes or current_bytes == staging_bytes:
             _cleanup_tx(tx_dir)
+            return
+        if not _is_own_partial_state(backup_bytes, staging_bytes, current_bytes):
+            logger.warning(
+                "host_isolation.transaction_recovery_preserved target=%s txn=%s",
+                target,
+                txn_id,
+            )
             return
         pinned._verify_locks()
         pinned._write_contents(backup_bytes)
@@ -700,3 +848,10 @@ class WindowsFileCommit:
 
     def recover_transactions(self, allowed_root: str, write_roots) -> None:
         recover_transactions(allowed_root, write_roots)
+
+    def assert_no_pending_transaction(self, target: str, allowed_root: str) -> None:
+        if _pending_transaction_for(allowed_root, target) is not None:
+            raise AuthorizationError(
+                "pending_transaction",
+                "target has an unresolved recovery transaction",
+            )

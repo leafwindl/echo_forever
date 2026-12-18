@@ -128,3 +128,15 @@
   - P2：覆盖采用固定句柄就地写，不具备跨多扇区的单次原子可见性；崩溃瞬间目标可能是部分内容，只有 Broker 下次启动才恢复。后续可评估独立事务卷/文件系统级快照或更细的崩溃恢复时机。
   - P2：启动恢复目前只在 Broker 初始化执行，长驻进程中若需处理遗留事务仍需重启或新增受控恢复入口。
   - 仍阻断（P1，承接第十二轮）：Desktop Interaction Worker 真实桌面白名单动作与观察/控制分离；Named Pipe/Loopback 最小授权 IPC 与 Worker 重启防重放；真实 OS 子孙进程隔离实测（本机 AppContainer 环境阻断）；真实 APP 宿主确认与真机正反验收；真实微信入站全链；确认服务持久化/多进程化/SSE。**S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。**
+
+## 第十四轮状态：未决事务防后续提交、恢复归属与恢复目录权限（2026-12-18，基于 `39c7cfc`）
+
+- **本轮已修复（待 Codex 定点复验）**：
+  - P1-A12-06 后续提交竞争：`win32_file._pending_transaction_for` + `PinnedFile.overwrite_with` / `WindowsFileCommit.assert_no_pending_transaction` 阻止同一目标在第一笔可恢复事务未处理前再次覆盖、删除或创建（`pending_transaction`）；Broker 的 create/overwrite/delete 在 pin/写入前调用该防护。`_recover_one_transaction` 同时校验备份/暂存摘要与当前内容归属，只对旧版/新版或可归属的写入/回滚中断混合态恢复旧版；其他后来内容保留目标与事务并记 warning。`_is_own_partial_state` 收紧长内容回滚判定（要求长度等于新内容长度），避免把更长后来内容误判为旧事务混合态。证据：`test_failed_first_overwrite_blocks_second_commit_until_recovery`、`test_startup_recovery_preserves_unattributable_later_content_and_blocks_commits`、`ControlledFileCommitTests` **19 passed**。
+  - 恢复目录权限：`policy.is_reserved_transaction_path` 在 Broker `issue_grant`（读/新建/覆盖/删除及审批签发）与 `win32_file._open_verified` 拒绝 `.echo-host-isolation-tx` 内路径（`reserved_transaction_path`）；普通文件接口不能读取、审批或删除 `backup.bin`/`staging.bin`/`manifest.json`。证据：`test_transaction_material_is_reserved_from_regular_file_apis`。
+- **本轮验证**：`test_host_isolation_ops.py -k "not AppContainer"` **28 passed, 1 deselected**；`test_host_isolation.py -k "not AppContainer"` **11 passed, 4 deselected**；全量后端 **892 passed, 4 failed, 153 skipped**（4 failed 为本机既有 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过或弱化）；`scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。
+- **Follow-up（不阻断本轮定点复验）**：
+  - P2：恢复归属使用“固定对象身份 + 备份/暂存摘要 + 当前内容是否为新旧混合态”的可验证判据；若外部直接写文件恰好写出与旧事务混合态完全相同的字节，内容层无法区分。服务内后续提交已被未决事务防护阻断；若需更强证明，后续可在清单增加单调版本/客户端代次并配合下游写入路径校验。
+  - P2：`_pending_transaction_for` 每次变更扫描全部受管事务清单，事务量很大时需索引/缓存优化；当前按目录规模线性扫描，不改变隔离语义。
+  - P2：无有效清单的孤立事务目录无法自动判定归属，恢复会保留现场；后续可提供只读诊断/受控清理运维入口，不自动删除。
+  - 环境记录：真实 AppContainer 4 个集成用例仍受本机 `CreateProcessW(AppContainer) failed: 5` 阻断；Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离实测、真实 APP 宿主确认与真机流程、真实微信入站全链仍未验证。**S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。**

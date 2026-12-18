@@ -27,6 +27,7 @@ from features.host_isolation.domain.policy import (
     CommandPolicy,
     canonicalize_destination,
     canonicalize_target,
+    is_reserved_transaction_path,
     match_account_scope,
     operation_digest,
     resolve_account_scope,
@@ -168,6 +169,12 @@ class AuthorizationBroker:
             except AuthorizationError as exc:
                 self._record("grant", principal.user_id, request.target, False, exc.code)
                 raise
+            if is_reserved_transaction_path(self._root, canonical):
+                self._record("grant", principal.user_id, request.target, False, "reserved_transaction_path")
+                raise AuthorizationError(
+                    "reserved_transaction_path",
+                    "transaction recovery material is reserved for the commit service",
+                )
             try:
                 allowed_scope_root = match_account_scope(self._root, canonical, user_scopes)
             except AuthorizationError as exc:
@@ -401,6 +408,9 @@ class AuthorizationBroker:
             )
             with self._fs_lock:
                 canonical = self._verify_grant(grant, OperationType.CREATE_FILE, self._root)
+                guard = getattr(self._file_commit, "assert_no_pending_transaction", None)
+                if callable(guard):
+                    guard(canonical, self._root)
                 actual = canonicalize_destination(self._root, canonical)
                 if os.path.normcase(actual) != os.path.normcase(canonical):
                     raise AuthorizationError("target_changed", "destination changed after authorization")
@@ -540,6 +550,9 @@ class AuthorizationBroker:
             self._reject_consumed_approval(principal, approval_id)
             canonical = canonicalize_target(self._root, target)
             with self._fs_lock:
+                guard = getattr(self._file_commit, "assert_no_pending_transaction", None)
+                if callable(guard):
+                    guard(canonical, self._root)
                 pinned = self._file_commit.pin_for_overwrite(canonical, self._root, canonical)
                 try:
                     payload = f"{expected_sha256.strip().lower()}:{data_digest}:{pinned.identity}"
@@ -578,6 +591,9 @@ class AuthorizationBroker:
             self._reject_consumed_approval(principal, approval_id)
             canonical = canonicalize_target(self._root, target)
             with self._fs_lock:
+                guard = getattr(self._file_commit, "assert_no_pending_transaction", None)
+                if callable(guard):
+                    guard(canonical, self._root)
                 pinned = self._file_commit.pin(canonical, self._root, canonical)
                 try:
                     payload = f"{expected_sha256.strip().lower()}:{pinned.identity}"
