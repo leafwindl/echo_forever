@@ -233,7 +233,7 @@ class ControlledFileCommitTests(unittest.TestCase):
         self.assertFalse((self.root / "work" / "a.txt.bak").exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
-    def test_overwrite_process_interruption_recovers_verified_bundle(self) -> None:
+    def test_overwrite_process_interruption_preserves_ambiguous_target(self) -> None:
         target = self.root / "work" / "a.txt"
         backend = Path(__file__).resolve().parents[1]
         child = (
@@ -266,11 +266,11 @@ class ControlledFileCommitTests(unittest.TestCase):
             "broker.overwrite_file(principal, target, b'new', old, approval_id=grant.grant_id)\n"
         )
         cases = (
-            ("before_write", b"old", 76),
-            ("mid_write", b"nld", 76),
-            ("after_write_before_cleanup", b"new", 77),
+            ("before_write", b"old", 76, True),
+            ("after_write_before_cleanup", b"new", 77, True),
+            ("mid_write", b"nld", 76, False),
         )
-        for mode, visible_before_restart, returncode in cases:
+        for mode, visible_before_restart, returncode, settles_without_rewrite in cases:
             with self.subTest(mode=mode):
                 target.write_bytes(b"old")
                 env = dict(os.environ)
@@ -292,15 +292,37 @@ class ControlledFileCommitTests(unittest.TestCase):
                 self.assertEqual(manifest["old_sha256"], _sha(b"old"))
                 self.assertEqual(manifest["new_sha256"], _sha(b"new"))
                 self.assertEqual(manifest["target"], str(target.resolve()))
-                # Restarting the broker resolves the verified transaction.
+                # Restarting the broker never rewrites the target. It only drops
+                # the bundle when the target already equals old or new bytes.
                 AuthorizationBroker(
                     str(self.root), _NoReadWorker(),
                     account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
                 )
-                expected = b"new" if mode == "after_write_before_cleanup" else b"old"
-                self.assertEqual(target.read_bytes(), expected)
-                self.assertEqual(list(tx_root.iterdir()), [])
+                self.assertEqual(target.read_bytes(), visible_before_restart)
+                if settles_without_rewrite:
+                    self.assertEqual(list(tx_root.iterdir()), [])
+                else:
+                    self.assertEqual(len(tx_dirs), 1)
+                    self.assertEqual((tx_dirs[0] / "backup.bin").read_bytes(), b"old")
+                    self.assertEqual((tx_dirs[0] / "staging.bin").read_bytes(), b"new")
+                    # Ambiguous partial bytes may be a later user save; the
+                    # unresolved bundle keeps further Broker commits blocked.
+                    later_grant = self.broker.approve_overwrite(
+                        self.principal, str(target), b"newer", _sha(visible_before_restart)
+                    )
+                    with self.assertRaises(AuthorizationError) as ctx:
+                        self.broker.overwrite_file(
+                            self.principal, str(target), b"newer", _sha(visible_before_restart),
+                            approval_id=later_grant.grant_id,
+                        )
+                    self.assertEqual(ctx.exception.code, "pending_transaction")
                 self.assertEqual(sorted(p.name for p in (self.root / "work").iterdir()), ["a.txt"])
+                # Keep the shared root clean for the next subtest.
+                for entry in tx_root.iterdir():
+                    for child in entry.iterdir():
+                        child.unlink()
+                    entry.rmdir()
+                tx_root.rmdir()
 
     @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
     def test_overwrite_api_failure_restores_or_keeps_recoverable_bundle(self) -> None:
@@ -355,6 +377,7 @@ class ControlledFileCommitTests(unittest.TestCase):
         self.assertEqual(calls["count"], 2)
         self.assertNotEqual(target.read_bytes(), b"original-old")
         self.assertNotEqual(target.read_bytes(), replacement)
+        interrupted = target.read_bytes()
         tx_dirs = [entry for entry in tx_root.iterdir() if entry.is_dir()]
         self.assertEqual(len(tx_dirs), 1)
         self.assertEqual((tx_dirs[0] / "backup.bin").read_bytes(), b"original-old")
@@ -363,8 +386,18 @@ class ControlledFileCommitTests(unittest.TestCase):
             str(self.root), _NoReadWorker(),
             account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
         )
-        self.assertEqual(target.read_bytes(), b"original-old")
-        self.assertEqual(list(tx_root.iterdir()), [])
+        self.assertEqual(target.read_bytes(), interrupted)
+        self.assertEqual(len([entry for entry in tx_root.iterdir() if entry.is_dir()]), 1)
+        blocked = self.broker.approve_overwrite(
+            self.principal, str(target), b"after-restart", _sha(interrupted)
+        )
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.overwrite_file(
+                self.principal, str(target), b"after-restart", _sha(interrupted),
+                approval_id=blocked.grant_id,
+            )
+        self.assertEqual(ctx.exception.code, "pending_transaction")
+        self.assertEqual(target.read_bytes(), interrupted)
 
     @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
     def test_startup_recovery_never_touches_user_backup_or_staging_like_files(self) -> None:
@@ -435,8 +468,8 @@ class ControlledFileCommitTests(unittest.TestCase):
             str(self.root), _NoReadWorker(),
             account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
         )
-        self.assertEqual(target.read_bytes(), old)
-        self.assertFalse(tx_dir.exists())
+        self.assertEqual(target.read_bytes(), interrupted)
+        self.assertTrue(tx_dir.is_dir())
 
         outside = self.root / "outside"
         outside.mkdir()
@@ -518,7 +551,69 @@ class ControlledFileCommitTests(unittest.TestCase):
         self.assertTrue(tx_dir.is_dir())
 
     @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
-    def test_failed_first_overwrite_blocks_second_commit_until_recovery(self) -> None:
+    def test_startup_recovery_preserves_later_color_only_edit(self) -> None:
+        import features.host_isolation.infrastructure.win32_file as wf
+
+        work = self.root / "work"
+        target = work / "status.txt"
+        old = "蓝色\n待处理".encode("utf-8")
+        new = "金色\n已发货".encode("utf-8")
+        later = "金色\n待处理".encode("utf-8")
+        target.write_bytes(old)
+        tx_root = self.root / ".echo-host-isolation-tx"
+
+        def fail_before_write(self, data):
+            raise OSError("injected failure before any target bytes changed")
+
+        grant = self.broker.approve_overwrite(self.principal, str(target), new, _sha(old))
+        with patch.object(wf.PinnedFile, "_write_contents", fail_before_write):
+            with self.assertRaises(AuthorizationError) as ctx:
+                self.broker.overwrite_file(
+                    self.principal, str(target), new, _sha(old), approval_id=grant.grant_id
+                )
+        self.assertEqual(ctx.exception.code, "commit_failure")
+        self.assertEqual(target.read_bytes(), old)
+        tx_dirs = [entry for entry in tx_root.iterdir() if entry.is_dir()]
+        self.assertEqual(len(tx_dirs), 1)
+        tx_dir = tx_dirs[0]
+
+        # Equivalent to an ordinary editor saving only the colour field: the
+        # result has the shape of a forward-write prefix plus old suffix.
+        with open(target, "r+b") as handle:
+            handle.write(later)
+            handle.truncate(len(later))
+        self.assertEqual(target.read_bytes(), later)
+
+        with self.assertLogs(
+            "features.host_isolation.infrastructure.win32_file", level="WARNING"
+        ) as logs:
+            restarted = AuthorizationBroker(
+                str(self.root), _NoReadWorker(),
+                account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+            )
+        self.assertTrue(any("transaction_recovery_conflict" in line for line in logs.output))
+        self.assertEqual(target.read_bytes(), later)
+        self.assertTrue(tx_dir.is_dir())
+        self.assertEqual((tx_dir / "backup.bin").read_bytes(), old)
+        self.assertEqual((tx_dir / "staging.bin").read_bytes(), new)
+
+        later_grant = restarted.approve_overwrite(self.principal, str(target), b"next", _sha(later))
+        with self.assertRaises(AuthorizationError) as ctx:
+            restarted.overwrite_file(
+                self.principal, str(target), b"next", _sha(later), approval_id=later_grant.grant_id
+            )
+        self.assertEqual(ctx.exception.code, "pending_transaction")
+        delete_grant = restarted.approve_delete(self.principal, str(target), _sha(later))
+        with self.assertRaises(AuthorizationError) as ctx:
+            restarted.delete_file(
+                self.principal, str(target), _sha(later), approval_id=delete_grant.grant_id
+            )
+        self.assertEqual(ctx.exception.code, "pending_transaction")
+        self.assertEqual(target.read_bytes(), later)
+        self.assertTrue(tx_dir.is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_failed_first_overwrite_preserves_bundle_and_blocks_later_commits(self) -> None:
         import features.host_isolation.infrastructure.win32_file as wf
 
         work = self.root / "work"
@@ -560,8 +655,18 @@ class ControlledFileCommitTests(unittest.TestCase):
             str(self.root), _NoReadWorker(),
             account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
         )
-        self.assertEqual(target.read_bytes(), old)
-        self.assertEqual(list(tx_root.iterdir()), [])
+        self.assertEqual(target.read_bytes(), interrupted)
+        self.assertEqual(len([entry for entry in tx_root.iterdir() if entry.is_dir()]), 1)
+        after_restart = self.broker.approve_overwrite(
+            self.principal, str(target), b"after-restart", _sha(interrupted)
+        )
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.overwrite_file(
+                self.principal, str(target), b"after-restart", _sha(interrupted),
+                approval_id=after_restart.grant_id,
+            )
+        self.assertEqual(ctx.exception.code, "pending_transaction")
+        self.assertEqual(target.read_bytes(), interrupted)
 
     @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
     def test_transaction_material_is_reserved_from_regular_file_apis(self) -> None:

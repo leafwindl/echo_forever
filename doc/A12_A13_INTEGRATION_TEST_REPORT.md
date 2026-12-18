@@ -251,3 +251,15 @@
   - `test_transaction_material_is_reserved_from_regular_file_apis`：对事务目录 `backup.bin` 的 `read_file`、`approve_delete`、`approve_overwrite`、`create_file` 均返回 `reserved_transaction_path`，读取 Worker 未调用，备份仍在、无新文件、审计包含拒绝记录。
 - **测试结果**：`ControlledFileCommitTests` **19 passed**；`test_host_isolation_ops.py -k "not AppContainer"` **28 passed, 1 deselected**；`test_host_isolation.py -k "not AppContainer"` **11 passed, 4 deselected**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **892 passed, 4 failed, 153 skipped, 41 warnings**（27.84s）；4 个失败均为本机既有环境阻断 `CreateProcessW(AppContainer) failed: 5`（`test_host_isolation.py` 3 个真实文件 Worker 用例 + `test_host_isolation_ops.py` 1 个真实命令用例），未跳过或弱化；`python -B scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。未改动客户端，不涉及 Flutter/Harmony 复跑。
 - **未验证/阻断**：真实 AppContainer 4 个环境失败用例、真实桌面交互 Worker、最小授权 IPC 与重启防重放、真实 APP 宿主确认与真机流程、真实微信入站全链路仍未验证；S3 原 11 项与 S4 六类矩阵其余状态不变。**S3/S4 仍未通过，阶段 C 继续阻断，不 Push，等待 Codex 定点复验。**
+
+## 第十五轮复验快照：启动恢复不再猜测内容归属（2026-12-18，基于 `ad58d05`）
+
+- **修复证据**：
+  - `Echo-backend/features/host_isolation/infrastructure/win32_file.py`：删除 `_is_own_partial_state` 及前后缀匹配辅助函数；`_recover_one_transaction` 不再在启动时写入目标。仅当当前内容完整等于旧备份或新暂存时清理事务目录（不改目标字节）；其余内容及身份变化一律保留目标与恢复材料，记录 `host_isolation.transaction_recovery_conflict` warning。活进程写入失败时的同句柄回滚仍保留，持久失败返回 `commit_failure` 并保留材料。
+  - `Echo-backend/features/host_isolation/application/broker.py` 与 `win32_file._pending_transaction_for`：未决事务跨重启继续阻止同目标 create/overwrite/delete（`pending_transaction`）；可信处置/恢复入口未实现，列入 Follow-up。
+- **真实验证（本机 Windows 临时文件）**：
+  - 新增 `test_startup_recovery_preserves_later_color_only_edit`：复现「蓝色／待处理」与「金色／已发货」事务在写入/回滚前失败后，普通句柄原地保存为「金色／待处理」；重启 Broker 后日志出现 `transaction_recovery_conflict`，目标保持「金色／待处理」，真实事务目录及 `backup.bin`/`staging.bin`/清单完整保留；后续获批覆盖、删除均为 `pending_transaction`，目标不变。
+  - 更新子进程中断回归：写入前崩溃和写完清理前崩溃只清理已结算事务；写中崩溃 `nld` 保留现场与事务并阻断后续提交。更新 API 失败回归：活进程瞬时失败成功回滚；持续失败重启后不再自动回滚，现场保留并继续阻断。更新首笔失败回归：重启后保留唯一事务目录与半写目标，重启后新许可仍被拒绝。
+  - `test_startup_recovery_requires_matching_hash_and_owned_target`：备份被篡改时不动现场；修复备份后对真实半写目标仍保持冲突现场，不自动恢复。
+- **测试结果**：`ControlledFileCommitTests` **20 passed**；`test_host_isolation_ops.py` + `test_host_isolation.py` `-k "not AppContainer"` **40 passed, 5 deselected, 5 warnings**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **893 passed, 4 failed, 153 skipped, 41 warnings**（27.22s）；4 个失败均为本机既有环境阻断 `CreateProcessW(AppContainer) failed: 5`（`test_host_isolation.py` 3 个真实文件 Worker 用例 + `test_host_isolation_ops.py` 1 个真实命令用例），未跳过或弱化；`python -B scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。未改动客户端，不涉及 Flutter/Harmony 复跑。
+- **未验证/阻断**：真实 AppContainer 4 个环境失败用例、可信处置/恢复入口、真实桌面交互 Worker、最小授权 IPC 与重启防重放、真实 APP 宿主确认与真机流程、真实微信入站全链路仍未验证；S3 原 11 项与 S4 六类矩阵其余状态不变。**S3/S4 仍未通过，阶段 C 继续阻断，不 Push，等待 Codex 定点复验。**

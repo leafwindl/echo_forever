@@ -140,3 +140,14 @@
   - P2：`_pending_transaction_for` 每次变更扫描全部受管事务清单，事务量很大时需索引/缓存优化；当前按目录规模线性扫描，不改变隔离语义。
   - P2：无有效清单的孤立事务目录无法自动判定归属，恢复会保留现场；后续可提供只读诊断/受控清理运维入口，不自动删除。
   - 环境记录：真实 AppContainer 4 个集成用例仍受本机 `CreateProcessW(AppContainer) failed: 5` 阻断；Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离实测、真实 APP 宿主确认与真机流程、真实微信入站全链仍未验证。**S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。**
+
+## 第十五轮状态：启动恢复冲突保留（2026-12-18，基于 `ad58d05`）
+
+- **已处理（待 Codex 定点复验）**：
+  - P1-A12-06 启动恢复误判：`win32_file._recover_one_transaction` 不再依据新旧字节前缀/后缀/混合形态推断写入归属，删除 `_is_own_partial_state` 等辅助函数。启动恢复仅清理当前内容完整等于旧备份或新暂存的已结算事务，不写目标；其他内容（含真实半写、合法后来编辑）保留目标与事务材料并记录 `host_isolation.transaction_recovery_conflict`。未决事务在 Broker 重启后继续阻止同目标 create/overwrite/delete（`pending_transaction`）。证据：`test_startup_recovery_preserves_later_color_only_edit`（新增，复现「蓝色／待处理」「金色／已发货」→「金色／待处理」）、更新后的子进程中断/API 失败/首笔失败/摘要校验用例；`ControlledFileCommitTests` **20 passed**。
+- **本轮验证**：`test_host_isolation_ops.py` + `test_host_isolation.py` `-k "not AppContainer"` **40 passed, 5 deselected, 5 warnings**；全量后端 **893 passed, 4 failed, 153 skipped, 41 warnings**（4 failed 为本机既有 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过或弱化）；`scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。未改动客户端。
+- **Follow-up（不阻断本轮定点复验）**：
+  - P2（取代上轮“内容混合态归属”项）：启动恢复不再自动回滚无法证明归属的中间内容；需要设计可信处置/恢复入口（显式人工确认、诊断信息与审计），在此之前冲突目标保留目标与事务包并由 Broker 持续拒绝写入/删除/创建，不做自动清理或自动回滚。
+  - P2：`_pending_transaction_for` 每次变更扫描全部受管事务清单，事务量很大时需索引/缓存优化；当前按目录规模线性扫描，不改变隔离语义。
+  - P2：无有效清单或无法校验的孤立事务目录/冲突事务保留现场；后续可提供只读诊断/受控清理运维入口，不自动删除。
+  - 环境/阶段阻断：真实 AppContainer 4 个集成用例仍受本机 `CreateProcessW(AppContainer) failed: 5` 阻断；可信处置入口、Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离实测、真实 APP 宿主确认与真机流程、真实微信入站全链仍未验证。**S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。**

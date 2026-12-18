@@ -140,3 +140,17 @@
   - `test_transaction_material_is_reserved_from_regular_file_apis`：普通文件接口读取/删除审批/覆盖审批/新建均返回 `reserved_transaction_path`，隔离 worker 未被调用，备份保持完整、无新增文件且存在拒绝审计。
 - **验证**：真实 Windows 文件提交用例 `ControlledFileCommitTests` **19 passed**（较上轮 +3）；`test_host_isolation_ops.py -k "not AppContainer"` **28 passed, 1 deselected**；`test_host_isolation.py -k "not AppContainer"` **11 passed, 4 deselected**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **892 passed, 4 failed, 153 skipped, 41 warnings**（27.84s），4 个失败仍为本机既有环境阻断 `CreateProcessW(AppContainer) failed: 5`（3 个文件 Worker 真实用例 + 1 个命令真实用例），未跳过或弱化；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 退出码 0。未触碰客户端，不需要 Flutter/Harmony 复跑。
 - **结论边界**：本轮只处理 P1-A12-06 遗留的后续提交/恢复归属问题与恢复目录权限问题；Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离、真实 APP 宿主确认与真机流程仍未完成/未验证，**S3/S4 仍未通过，阶段 C 仍阻断，不 Push，等待 Codex 定点复验。**
+
+## 第十五轮：启动恢复改为冲突保留（2026-12-18，基于 `ad58d05`）
+
+- **阻断根因**：Codex 复验用真实 Windows 临时文件证明：原文「蓝色／待处理」、待提交「金色／已发货」在写入与回滚均失败后，用户仅把颜色保存为「金色／待处理」，启动恢复仍会按旧/新字节前后缀把它误判为中断写入并覆盖回旧版。内容形态不能证明写入归属。
+- **修复**：`Echo-backend/features/host_isolation/infrastructure/win32_file.py` 移除 `_is_own_partial_state`、`_common_prefix_len`、`_common_suffix_len` 及其字节组合启发式。启动恢复不再对目标执行任何写入：清单、写 scope、目标与父目录身份、备份/暂存 SHA-256 全部校验通过后，仅当目标当前字节已完整等于旧版备份或新版暂存时清理事务目录；任何其他内容（包括真实中断半写态、旧前缀+新后缀的后来合法保存）一律保留目标、旧备份、暂存与清单，记录 `host_isolation.transaction_recovery_conflict` warning，不自动恢复、不自动删除。目标身份变化时记录 `reason=identity_changed` 冲突并同样保留材料。活进程中写入/摘要校验失败仍可经同一固定句柄回滚，成功则清理事务；回滚失败保留恢复材料并返回 `commit_failure`。
+- **后续提交保持阻断**：`_pending_transaction_for` 与 `assert_no_pending_transaction` 保留；目标带未决事务时，Broker 的 create/overwrite/delete 均返回 `pending_transaction`，Broker 重启后依然阻断，直到可信处置流程解决。可信处置/恢复入口当前未实现，列入 Follow-up；本轮不新增该入口。
+- **更新的真实 Windows 用例**（`Echo-backend/tests/test_host_isolation_ops.py`）：
+  - 新增 `test_startup_recovery_preserves_later_color_only_edit`：复现「蓝色／待处理」→ 写入/回滚均在写字节前失败并留下真实事务包 → 普通文件句柄仅改颜色为「金色／待处理」→ 重启 Broker 后记录 `transaction_recovery_conflict`，目标保留「金色／待处理」，备份/暂存/清单原样保留；后续获批覆盖与删除均被 `pending_transaction` 拒绝且目标不变。
+  - `test_overwrite_process_interruption_preserves_ambiguous_target`：写入前崩溃（内容仍为旧版）与写完清理前崩溃（内容为新版）仅清理事务、不改目标；部分写入崩溃（`nld`）重启保留现场与事务，后续提交被 `pending_transaction` 拒绝。
+  - `test_overwrite_api_failure_restores_or_keeps_recoverable_bundle`：活进程瞬时失败自动回滚成功；持续失败保留的半写目标在重启后不再被自动回滚，事务材料保留，后续提交仍被阻断。
+  - `test_failed_first_overwrite_preserves_bundle_and_blocks_later_commits`：重启后保留半写目标与唯一事务目录，重启后新签发的覆盖许可仍返回 `pending_transaction`；原重启自动恢复旧版的断言已删除。
+  - `test_startup_recovery_requires_matching_hash_and_owned_target`：备份摘要被篡改时拒绝清理；修复备份后，当前半写 `new[:4]+old[4:]` 仍被保留且事务目录保留，不再自动恢复旧版。
+- **验证**：`ControlledFileCommitTests` **20 passed**；`test_host_isolation_ops.py` + `test_host_isolation.py` `-k "not AppContainer"` **40 passed, 5 deselected, 5 warnings**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **893 passed, 4 failed, 153 skipped, 41 warnings**（27.22s），4 个失败仍为本机既有环境阻断 `CreateProcessW(AppContainer) failed: 5`（未跳过或弱化）；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 退出码 0。未触碰客户端，不涉及 Flutter/Harmony 复跑。
+- **结论边界**：本轮只关闭 P1-A12-06 的启动恢复误判；P1-A12-09 与其余既有结论维持。可信处置流程、Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离、真实 APP 宿主确认与真机流程仍未完成或未验证，**S3/S4 仍未通过，阶段 C 仍阻断，不 Push，等待 Codex 定点复验。**

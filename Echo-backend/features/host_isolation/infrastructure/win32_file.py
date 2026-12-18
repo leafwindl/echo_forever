@@ -9,11 +9,14 @@ no path is re-resolved for the critical operation.
 
 Before touching the target, a complete old copy, a complete new copy and a
 JSON manifest are durably written under a service-managed transaction
-directory (``<allowed_root>/.echo-host-isolation-tx/<txn>/``). If the process
-or the write fails midway, startup recovery restores the complete old content
-only when the manifest, artifact hashes, target identity and configured write
-scope all verify. Anything unverifiable -- including legacy files in user
-directories -- is left untouched.
+directory (``<allowed_root>/.echo-host-isolation-tx/<txn>/``). A live write
+failure may roll back through the same pinned handle. Startup recovery never
+rewrites the target: it only removes a verified bundle when the target already
+equals the complete old or new bytes. Any other content may be a legitimate
+later save, so the target and recovery material are preserved verbatim, a
+recovery conflict is logged, and further Broker commits to that target stay
+blocked until a trusted operator resolves it. Legacy files in user directories
+are never scanned.
 """
 from __future__ import annotations
 
@@ -427,7 +430,7 @@ class PinnedFile:
                     "commit_failure", "overwrite failed and original content was restored",
                 ) from exc
             raise AuthorizationError(
-                "commit_failure", "overwrite failed; recoverable transaction retained",
+                "commit_failure", "overwrite failed; recovery bundle retained for trusted handling",
             ) from exc
         _cleanup_tx(tx_dir)
 
@@ -654,84 +657,6 @@ def _artifact_valid(path: str, expected_sha: str) -> bool:
         return False
 
 
-def _common_prefix_len(left: bytes, right: bytes) -> int:
-    limit = min(len(left), len(right))
-    index = 0
-    while index < limit and left[index] == right[index]:
-        index += 1
-    return index
-
-
-def _common_suffix_len(left: bytes, right: bytes) -> int:
-    limit = min(len(left), len(right))
-    matched = 0
-    while matched < limit and left[-1 - matched] == right[-1 - matched]:
-        matched += 1
-    return matched
-
-
-def _is_own_partial_state(old: bytes, new: bytes, current: bytes) -> bool:
-    """Whether *current* is an attributable mix of this transaction's old/new data.
-
-    A crash during the forward write can leave ``new[:j] + old[j:]``. A failed
-    in-place rollback (or a crash during startup recovery) writes old bytes
-    over such a prefix and leaves ``old[:k] + new[k:j] + old[j:]``. Anything
-    else -- for example a later successful update -- is not ours to overwrite.
-    """
-    if current == old or current == new:
-        return True
-    old_len, new_len, cur_len = len(old), len(new), len(current)
-    if cur_len > old_len:
-        # Forward write beyond the old length: new[:cur_len].
-        if cur_len <= new_len and current == new[:cur_len]:
-            return True
-        # Rollback prefix over a longer new-prefix state: old[:k] + new[k:].
-        # That state has exactly the new length; a later, differently sized
-        # update must be preserved rather than attributed to this transaction.
-        if cur_len != new_len:
-            return False
-        prefix_old = _common_prefix_len(current, old)
-        suffix_new = _common_suffix_len(current, new)
-        low = max(0, cur_len - suffix_new)
-        high = min(prefix_old, old_len, cur_len)
-        return low <= high
-    if cur_len < old_len:
-        if cur_len == new_len:
-            prefix_old = _common_prefix_len(current, old)
-            suffix_new = _common_suffix_len(current, new)
-            low = max(0, cur_len - suffix_new)
-            high = min(prefix_old, cur_len)
-            if low <= high:
-                return True
-        # A rollback that grew a previously truncated-new file to an old prefix.
-        return cur_len > new_len and old.startswith(current)
-    # cur_len == old_len: forward partial, or rollback prefix over it.
-    prefix_new = _common_prefix_len(current, new)
-    suffix_old = _common_suffix_len(current, old)
-    low = max(0, cur_len - suffix_old)
-    high = min(prefix_new, new_len, cur_len)
-    if low <= high:
-        return True
-    prefix_old = _common_prefix_len(current, old)
-    j_low = max(0, old_len - suffix_old)
-    j_high = min(old_len, new_len)
-    if j_low > j_high:
-        return False
-    suffix_new_prefix = 0
-    for j in range(1, j_high + 1):
-        if current[j - 1] == new[j - 1]:
-            suffix_new_prefix += 1
-        else:
-            suffix_new_prefix = 0
-        if j < j_low:
-            continue
-        k_min = j - suffix_new_prefix
-        k_max = min(j, prefix_old, old_len)
-        if k_min <= k_max:
-            return True
-    return False
-
-
 def _recover_one_transaction(allowed_root: str, tx_dir: str, write_roots: tuple[str, ...]) -> None:
     manifest_path = os.path.join(tx_dir, "manifest.json")
     if _is_reparse_or_symlink(manifest_path):
@@ -787,22 +712,21 @@ def _recover_one_transaction(allowed_root: str, tx_dir: str, write_roots: tuple[
         return
     try:
         if pinned.identity != old_identity:
+            logger.warning(
+                "host_isolation.transaction_recovery_conflict target=%s txn=%s reason=identity_changed",
+                target,
+                txn_id,
+            )
             return
         current_bytes = pinned.read_all()
         if current_bytes == backup_bytes or current_bytes == staging_bytes:
             _cleanup_tx(tx_dir)
             return
-        if not _is_own_partial_state(backup_bytes, staging_bytes, current_bytes):
-            logger.warning(
-                "host_isolation.transaction_recovery_preserved target=%s txn=%s",
-                target,
-                txn_id,
-            )
-            return
-        pinned._verify_locks()
-        pinned._write_contents(backup_bytes)
-        if pinned.sha256() == old_sha:
-            _cleanup_tx(tx_dir)
+        logger.warning(
+            "host_isolation.transaction_recovery_conflict target=%s txn=%s",
+            target,
+            txn_id,
+        )
     except Exception:
         return
     finally:
@@ -810,7 +734,7 @@ def _recover_one_transaction(allowed_root: str, tx_dir: str, write_roots: tuple[
 
 
 def recover_transactions(allowed_root: str, write_roots) -> None:
-    """Recover only verifiable service transactions; never scan user files by name."""
+    """Dispose verified settled bundles; preserve ambiguous targets for trusted handling."""
     root = os.path.abspath(allowed_root)
     tx_root = _tx_root(root)
     if not os.path.lexists(tx_root):
