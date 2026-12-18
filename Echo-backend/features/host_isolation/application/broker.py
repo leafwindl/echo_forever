@@ -93,8 +93,8 @@ class AuthorizationBroker:
 
             file_commit = WindowsFileCommit()
         self._file_commit = file_commit
-        recover_staging = getattr(file_commit, "recover_staging", None)
-        if callable(recover_staging):
+        recover_transactions = getattr(file_commit, "recover_transactions", None)
+        if callable(recover_transactions):
             recover_roots = set()
             for scopes in self._write_scopes.values():
                 for scope in scopes:
@@ -102,11 +102,10 @@ class AuthorizationBroker:
                         recover_roots.add(resolve_account_scope(self._root, scope))
                     except AuthorizationError:
                         continue
-            for scope_root in recover_roots:
-                try:
-                    recover_staging(scope_root)
-                except Exception as exc:  # recovery must not take down the host app
-                    logger.warning("host_isolation.staging_recovery_failed error=%s", exc)
+            try:
+                recover_transactions(self._root, tuple(sorted(recover_roots)))
+            except Exception as exc:  # recovery must not take down the host app
+                logger.warning("host_isolation.transaction_recovery_failed error=%s", exc)
         self._lock = threading.Lock()
         self._fs_lock = threading.Lock()
         self._grants: dict[str, Grant] = {}
@@ -541,7 +540,7 @@ class AuthorizationBroker:
             self._reject_consumed_approval(principal, approval_id)
             canonical = canonicalize_target(self._root, target)
             with self._fs_lock:
-                pinned = self._file_commit.pin(canonical, self._root, canonical)
+                pinned = self._file_commit.pin_for_overwrite(canonical, self._root, canonical)
                 try:
                     payload = f"{expected_sha256.strip().lower()}:{data_digest}:{pinned.identity}"
                     grant = self._consume_approval(
@@ -556,10 +555,10 @@ class AuthorizationBroker:
                         raise AuthorizationError("precondition_failed", "existing content changed")
                     if pinned.size > self._max_bytes:
                         raise AuthorizationError("too_large", "file exceeds the authorized size limit")
-                    # Fully stage and fsync the replacement, re-verify the path
-                    # still resolves to the pinned object, then atomically swap
-                    # via ReplaceFileW. There is no target-missing window.
-                    pinned.replace_with(data)
+                    # The target and its parent chain stay pinned; the
+                    # replacement is written through the approved file handle
+                    # with a durable, verifiable recovery transaction.
+                    pinned.overwrite_with(data, old_sha256=old_sha)
                 finally:
                     pinned.close()
         except AuthorizationError as exc:

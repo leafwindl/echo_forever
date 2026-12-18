@@ -116,3 +116,15 @@
 - **已关闭**：P1-A12-06 覆盖两步提交导致原路径在中断后消失——`win32_file.PinnedFile.replace_with` 改为完整暂存并 `fsync`、提交前复核固定对象身份、再用 `ReplaceFileW` 原子替换；`broker.overwrite_file` 不再生成 `.bak`；Broker 启动时清理暂存并恢复旧版遗留 `.bak`。真实 Windows 子进程在替换前/后退出码 76 的回归与旧备份恢复用例均通过，`ControlledFileCommitTests` 12 passed。
 - **验证**：`test_host_isolation_ops.py` 排除 AppContainer 环境用例 21 passed / 1 deselected；8 个相关测试文件 61 passed / 4 failed（均为本机 `CreateProcessW(AppContainer) failed: 5`，未跳过/弱化）；全量后端 885 passed / 4 failed / 153 skipped；架构检查与 `git diff --check` 通过。
 - **仍待后续（不因本轮修复消失）**：Desktop Interaction Worker 白名单业务动作、观察/控制授权分离与目标校验；Named Pipe/Loopback 最小授权 IPC 与 Worker 重启后已消费/过期授权防重放实测；子/孙进程 OS 隔离实测；真实 APP 宿主确认与真机正反验收；真实微信入站全链；确认服务持久化/多进程化/SSE。S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。
+
+## 第十三轮状态：文件提交事务化与边界收口（2026-12-18，基于 `25bb2b4`）
+
+- **已关闭**：
+  - P1-A12-06：覆盖不再依赖 `ReplaceFileW` 的路径交换与失败语义，改为固定目标及父目录句柄链 + 服务受管事务目录（完整旧版备份、新版暂存、原子清单）+ 同一目标句柄写入/回滚；部分写入崩溃或写入 API 失败可自动回滚或保留可验证事务包，Broker 重启时校验归属、身份、新旧摘要后恢复/清理。证据：`test_host_isolation_ops.py` 真实子进程写入前/部分写入后/写完清理前退出、可恢复/不可恢复写入失败用例；`ControlledFileCommitTests` **16 passed**。
+  - P1-A12-07：移除用户目录 `.bak`/`.tmp` 扫描恢复/清理；启动恢复只处理受管 `.echo-host-isolation-tx/<32hex>/` 事务，用户目录同名仿旧备份、暂存文件、孤立备份和“部分目标 + 旧备份”均保持原样。证据：`test_startup_recovery_never_touches_user_backup_or_staging_like_files`。
+  - P1-A12-08：审批身份包含文件+父目录身份，覆盖审批后父目录替换（即使新旧同名同内容）被拒；目标句柄与父目录链锁阻止提交期间并发替换/写入/重命名；备份摘要不匹配或事务目标越出写 scope 时拒绝恢复并保留原样。证据：`test_overwrite_rejects_parent_directory_replaced_after_approval`、`test_overwrite_pins_target_and_parent_directories_during_commit`、`test_startup_recovery_requires_matching_hash_and_owned_target`。
+- **本轮验证**：`test_host_isolation_ops.py -k "not AppContainer"` **25 passed, 1 deselected**；全量后端 **889 passed, 4 failed, 153 skipped**（4 failed 为本机 `CreateProcessW(AppContainer) failed: 5` 既有环境阻断，未跳过或弱化）；`scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。
+- **Follow-up（不阻断本轮定点复验）**：
+  - P2：覆盖采用固定句柄就地写，不具备跨多扇区的单次原子可见性；崩溃瞬间目标可能是部分内容，只有 Broker 下次启动才恢复。后续可评估独立事务卷/文件系统级快照或更细的崩溃恢复时机。
+  - P2：启动恢复目前只在 Broker 初始化执行，长驻进程中若需处理遗留事务仍需重启或新增受控恢复入口。
+  - 仍阻断（P1，承接第十二轮）：Desktop Interaction Worker 真实桌面白名单动作与观察/控制分离；Named Pipe/Loopback 最小授权 IPC 与 Worker 重启防重放；真实 OS 子孙进程隔离实测（本机 AppContainer 环境阻断）；真实 APP 宿主确认与真机正反验收；真实微信入站全链；确认服务持久化/多进程化/SSE。**S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。**

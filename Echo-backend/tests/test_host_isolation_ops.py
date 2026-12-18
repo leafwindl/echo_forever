@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -230,8 +232,8 @@ class ControlledFileCommitTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"old")
         self.assertFalse((self.root / "work" / "a.txt.bak").exists())
 
-    @unittest.skipUnless(os.name == "nt", "Windows atomic replacement regression")
-    def test_overwrite_process_interruption_keeps_old_or_new_and_recovers_staging(self) -> None:
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_overwrite_process_interruption_recovers_verified_bundle(self) -> None:
         target = self.root / "work" / "a.txt"
         backend = Path(__file__).resolve().parents[1]
         child = (
@@ -247,15 +249,28 @@ class ControlledFileCommitTests(unittest.TestCase):
             "principal = Principal(user_id='u1', session_id='s1')\n"
             "old = hashlib.sha256(b'old').hexdigest()\n"
             "grant = broker.approve_overwrite(principal, target, b'new', old)\n"
-            "real = wf._replace_file\n"
-            "def crash(replacement, destination):\n"
-            "    if mode == 'after':\n"
-            "        real(replacement, destination)\n"
-            "    os._exit(76)\n"
-            "wf._replace_file = crash\n"
+            "if mode == 'before_write':\n"
+            "    def crash(self, data):\n"
+            "        os._exit(76)\n"
+            "    wf.PinnedFile._write_contents = crash\n"
+            "elif mode == 'mid_write':\n"
+            "    def crash(self, data):\n"
+            "        os.lseek(self._osfd, 0, os.SEEK_SET)\n"
+            "        os.write(self._osfd, data[:1])\n"
+            "        os._exit(76)\n"
+            "    wf.PinnedFile._write_contents = crash\n"
+            "else:\n"
+            "    def crash(tx_dir):\n"
+            "        os._exit(77)\n"
+            "    wf._cleanup_tx = crash\n"
             "broker.overwrite_file(principal, target, b'new', old, approval_id=grant.grant_id)\n"
         )
-        for mode, expected in (("before", b"old"), ("after", b"new")):
+        cases = (
+            ("before_write", b"old", 76),
+            ("mid_write", b"nld", 76),
+            ("after_write_before_cleanup", b"new", 77),
+        )
+        for mode, visible_before_restart, returncode in cases:
             with self.subTest(mode=mode):
                 target.write_bytes(b"old")
                 env = dict(os.environ)
@@ -264,38 +279,273 @@ class ControlledFileCommitTests(unittest.TestCase):
                     [sys.executable, "-B", "-c", child, mode, str(target), str(self.root)],
                     cwd=str(backend), env=env, capture_output=True, timeout=60,
                 )
-                self.assertEqual(result.returncode, 76, result.stderr.decode("utf-8", "replace"))
-                self.assertEqual(target.read_bytes(), expected)
-                work = self.root / "work"
-                self.assertEqual(list(work.glob("*.bak")), [])
-                self.assertEqual(list(work.glob("*.echo-*.bak")), [])
-                if mode == "before":
-                    # Interruption before the atomic swap leaves the complete
-                    # old file at the target and only a recoverable staging file.
-                    self.assertEqual(len(list(work.glob(".echo-*.tmp"))), 1)
-                else:
-                    self.assertEqual(list(work.glob(".echo-*.tmp")), [])
-                # Restarting the broker removes orphan staging without touching
-                # the complete file visible at the original path.
+                self.assertEqual(result.returncode, returncode, result.stderr.decode("utf-8", "replace"))
+                self.assertEqual(target.read_bytes(), visible_before_restart)
+                tx_root = self.root / ".echo-host-isolation-tx"
+                tx_dirs = [entry for entry in tx_root.iterdir() if entry.is_dir()]
+                self.assertEqual(len(tx_dirs), 1)
+                tx_dir = tx_dirs[0]
+                self.assertEqual((tx_dir / "backup.bin").read_bytes(), b"old")
+                self.assertEqual((tx_dir / "staging.bin").read_bytes(), b"new")
+                manifest = json.loads((tx_dir / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["magic"], "echo-host-isolation-tx/v1")
+                self.assertEqual(manifest["old_sha256"], _sha(b"old"))
+                self.assertEqual(manifest["new_sha256"], _sha(b"new"))
+                self.assertEqual(manifest["target"], str(target.resolve()))
+                # Restarting the broker resolves the verified transaction.
                 AuthorizationBroker(
                     str(self.root), _NoReadWorker(),
                     account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
                 )
+                expected = b"new" if mode == "after_write_before_cleanup" else b"old"
                 self.assertEqual(target.read_bytes(), expected)
-                self.assertEqual(list(work.glob(".echo-*.tmp")), [])
-                self.assertEqual(list(work.glob("*.bak")), [])
+                self.assertEqual(list(tx_root.iterdir()), [])
+                self.assertEqual(sorted(p.name for p in (self.root / "work").iterdir()), ["a.txt"])
 
-    def test_startup_recovery_restores_legacy_backup_when_target_is_missing(self) -> None:
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_overwrite_api_failure_restores_or_keeps_recoverable_bundle(self) -> None:
+        import features.host_isolation.infrastructure.win32_file as wf
+
         target = self.root / "work" / "a.txt"
-        backup = self.root / "work" / f"a.txt.echo-{'a' * 16}.bak"
-        backup.write_bytes(b"old")
-        self.assertFalse(target.exists())
+        tx_root = self.root / ".echo-host-isolation-tx"
+        original = wf.PinnedFile._write_contents
+
+        target.write_bytes(b"old")
+        calls = {"count": 0}
+
+        def transient_failure(self, data):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                os.lseek(self._osfd, 0, os.SEEK_SET)
+                os.write(self._osfd, data[:1])
+                raise OSError("injected write failure")
+            return original(self, data)
+
+        grant = self.broker.approve_overwrite(self.principal, str(target), b"new", _sha(b"old"))
+        with patch.object(wf.PinnedFile, "_write_contents", transient_failure):
+            with self.assertRaises(AuthorizationError) as ctx:
+                self.broker.overwrite_file(
+                    self.principal, str(target), b"new", _sha(b"old"), approval_id=grant.grant_id
+                )
+        self.assertEqual(ctx.exception.code, "commit_failure")
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertFalse(tx_root.exists() and any(tx_root.iterdir()))
+
+        target.write_bytes(b"original-old")
+        replacement = b"replacement-new"
+        calls["count"] = 0
+
+        def persistent_failure(self, data):
+            calls["count"] += 1
+            os.lseek(self._osfd, 0, os.SEEK_SET)
+            os.write(self._osfd, data[: len(data) // 2])
+            raise OSError("injected persistent Api failure")
+
+        grant = self.broker.approve_overwrite(
+            self.principal, str(target), replacement, _sha(b"original-old")
+        )
+        with patch.object(wf.PinnedFile, "_write_contents", persistent_failure):
+            with self.assertRaises(AuthorizationError) as ctx:
+                self.broker.overwrite_file(
+                    self.principal, str(target), replacement, _sha(b"original-old"),
+                    approval_id=grant.grant_id,
+                )
+        self.assertEqual(ctx.exception.code, "commit_failure")
+        self.assertEqual(calls["count"], 2)
+        self.assertNotEqual(target.read_bytes(), b"original-old")
+        self.assertNotEqual(target.read_bytes(), replacement)
+        tx_dirs = [entry for entry in tx_root.iterdir() if entry.is_dir()]
+        self.assertEqual(len(tx_dirs), 1)
+        self.assertEqual((tx_dirs[0] / "backup.bin").read_bytes(), b"original-old")
+        self.assertEqual((tx_dirs[0] / "staging.bin").read_bytes(), replacement)
         AuthorizationBroker(
             str(self.root), _NoReadWorker(),
             account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
         )
+        self.assertEqual(target.read_bytes(), b"original-old")
+        self.assertEqual(list(tx_root.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_startup_recovery_never_touches_user_backup_or_staging_like_files(self) -> None:
+        work = self.root / "work"
+        target = work / "report.txt"
+        target.write_bytes(b"current")
+        user_backup = work / f"report.txt.echo-{'a' * 16}.bak"
+        user_backup.write_bytes(b"precious-old-backup")
+        user_stage = work / ".echo-1234567890abcdef.tmp"
+        user_stage.write_bytes(b"user-stage")
+        orphan = work / "draft.txt"
+        orphan_backup = work / f"draft.txt.echo-{'b' * 16}.bak"
+        orphan_backup.write_bytes(b"only-copy")
+        partial = work / "broken.txt"
+        partial.write_bytes(b"partial")
+        partial_backup = work / f"broken.txt.echo-{'c' * 16}.bak"
+        partial_backup.write_bytes(b"complete-old")
+
+        AuthorizationBroker(
+            str(self.root), _NoReadWorker(),
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+        self.assertEqual(target.read_bytes(), b"current")
+        self.assertEqual(user_backup.read_bytes(), b"precious-old-backup")
+        self.assertEqual(user_stage.read_bytes(), b"user-stage")
+        self.assertFalse(orphan.exists())
+        self.assertEqual(orphan_backup.read_bytes(), b"only-copy")
+        self.assertEqual(partial.read_bytes(), b"partial")
+        self.assertEqual(partial_backup.read_bytes(), b"complete-old")
+        self.assertFalse((self.root / ".echo-host-isolation-tx").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows file transaction regression")
+    def test_startup_recovery_requires_matching_hash_and_owned_target(self) -> None:
+        import features.host_isolation.infrastructure.win32_file as wf
+
+        work = self.root / "work"
+        target = work / "broken.txt"
+        target.write_bytes(b"partial")
+        old, new = b"original", b"replacement"
+        tx_root = self.root / ".echo-host-isolation-tx"
+        tx_root.mkdir()
+        tx_dir = tx_root / ("a" * 32)
+        tx_dir.mkdir()
+        (tx_dir / "backup.bin").write_bytes(b"tampered")
+        (tx_dir / "staging.bin").write_bytes(new)
+        manifest = {
+            "magic": "echo-host-isolation-tx/v1",
+            "version": 1,
+            "txn_id": "a" * 32,
+            "target": str(target.resolve()),
+            "old_identity": wf.approval_identity(str(target), str(self.root), str(target.resolve())),
+            "old_sha256": _sha(old),
+            "new_sha256": _sha(new),
+        }
+        (tx_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        AuthorizationBroker(
+            str(self.root), _NoReadWorker(),
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+        self.assertEqual(target.read_bytes(), b"partial")
+        self.assertTrue(tx_dir.is_dir())
+        self.assertEqual((tx_dir / "backup.bin").read_bytes(), b"tampered")
+
+        (tx_dir / "backup.bin").write_bytes(old)
+        AuthorizationBroker(
+            str(self.root), _NoReadWorker(),
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+        self.assertEqual(target.read_bytes(), old)
+        self.assertFalse(tx_dir.exists())
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside_target = outside / "secret.txt"
+        outside_target.write_bytes(b"outside-old")
+        outside_tx = tx_root / ("b" * 32)
+        outside_tx.mkdir()
+        (outside_tx / "backup.bin").write_bytes(b"outside-old")
+        (outside_tx / "staging.bin").write_bytes(b"outside-new")
+        outside_manifest = {
+            "magic": "echo-host-isolation-tx/v1",
+            "version": 1,
+            "txn_id": "b" * 32,
+            "target": str(outside_target.resolve()),
+            "old_identity": wf.approval_identity(
+                str(outside_target), str(outside), str(outside_target.resolve())
+            ),
+            "old_sha256": _sha(b"outside-old"),
+            "new_sha256": _sha(b"outside-new"),
+        }
+        (outside_tx / "manifest.json").write_text(json.dumps(outside_manifest), encoding="utf-8")
+        AuthorizationBroker(
+            str(self.root), _NoReadWorker(),
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+        self.assertEqual(outside_target.read_bytes(), b"outside-old")
+        self.assertTrue(outside_tx.is_dir())
+
+    def test_overwrite_rejects_parent_directory_replaced_after_approval(self) -> None:
+        work = self.root / "work"
+        parent = work / "sub"
+        parent.mkdir()
+        target = parent / "a.txt"
+        target.write_bytes(b"old")
+        grant = self.broker.approve_overwrite(self.principal, str(target), b"new", _sha(b"old"))
+        original = work / "sub-original"
+        parent.rename(original)
+        parent.mkdir()
+        target.write_bytes(b"old")
+        with self.assertRaises(AuthorizationError) as ctx:
+            self.broker.overwrite_file(
+                self.principal, str(target), b"new", _sha(b"old"), approval_id=grant.grant_id
+            )
+        self.assertEqual(ctx.exception.code, "parameter_mismatch")
         self.assertEqual(target.read_bytes(), b"old")
-        self.assertFalse(backup.exists())
+        self.assertEqual((original / "a.txt").read_bytes(), b"old")
+        tx_root = self.root / ".echo-host-isolation-tx"
+        self.assertFalse(tx_root.exists() and any(tx_root.iterdir()))
+
+    @unittest.skipUnless(os.name == "nt", "Windows file locking regression")
+    def test_overwrite_pins_target_and_parent_directories_during_commit(self) -> None:
+        import features.host_isolation.infrastructure.win32_file as wf
+
+        work = self.root / "work"
+        sub = work / "sub"
+        sub.mkdir()
+        target = sub / "a.txt"
+        target.write_bytes(b"old")
+        other = work / "other.txt"
+        other.write_bytes(b"untouched")
+        grant = self.broker.approve_overwrite(self.principal, str(target), b"new", _sha(b"old"))
+        real_verify = wf.PinnedFile._verify_locks
+        paused = threading.Event()
+        release = threading.Event()
+        verify_calls = {"count": 0}
+
+        def pause_before_write(self):
+            verify_calls["count"] += 1
+            real_verify(self)
+            if verify_calls["count"] == 2:
+                paused.set()
+                if not release.wait(10):
+                    raise RuntimeError("test pause timed out")
+
+        outcome = {}
+
+        def commit():
+            try:
+                self.broker.overwrite_file(
+                    self.principal, str(target), b"new", _sha(b"old"), approval_id=grant.grant_id
+                )
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        replacement = work / "replacement.txt"
+        replacement.write_bytes(b"attacker")
+        with patch.object(wf.PinnedFile, "_verify_locks", pause_before_write):
+            thread = threading.Thread(target=commit, daemon=True)
+            thread.start()
+            self.assertTrue(paused.wait(10), "commit never reached the pinned write phase")
+            self.assertEqual(target.read_bytes(), b"old")
+            with self.assertRaises(OSError):
+                os.replace(replacement, target)
+            with self.assertRaises(OSError):
+                os.rename(sub, work / "sub-moved")
+            with self.assertRaises(OSError):
+                os.rename(work, self.root / "work-moved")
+            with self.assertRaises(OSError):
+                fd = os.open(target, os.O_WRONLY)
+                os.close(fd)
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(replacement.read_bytes(), b"attacker")
+            release.set()
+            thread.join(15)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("error", outcome)
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertEqual(replacement.read_bytes(), b"attacker")
+        self.assertEqual(other.read_bytes(), b"untouched")
+        self.assertTrue(sub.is_dir())
+        self.assertTrue(work.is_dir())
 
     def test_delete_rejects_file_replaced_after_approval(self) -> None:
         target = self.root / "work" / "a.txt"
