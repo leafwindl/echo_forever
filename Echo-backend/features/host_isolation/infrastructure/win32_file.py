@@ -1,10 +1,13 @@
 """Handle-bound file identity and final commit primitives for Windows.
 
 Approvals bind the checked file object (volume serial + file index) and the
-commit operates on that same exclusive handle.  There is no path re-open
-between verification and the commit: delete is requested on the checked handle
-and overwrite renames that handle to a private backup before creating the new
-target with O_EXCL.
+commit verifies that same handle and path before the final operation. Delete is
+requested on the checked handle. Overwrite writes and flushes a complete
+replacement in the target directory, re-verifies the pinned target identity,
+then atomically swaps it into place with ``ReplaceFileW``. The original path
+therefore always contains either the complete old file or the complete new file;
+no rename-to-backup gap exists. Stale staging files and legacy ``.bak`` residues
+are cleaned/recovered at broker startup.
 """
 from __future__ import annotations
 
@@ -12,6 +15,8 @@ import ctypes
 import ctypes.wintypes as w
 import hashlib
 import os
+import re
+import secrets
 
 from features.host_isolation.domain.policy import AuthorizationError
 
@@ -35,15 +40,6 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
     ]
 
 
-class _FILE_RENAME_INFO(ctypes.Structure):
-    _fields_ = [
-        ("Flags", w.DWORD),
-        ("RootDirectory", w.HANDLE),
-        ("FileNameLength", w.DWORD),
-        ("FileName", w.WCHAR * 1),
-    ]
-
-
 def _kernel32():
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
@@ -54,7 +50,19 @@ def _kernel32():
     k.GetFinalPathNameByHandleW.restype = w.DWORD
     k.SetFileInformationByHandle.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
     k.SetFileInformationByHandle.restype = w.BOOL
+    k.ReplaceFileW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, w.DWORD, w.LPVOID, w.LPVOID]
+    k.ReplaceFileW.restype = w.BOOL
     return k
+
+
+def _replace_file(replacement_path: str, target_path: str) -> None:
+    """Atomically replace ``target_path`` with the complete ``replacement_path``."""
+    k = _kernel32()
+    if not k.ReplaceFileW(target_path, replacement_path, None, 0, None, None):
+        raise AuthorizationError(
+            "commit_failure",
+            f"atomic replace failed (error={ctypes.get_last_error()})",
+        )
 
 
 def _final_path(k, handle) -> str:
@@ -134,11 +142,13 @@ def approval_identity(path: str, allowed_root: str, expected_target: str) -> str
 class PinnedFile:
     """Exclusive read handle whose identity is verified and reused for commit."""
 
-    def __init__(self, k, handle, info, msvcrt) -> None:
+    def __init__(self, k, handle, info, msvcrt, allowed_root: str, expected_target: str) -> None:
         self._k = k
         self._win_handle = handle
         self._info = info
         self._identity_value = _identity(info)
+        self._allowed_root = allowed_root
+        self._expected_target = expected_target
         self._osfd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
         if self._osfd < 0:
             k.CloseHandle(handle)
@@ -147,12 +157,15 @@ class PinnedFile:
 
     @classmethod
     def open(cls, path: str, allowed_root: str, expected_target: str) -> "PinnedFile":
-        # FILE_SHARE_READ only: no writer, deleter or renamer can acquire the
-        # target while this handle is pinned.
+        # FILE_SHARE_READ | FILE_SHARE_DELETE: ReplaceFileW must be able to
+        # atomically swap the target while the checked handle is pinned. Writers
+        # remain excluded. The path identity is re-verified immediately before
+        # the swap so a target replaced after approval or after the check is
+        # rejected rather than overwritten.
         k, handle, info, msvcrt = _open_verified(
-            path, allowed_root, expected_target, share=0x00000001, delete_access=True,
+            path, allowed_root, expected_target, share=0x00000005, delete_access=True,
         )
-        return cls(k, handle, info, msvcrt)
+        return cls(k, handle, info, msvcrt, allowed_root, expected_target)
 
     @property
     def identity(self) -> str:
@@ -170,21 +183,45 @@ class PinnedFile:
                 digest.update(chunk)
         return digest.hexdigest()
 
-    def rename_to(self, new_path: str) -> None:
-        target = new_path if new_path.startswith("\\\\?\\") else "\\\\?\\" + os.path.abspath(new_path)
-        encoded = target.encode("utf-16-le")
-        offset = _FILE_RENAME_INFO.FileName.offset
-        buffer = ctypes.create_string_buffer(offset + len(encoded) + 2)
-        header = ctypes.cast(buffer, ctypes.POINTER(_FILE_RENAME_INFO)).contents
-        header.Flags = 0  # never replace an existing path
-        header.RootDirectory = None
-        header.FileNameLength = len(encoded)
-        ctypes.memmove(ctypes.addressof(buffer) + offset, encoded, len(encoded))
-        if not self._k.SetFileInformationByHandle(
-            self._win_handle, 3, buffer, offset + len(encoded),
-        ):
-            err = ctypes.get_last_error()
-            raise AuthorizationError("commit_failure", f"handle-bound rename failed (error={err})")
+    def replace_with(self, data: bytes) -> None:
+        """Write a complete replacement, then atomically swap it into place."""
+        directory = os.path.dirname(self._expected_target)
+        staging = os.path.join(directory, f".echo-{secrets.token_hex(8)}.tmp")
+        fd = os.open(
+            staging,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # Narrow the concurrent-replacement window as far as Win32 allows:
+            # re-check the path now points at the exact pinned object before
+            # asking the OS for an atomic replace.
+            verify_k, verify_handle, verify_info, verify_msvcrt = _open_verified(
+                self._expected_target,
+                self._allowed_root,
+                self._expected_target,
+                share=0x00000007,
+                delete_access=False,
+            )
+            try:
+                if _identity(verify_info) != self._identity_value:
+                    raise AuthorizationError(
+                        "precondition_failed", "existing object changed before commit",
+                    )
+            finally:
+                verify_k.CloseHandle(verify_handle)
+            _replace_file(staging, self._expected_target)
+            staging = ""
+        finally:
+            if staging:
+                try:
+                    os.unlink(staging)
+                except OSError:
+                    pass
 
     def delete_on_close(self) -> None:
         flags = w.DWORD(0x13)  # DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
@@ -222,3 +259,48 @@ class WindowsFileCommit:
 
     def pin(self, path: str, allowed_root: str, expected_target: str) -> PinnedFile:
         return PinnedFile.open(path, allowed_root, expected_target)
+
+    def recover_staging(self, allowed_root: str) -> None:
+        recover_staging(allowed_root)
+
+
+_STAGING_RE = re.compile(r"^\.echo-[0-9a-f]{16}\.tmp$")
+_LEGACY_BACKUP_RE = re.compile(r"^(.+)\.echo-[0-9a-f]{16}\.bak$")
+
+
+def recover_staging(allowed_root: str) -> None:
+    """Remove orphan staging files and recover/clean legacy backup residues."""
+    root = os.path.abspath(allowed_root)
+    if not os.path.isdir(root):
+        return
+    for directory, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        kept = []
+        for name in dirnames:
+            full = os.path.join(directory, name)
+            try:
+                attrs = os.stat(full, follow_symlinks=False).st_file_attributes
+            except (AttributeError, OSError):
+                attrs = 0
+            if os.path.islink(full) or attrs & 0x400:
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            full = os.path.join(directory, name)
+            if _STAGING_RE.match(name):
+                try:
+                    os.unlink(full)
+                except OSError:
+                    pass
+                continue
+            legacy = _LEGACY_BACKUP_RE.match(name)
+            if not legacy:
+                continue
+            original = os.path.join(directory, legacy.group(1))
+            try:
+                if os.path.exists(original):
+                    os.unlink(full)
+                else:
+                    os.replace(full, original)
+            except OSError:
+                pass

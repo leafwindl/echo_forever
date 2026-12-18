@@ -198,7 +198,7 @@
 | 2 | `..` 穿越拒绝 | PASS | Broker 路径策略拒绝，`test_host_isolation.py` |
 | 3 | 指向白名单外的链接拒绝 | PASS | 真实 Windows Junction 用例（历史基线通过）；本轮 AppContainer 环境阻断不改变 Broker 链接策略测试证据 |
 | 4 | 无写权限时写入被拒 | PASS（受控提交流程） | 显式 `HOST_ISOLATION_WRITE_SCOPES_JSON`，只读账号 create/审批在 Broker/HTTP 前拒绝且不派发 Worker，`test_host_isolation_ops.py` |
-| 5 | 无授权删除被拒 | PASS（受控提交流程） | only-create/覆盖/删除一次性审批、目标与旧内容摘要/文件身份绑定、单次消费、重放拒绝；本轮补同内容替换目标仍拒绝、无 `.bak`，`ControlledFileCommitTests` 10 passed（本机真实临时文件） |
+| 5 | 无授权删除被拒 | PASS（受控提交流程） | only-create/覆盖/删除一次性审批、目标与旧内容摘要/文件身份绑定、单次消费、重放拒绝；覆盖改为完整暂存 + 路径身份复核 + `ReplaceFileW` 原子替换，补真实 Windows 中断回归（之前/之后退出码 76）与启动暂存清理/旧备份恢复，`ControlledFileCommitTests` 12 passed（本机真实临时文件） |
 | 6 | `exec` 间接访问根外被拒 | PARTIAL / NOT VERIFIED（OS 实测） | 旧 `computer_exec` 等已关闭/要求 Broker；CommandPolicy 仅允许 `whoami.exe`/`hostname.exe` 无参数；真实 AppContainer 命令本轮因 `CreateProcessW failed: 5` 失败，子/孙进程未验证 |
 | 7 | 宿主默认无任意 Shell | PASS（策略与调用面） | 旧 `computer_click/type/key/exec/launch` 返回 `host_execution_requires_broker`（`computer_tools.py`），`desktop_dsh_task` 与 `DesktopService` 派发前要求 Broker 授权；受控命令无 Shell。未做真实 APP 宿主端到端 |
 | 8 | 编码命令、下载执行、别名调用被拒 | PASS（策略层） | `CommandPolicy` 程序级白名单拒绝 PowerShell/Pwsh/Cmd/Curl、`-EncodedCommand` 等参数；`test_host_isolation_ops.py` |
@@ -224,3 +224,10 @@
 - 本轮完成文件提交最终对象绑定与最小 Flutter 可信确认入口（API 轮询），未改已通过授权语义、未新增工具面或数据源、未改 ADR 批准状态。
 - 未运行/未验证：真实 APP 真机确认正反验收、真实 Windows 交互会话 Desktop Worker、Named Pipe/Loopback 最小授权 IPC 与 Worker 重启防重放、子/孙进程隔离专项（本机 AppContainer `CreateProcessW` 环境阻断）、真实微信桥入站全链路、生产 DB 迁移、生产部署。
 - **S3/S4 完整验收仍未通过，阶段 C 继续阻断；不 Push，等待 Codex 验收。**
+
+## 第十二轮复验快照：P1-A12-06 覆盖中断一致性（2026-12-18，基于 `5daadca`）
+
+- **修复证据**：`Echo-backend/features/host_isolation/infrastructure/win32_file.py` 的 `PinnedFile.replace_with` 在同目录完整写入/`fsync` 暂存文件，复核路径仍指向固定对象后用 `ReplaceFileW` 原子替换；不再把目标改名为 `.bak`。`Echo-backend/features/host_isolation/application/broker.py` 的 `overwrite_file` 使用该原子替换，并在启动时按写 scope 清理暂存/恢复旧版 `.bak`。
+- **真实 Windows 中断回归**：`Echo-backend/tests/test_host_isolation_ops.py` 新增进程级用例，在 `ReplaceFileW` 之前/之后以退出码 76 中断：之前原路径保留完整旧版且重启清理暂存；之后原路径为完整新版；无 `.bak` 残留。另有旧版 `.bak` 恢复原路径用例。`ControlledFileCommitTests` **12 passed**。
+- **定向结果**：`test_host_isolation_ops.py`（排除 AppContainer 环境用例）**21 passed, 1 deselected**；隔离/授权/确认/来源 8 个测试文件 **61 passed, 4 failed**（均为本机 `CreateProcessW(AppContainer) failed: 5` 环境阻断，未跳过或弱化）；全量后端 **885 passed, 4 failed, 153 skipped**（时间 28.26s，同一环境失败）；`scripts/check_architecture.py` 通过；`git diff --check` 通过。
+- **结论**：本轮仅关闭 P1-A12-06；Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离、真实 APP 宿主确认与真机流程仍为未完成/未验证，**S3/S4 仍 BLOCKED，阶段 C 继续阻断，不 Push。**

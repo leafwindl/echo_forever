@@ -110,3 +110,9 @@
 - **NOT VERIFIED / 环境阻断**：本机真实 AppContainer 进程启动 `CreateProcessW(AppContainer) failed: 5`，4 个真实 AppContainer 用例失败（未跳过/未弱化），OS 层实际阻断、受控命令真实执行、子/孙进程证据本轮未取得；全量 883 passed / 4 failed / 153 skipped。
 - **仍待后续**：真实 APP 真机确认正反验收（本机 `adb` 无设备）、真实微信入站全链、真实 APP 宿主对 A12 文件/命令/覆盖/删除确认端到端、确认服务持久化/多进程化与 SSE 推送；确认页当前 5s 轮询、进程内存储，不具备重启恢复/多进程可用性。
 - **结论**：S3/S4 仍未完整通过，阶段 C 继续阻断；不 Push、不合并 main、不部署，等待 Codex 验收。
+
+## 第十二轮状态：P1-A12-06 覆盖中断一致性修复（2026-12-18，基于 `5daadca`）
+
+- **已关闭**：P1-A12-06 覆盖两步提交导致原路径在中断后消失——`win32_file.PinnedFile.replace_with` 改为完整暂存并 `fsync`、提交前复核固定对象身份、再用 `ReplaceFileW` 原子替换；`broker.overwrite_file` 不再生成 `.bak`；Broker 启动时清理暂存并恢复旧版遗留 `.bak`。真实 Windows 子进程在替换前/后退出码 76 的回归与旧备份恢复用例均通过，`ControlledFileCommitTests` 12 passed。
+- **验证**：`test_host_isolation_ops.py` 排除 AppContainer 环境用例 21 passed / 1 deselected；8 个相关测试文件 61 passed / 4 failed（均为本机 `CreateProcessW(AppContainer) failed: 5`，未跳过/弱化）；全量后端 885 passed / 4 failed / 153 skipped；架构检查与 `git diff --check` 通过。
+- **仍待后续（不因本轮修复消失）**：Desktop Interaction Worker 白名单业务动作、观察/控制授权分离与目标校验；Named Pipe/Loopback 最小授权 IPC 与 Worker 重启后已消费/过期授权防重放实测；子/孙进程 OS 隔离实测；真实 APP 宿主确认与真机正反验收；真实微信入站全链；确认服务持久化/多进程化/SSE。S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。

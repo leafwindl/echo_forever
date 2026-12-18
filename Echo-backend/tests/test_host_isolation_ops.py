@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -227,6 +229,73 @@ class ControlledFileCommitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "parameter_mismatch")
         self.assertEqual(target.read_bytes(), b"old")
         self.assertFalse((self.root / "work" / "a.txt.bak").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows atomic replacement regression")
+    def test_overwrite_process_interruption_keeps_old_or_new_and_recovers_staging(self) -> None:
+        target = self.root / "work" / "a.txt"
+        backend = Path(__file__).resolve().parents[1]
+        child = (
+            "import hashlib, os, sys\n"
+            "from features.host_isolation.application.broker import AuthorizationBroker\n"
+            "from features.host_isolation.domain.policy import Principal\n"
+            "import features.host_isolation.infrastructure.win32_file as wf\n"
+            "mode, target, root = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "class W:\n"
+            "    def read(self, request):\n"
+            "        return b''\n"
+            "broker = AuthorizationBroker(root, W(), account_scopes={'u1': ('work',)}, write_scopes={'u1': ('work',)})\n"
+            "principal = Principal(user_id='u1', session_id='s1')\n"
+            "old = hashlib.sha256(b'old').hexdigest()\n"
+            "grant = broker.approve_overwrite(principal, target, b'new', old)\n"
+            "real = wf._replace_file\n"
+            "def crash(replacement, destination):\n"
+            "    if mode == 'after':\n"
+            "        real(replacement, destination)\n"
+            "    os._exit(76)\n"
+            "wf._replace_file = crash\n"
+            "broker.overwrite_file(principal, target, b'new', old, approval_id=grant.grant_id)\n"
+        )
+        for mode, expected in (("before", b"old"), ("after", b"new")):
+            with self.subTest(mode=mode):
+                target.write_bytes(b"old")
+                env = dict(os.environ)
+                env["PYTHONPATH"] = str(backend) + os.pathsep + env.get("PYTHONPATH", "")
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", child, mode, str(target), str(self.root)],
+                    cwd=str(backend), env=env, capture_output=True, timeout=60,
+                )
+                self.assertEqual(result.returncode, 76, result.stderr.decode("utf-8", "replace"))
+                self.assertEqual(target.read_bytes(), expected)
+                work = self.root / "work"
+                self.assertEqual(list(work.glob("*.bak")), [])
+                self.assertEqual(list(work.glob("*.echo-*.bak")), [])
+                if mode == "before":
+                    # Interruption before the atomic swap leaves the complete
+                    # old file at the target and only a recoverable staging file.
+                    self.assertEqual(len(list(work.glob(".echo-*.tmp"))), 1)
+                else:
+                    self.assertEqual(list(work.glob(".echo-*.tmp")), [])
+                # Restarting the broker removes orphan staging without touching
+                # the complete file visible at the original path.
+                AuthorizationBroker(
+                    str(self.root), _NoReadWorker(),
+                    account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+                )
+                self.assertEqual(target.read_bytes(), expected)
+                self.assertEqual(list(work.glob(".echo-*.tmp")), [])
+                self.assertEqual(list(work.glob("*.bak")), [])
+
+    def test_startup_recovery_restores_legacy_backup_when_target_is_missing(self) -> None:
+        target = self.root / "work" / "a.txt"
+        backup = self.root / "work" / f"a.txt.echo-{'a' * 16}.bak"
+        backup.write_bytes(b"old")
+        self.assertFalse(target.exists())
+        AuthorizationBroker(
+            str(self.root), _NoReadWorker(),
+            account_scopes={"u1": ("work",)}, write_scopes={"u1": ("work",)},
+        )
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertFalse(backup.exists())
 
     def test_delete_rejects_file_replaced_after_approval(self) -> None:
         target = self.root / "work" / "a.txt"

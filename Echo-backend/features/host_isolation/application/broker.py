@@ -29,6 +29,7 @@ from features.host_isolation.domain.policy import (
     canonicalize_target,
     match_account_scope,
     operation_digest,
+    resolve_account_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,20 @@ class AuthorizationBroker:
 
             file_commit = WindowsFileCommit()
         self._file_commit = file_commit
+        recover_staging = getattr(file_commit, "recover_staging", None)
+        if callable(recover_staging):
+            recover_roots = set()
+            for scopes in self._write_scopes.values():
+                for scope in scopes:
+                    try:
+                        recover_roots.add(resolve_account_scope(self._root, scope))
+                    except AuthorizationError:
+                        continue
+            for scope_root in recover_roots:
+                try:
+                    recover_staging(scope_root)
+                except Exception as exc:  # recovery must not take down the host app
+                    logger.warning("host_isolation.staging_recovery_failed error=%s", exc)
         self._lock = threading.Lock()
         self._fs_lock = threading.Lock()
         self._grants: dict[str, Grant] = {}
@@ -527,9 +542,6 @@ class AuthorizationBroker:
             canonical = canonicalize_target(self._root, target)
             with self._fs_lock:
                 pinned = self._file_commit.pin(canonical, self._root, canonical)
-                renamed = False
-                created = False
-                backup = f"{canonical}.echo-{secrets.token_hex(8)}.bak"
                 try:
                     payload = f"{expected_sha256.strip().lower()}:{data_digest}:{pinned.identity}"
                     grant = self._consume_approval(
@@ -544,35 +556,10 @@ class AuthorizationBroker:
                         raise AuthorizationError("precondition_failed", "existing content changed")
                     if pinned.size > self._max_bytes:
                         raise AuthorizationError("too_large", "file exceeds the authorized size limit")
-                    # Move the exact checked object out of the target name, then
-                    # create the replacement with O_EXCL. No path re-open exists
-                    # between verification and the bound rename/delete.
-                    pinned.rename_to(backup)
-                    renamed = True
-                    fd = os.open(
-                        canonical,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-                        0o600,
-                    )
-                    created = True
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(data)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    pinned.delete_on_close()
-                    pinned.close()
-                except Exception:
-                    if created:
-                        try:
-                            os.unlink(canonical)
-                        except OSError:
-                            pass
-                    if renamed:
-                        try:
-                            pinned.rename_to(canonical)
-                        except Exception:
-                            pass
-                    raise
+                    # Fully stage and fsync the replacement, re-verify the path
+                    # still resolves to the pinned object, then atomically swap
+                    # via ReplaceFileW. There is no target-missing window.
+                    pinned.replace_with(data)
                 finally:
                     pinned.close()
         except AuthorizationError as exc:
