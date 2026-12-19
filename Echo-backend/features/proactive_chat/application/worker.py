@@ -16,6 +16,10 @@ from features.chat.domain.delivery_timing import DeliveryTimingPolicy
 from features.chat.domain.dialogue_style import guard_dialogue_reply
 from features.chat.domain.services import ChatRequestGuard
 from features.chat.infrastructure.events import ChatEvent, ChatEventBroker
+from features.proactive_chat.domain.contact_policy import (
+    ContactKind,
+    decide_contact,
+)
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
     job_run_owner_state,
@@ -115,58 +119,22 @@ class ProcessProactiveChatJobs:
                 )
                 return True
             explicit = schedule is not None and schedule.created_by == "user_request"
-            if not preference.enabled and not explicit:
+            decision = decide_contact(
+                preference,
+                kind=(
+                    ContactKind.SPONTANEOUS
+                    if schedule is None
+                    else ContactKind.SCHEDULE
+                ),
+                now=datetime.now(UTC),
+                schedule_created_by=(
+                    schedule.created_by if schedule is not None else None
+                ),
+            )
+            if decision.outcome == "suppress":
                 self.repository.suppress_job(
                     job.job_id,
-                    "proactive_disabled",
-                    lease_generation=job.lease_generation,
-                )
-                return True
-            if schedule is None and not preference.allow_spontaneous_chat:
-                self.repository.suppress_job(
-                    job.job_id,
-                    "spontaneous_disabled",
-                    lease_generation=job.lease_generation,
-                )
-                return True
-            if (
-                (schedule is None or schedule.created_by == "echo_agent")
-                and preference.pause_indefinite
-            ):
-                self.repository.suppress_job(
-                    job.job_id,
-                    "proactive_paused",
-                    lease_generation=job.lease_generation,
-                )
-                return True
-            if (
-                (schedule is None or schedule.created_by == "echo_agent")
-                and preference.paused_until is not None
-                and preference.paused_until > datetime.now(UTC)
-            ):
-                self.repository.suppress_job(
-                    job.job_id,
-                    "proactive_paused",
-                    lease_generation=job.lease_generation,
-                )
-                return True
-            if (
-                schedule is not None
-                and schedule.created_by == "echo_agent"
-                and not preference.allow_echo_scheduling
-            ):
-                self.repository.suppress_job(
-                    job.job_id,
-                    "echo_scheduling_disabled",
-                    lease_generation=job.lease_generation,
-                )
-                return True
-            if (
-                schedule is None or schedule.created_by == "echo_agent"
-            ) and preference.consecutive_unanswered >= 2:
-                self.repository.suppress_job(
-                    job.job_id,
-                    "unanswered_pause",
+                    decision.reason,
                     lease_generation=job.lease_generation,
                 )
                 return True
@@ -174,13 +142,11 @@ class ProcessProactiveChatJobs:
                 return True
 
             now = datetime.now(UTC)
-            if self.repository.is_quiet(preference, now) and not (
-                explicit and preference.explicit_reminder_quiet_policy == "honor"
-            ):
+            if decision.outcome == "defer" and decision.defer_until is not None:
                 self.repository.defer_job_to(
                     job.job_id,
-                    self.repository.quiet_end_after(preference, now),
-                    "quiet_hours",
+                    decision.defer_until,
+                    decision.reason,
                     lease_generation=job.lease_generation,
                 )
                 return True
@@ -399,21 +365,20 @@ class ProcessProactiveChatJobs:
 
         try:
             preference, _schedule, conversation_id = self.repository.load_job_context(job)
-            if not preference.enabled:
-                self._settle_goal_suppressed(job, goal, "proactive_disabled")
-                return True
-            if preference.pause_indefinite or (
-                preference.paused_until is not None
-                and preference.paused_until > datetime.now(UTC)
-            ):
-                self._settle_goal_suppressed(job, goal, "proactive_paused")
-                return True
             now = datetime.now(UTC)
-            if self.repository.is_quiet(preference, now):
+            decision = decide_contact(
+                preference,
+                kind=ContactKind.PRESENCE_GOAL,
+                now=now,
+            )
+            if decision.outcome == "suppress":
+                self._settle_goal_suppressed(job, goal, decision.reason)
+                return True
+            if decision.outcome == "defer" and decision.defer_until is not None:
                 self.repository.defer_job_to(
                     job.job_id,
-                    self.repository.quiet_end_after(preference, now),
-                    "quiet_hours",
+                    decision.defer_until,
+                    decision.reason,
                     lease_generation=job.lease_generation,
                 )
                 return True

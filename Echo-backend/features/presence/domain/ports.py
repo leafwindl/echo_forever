@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
+from dataclasses import dataclass
+
 from features.presence.domain.entities import (
     AgendaItem,
     PresenceContext,
@@ -70,6 +72,18 @@ class PresenceQuietHours(Protocol):
     def is_quiet(self, user_id: str, now: datetime) -> bool: ...
 
     def can_send_spontaneous(self, user_id: str, now: datetime) -> bool: ...
+
+
+@dataclass(frozen=True)
+class PresenceContactPermission:
+    allowed: bool
+    reason: str
+
+
+class PresenceContactPolicy(Protocol):
+    """统一联系策略在 presence 侧的只读端口。"""
+
+    def check_spontaneous(self, user_id: str, now: datetime) -> PresenceContactPermission: ...
 
 
 class PresenceMemoryWriter(Protocol):

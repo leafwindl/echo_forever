@@ -13,6 +13,7 @@ from features.presence.domain.entities import (
 )
 from features.presence.domain.ports import (
     PresenceContextSource,
+    PresenceContactPolicy,
     PresenceGoalCreator,
     PresenceMemorySource,
     PresenceMemoryWriter,
@@ -65,6 +66,7 @@ class PresenceService:
         goal_creator: PresenceGoalCreator,
         memory_writer: PresenceMemoryWriter,
         quiet_hours: PresenceQuietHours,
+        contact_policy: PresenceContactPolicy | None = None,
         interaction_window_minutes: int = 20,
         daily_thought_budget: int = 12,
         message_min_salience: float = 0.3,
@@ -89,6 +91,7 @@ class PresenceService:
         self.goal_creator = goal_creator
         self.memory_writer = memory_writer
         self.quiet_hours = quiet_hours
+        self.contact_policy = contact_policy
         self.interaction_window = timedelta(minutes=interaction_window_minutes)
         self.daily_thought_budget = daily_thought_budget
         self.message_min_salience = message_min_salience
@@ -139,6 +142,12 @@ class PresenceService:
         self.repository.save_state(state)
         if not state.enabled:
             return self._finish(state, "skipped", "presence_disabled", current)
+        if self.contact_policy is not None:
+            permission = self.contact_policy.check_spontaneous(user_id, current)
+            if not permission.allowed:
+                return self._finish(
+                    state, "skipped", permission.reason or "proactive_disabled", current
+                )
 
         budget_date = current.date()
         if state.thought_budget_date != budget_date:

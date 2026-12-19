@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from features.presence.domain.entities import (
     PresenceActionSummary,
@@ -144,18 +143,35 @@ class ProactiveQuietHours:
         from features.proactive_chat.public import get_proactive_preferences
 
         preference = get_proactive_preferences(user_id)
-        local = now.astimezone(ZoneInfo(preference.timezone)).time()
-        start, end = preference.quiet_start, preference.quiet_end
-        if start == end:
-            return False
-        return start <= local < end if start < end else local >= start or local < end
+        from features.proactive_chat.domain.contact_policy import is_quiet
+
+        return is_quiet(preference, now)
 
     def can_send_spontaneous(self, user_id: str, now: datetime) -> bool:
         from features.proactive_chat.public import get_proactive_preferences
 
         preference = get_proactive_preferences(user_id)
-        if not preference.enabled or not preference.allow_spontaneous_chat:
-            return False
-        if preference.pause_indefinite:
-            return False
-        return preference.paused_until is None or preference.paused_until <= now
+        from features.proactive_chat.domain.contact_policy import (
+            ContactKind,
+            decide_contact,
+        )
+
+        return decide_contact(
+            preference, kind=ContactKind.SPONTANEOUS, now=now
+        ).outcome == "send"
+
+
+class ProactiveContactPolicy:
+    def check_spontaneous(self, user_id: str, now: datetime):
+        from features.presence.domain.ports import PresenceContactPermission
+        from features.proactive_chat.public import get_proactive_preferences
+        from features.proactive_chat.domain.contact_policy import (
+            ContactKind,
+            decide_contact,
+        )
+
+        preference = get_proactive_preferences(user_id)
+        decision = decide_contact(
+            preference, kind=ContactKind.SPONTANEOUS, now=now
+        )
+        return PresenceContactPermission(decision.outcome == "send", decision.reason)

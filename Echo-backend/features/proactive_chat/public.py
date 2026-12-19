@@ -59,6 +59,19 @@ def create_proactive_goal(
     plan: str = "",
 ) -> str:
     """写入一次主动意图并排队投递；命中 48 小时去重时返回空字符串。"""
+    from features.proactive_chat.domain.contact_policy import (
+        ContactKind,
+        decide_contact,
+    )
+
+    from datetime import UTC, datetime
+
+    preference = get_proactive_repository().get_preferences(user_id)
+    decision = decide_contact(
+        preference, kind=ContactKind.PRESENCE_GOAL, now=datetime.now(UTC)
+    )
+    if decision.outcome != "send":
+        return ""
     goal = get_proactive_repository().create_goal(
         user_id=user_id,
         trigger_type=trigger_type,

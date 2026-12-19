@@ -9,6 +9,7 @@ from features.presence.infrastructure.adapters import (
     ChatPresenceContextSource,
     MemoryPresenceSource,
     MemoryPresenceWriter,
+    ProactiveContactPolicy,
     ProactivePresenceGoalCreator,
     ProactiveQuietHours,
 )
@@ -33,6 +34,7 @@ def get_presence_service() -> PresenceService:
         goal_creator=ProactivePresenceGoalCreator(),
         memory_writer=MemoryPresenceWriter(),
         quiet_hours=ProactiveQuietHours(),
+        contact_policy=ProactiveContactPolicy(),
         interaction_window_minutes=settings.presence_interaction_window_minutes,
         daily_thought_budget=settings.presence_daily_thought_budget,
         message_min_salience=settings.presence_message_min_salience,

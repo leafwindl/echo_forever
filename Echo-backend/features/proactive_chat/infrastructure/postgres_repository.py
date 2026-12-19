@@ -13,6 +13,7 @@ from features.agent.domain.delivery import build_delivery_items
 from features.agent.domain.entities import ContentPart
 from features.auth.public import ensure_user_identity
 from features.chat.infrastructure import postgres_repositories
+from features.proactive_chat.domain import contact_policy
 from features.proactive_chat.domain.entities import (
     ChatSchedule,
     ProactiveChatJob,
@@ -1483,25 +1484,10 @@ class PostgresProactiveChatRepository:
         return messages
 
     def is_quiet(self, preference: ProactiveChatPreferences, now: datetime) -> bool:
-        local = now.astimezone(ZoneInfo(preference.timezone)).time()
-        start, end = preference.quiet_start, preference.quiet_end
-        if start == end:
-            return False
-        return start <= local < end if start < end else local >= start or local < end
+        return contact_policy.is_quiet(preference, now)
 
     def quiet_end_after(self, preference: ProactiveChatPreferences, now: datetime) -> datetime:
-        zone = ZoneInfo(preference.timezone)
-        local_now = now.astimezone(zone)
-        target_day = local_now.date()
-        if (
-            preference.quiet_start > preference.quiet_end
-            and local_now.time() >= preference.quiet_start
-        ):
-            target_day += timedelta(days=1)
-        local_target = datetime.combine(target_day, preference.quiet_end, tzinfo=zone)
-        if local_target <= local_now:
-            local_target += timedelta(days=1)
-        return local_target.astimezone(UTC)
+        return contact_policy.quiet_end_after(preference, now)
 
     def _insert_job(
         self,
