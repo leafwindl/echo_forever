@@ -292,6 +292,14 @@ E（Gateway）依赖 A-1、A-2、B4；E 可与 C 并行，不阻塞 D 之前的�
 - **回滚**：代码回滚；已写入的附件记录可保留。
 - **风险**：图片入模成本与延迟；需要预算控制。
 
+#### A-2 进度（2026-12-19）
+
+- **A5 已完成独立提交**：`0cfb11a9f29fa3abbb47accc4f3a5dea68327d7f`。新增 `contact_policy.py` 统一判定 `schedule` / `spontaneous` / `presence_goal`，覆盖总开关、自发开关、Echo 排程、暂停、连续未回复与静默时段；`test_a5_contact_preferences.py` 通过，无 DB 迁移。
+- **A8 已完成独立提交**：`300d8b54558969ac505f8b5fac40d66dfd32fa7b`。新增渠道能力声明与 system 块，历史渲染改为 `来自渠道：...`，输出去除复读来源标签并保留协议检查；`test_channel_context_a8.py` 通过。**真实模型采样评测尚未运行（NOT VERIFIED）**，已记录 Follow-up。
+- **A7 已完成独立提交**：`d1762bfc0a89843d007965edef980fae054c3e29`。新增入站图片领域校验与规范化（PNG/JPEG/GIF/WebP、单张 5 MiB、最多 4 张），微信入口提前校验并在 `chat_message_attachments` 写入 MIME/大小/SHA-256/取回引用；历史显示“收到一张图片”摘要，附件以独立 `image` part 回查。客户端展示/真机验收未执行（Follow-up）。
+- **验证**：A5/A7/A8 集成组合 `104 passed, 3 skipped`；全量后端 `927 passed, 4 failed, 153 skipped`（4 个失败为当前环境无法创建 AppContainer 配置导致，非 A-2 改动路径）；架构检查与 `git diff --check` 通过。详见 [A_PHASE_2_CORRECTNESS_REPORT.md](A_PHASE_2_CORRECTNESS_REPORT.md)。
+- **状态**：A-2 代码与文档**实施完成，待 Codex 批次独立审查，尚未 Push**；审查 PASS 前不宣称 A-2 验收通过或正式进入阶段 B。S3/S4 安全门槛状态不变。
+
 ### A-3 安全门槛（P0，S1–S4）
 
 **门槛规则：S1–S4 全部通过验收前，不得为 `origin='autonomy'` 开放任何 outbound/exec 类能力。**
@@ -441,6 +449,7 @@ E（Gateway）依赖 A-1、A-2、B4；E 可与 C 并行，不阻塞 D 之前的�
 ## 二、阶段 B：契约与边界收敛
 
 **前置（v2.1.1 修正）**：A-1 + A-2 完成（**不要求 A-3**）。
+截至 2026-12-19：A-1 已通过独立审查；A-2 已提交待批次审查，Codex PASS 后满足 B 的前置条件；当前不提前开始 B。
 
 与 v2.0 计划基本一致，但增加"不对所有跨 feature 协作强制 Adapter"的修正。
 

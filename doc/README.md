@@ -39,6 +39,10 @@
 
 - [`A2_A3_IMPLEMENTATION_REPORT.md`](A2_A3_IMPLEMENTATION_REPORT.md)：七态投递状态机与 `submitted` CHECK 扩展、sending 超时回收与 unknown 分流、unknown 可观测、生成/投递/回收独立调度与共享线程池并发上限、reaper 专属线程池与 awaitable 归属检查、归属校验挂起窗口修复（Run 重读 + Turn 行同锁写入边界）、提醒写入的行锁后租约复核与共享线程池隔离（v5 等锁真实 PostgreSQL 用例）、测试与 Follow-up、Codex BLOCK 修订记录（v2/v3/v4/v5）。
 
+## A-2 正确性（A5 / A7 / A8，实施完成，待 Codex 批次独立审查，未 Push）
+
+- [`A_PHASE_2_CORRECTNESS_REPORT.md`](A_PHASE_2_CORRECTNESS_REPORT.md)：A5 用户偏好全路径统一判定（`0cfb11a`）、A8 渠道能力声明/结构化 System 块/历史标签与输出清理（`300d8b5`）、A7 微信入站图片校验/附件落库/历史摘要与回查（`d1762bf`）；原始验收对照、集成组合 `104 passed, 3 skipped`、全量 `927 passed, 4 failed（当前 Windows AppContainer 环境限制）/ 153 skipped`、架构检查通过、真实模型采样与客户端真机验收未覆盖项、阶段 B 准入评估。
+
 ## A6 + A12 + A13（A6 v3 待 Codex 定点复验；A12 方案待定点复验；A13 设计 PASS、实施 BLOCKED；ADR-038/ADR-031 待用户确认）
 
 - [`A6_A12_A13_ARCHITECTURE_REVIEW.md`](A6_A12_A13_ARCHITECTURE_REVIEW.md)：三项现状审查、调用链、问题、已有能力、预计改动、测试与拆分方案。

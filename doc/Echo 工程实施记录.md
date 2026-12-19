@@ -23,7 +23,7 @@
 | A-1 | A1 Fencing 与三字段迁移 | ✅ **完成，独立审查 PASS，已提交 Push（`28c2dd4`）** | 见 `doc/A1_IMPLEMENTATION_REPORT.md`；迁移演练见 `doc/A1_MIGRATION_REHEARSAL.md` |
 | A-1 | A2 `sending` 回收与 `unknown` | ✅ **已通过 Codex 独立审查并由 DeepSeek Push（v5 提交 `c57c0f5`）** | 见 `doc/A2_A3_IMPLEMENTATION_REPORT.md` |
 | A-1 | A3 投递独立调度 | ✅ **已通过 Codex 独立审查并由 DeepSeek Push（v5 提交 `c57c0f5`）** | 同上 |
-| A-2 | A5/A6/A7/A8 | 🟡 **A6 v3 修复完成，待 Codex 定点复验**；A5/A7/A8 未开始 | 见 `doc/A6_IMPLEMENTATION_REPORT.md`；无 DB 迁移 |
+| A-2 | A5/A6/A7/A8 | 🟡 **A5/A7/A8 实施完成，待 Codex 批次独立审查**（A5 `0cfb11a`、A8 `300d8b5`、A7 `d1762bf`） | 见 `doc/A_PHASE_2_CORRECTNESS_REPORT.md`；A-2 集成组合 `104 passed, 3 skipped`；全量 `927 passed, 4 failed（Windows AppContainer 环境）/ 153 skipped`；无 DB 迁移；未 Push |
 | A-3 | A10/A11/A12/A13/A9 | 🟡 **A12 方案 v3 待定点复验；A13 设计 PASS、实施 BLOCKED（ADR-031 待用户确认）；ADR-038 待用户确认**；其余未开始 | 见 `doc/A12_SECURITY_DESIGN.md`、`doc/A13_UNTRUSTED_CONTENT_DESIGN.md`；仅方案与可行性实测，未实施 A12/A13 生产代码 |
 
 ---
