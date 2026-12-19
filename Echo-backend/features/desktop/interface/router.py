@@ -204,7 +204,12 @@ async def wechat_event(
             detail="chat and content are required",
         )
     local_id = int(payload.get("local_id") or 0)
-    images = payload.get("images") or []
+    raw_images = payload.get("images") or []
+    if not isinstance(raw_images, (list, tuple)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="images must be a list",
+        )
     source_created_at: datetime | None = None
     raw_created_at = payload.get("created_at")
     if raw_created_at:
@@ -212,7 +217,25 @@ async def wechat_event(
             source_created_at = datetime.fromisoformat(str(raw_created_at))
         except ValueError:
             source_created_at = None
-    clean_images = tuple(str(item) for item in images)
+    from features.chat.public import (
+        InvalidInboundImageError,
+        normalize_inbound_images,
+    )
+
+    try:
+        normalized_images = normalize_inbound_images(
+            tuple(str(item) for item in raw_images)
+        )
+    except InvalidInboundImageError as exc:
+        raise HTTPException(
+            status_code=(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
+                if exc.code == "image_too_large"
+                else status.HTTP_400_BAD_REQUEST
+            ),
+            detail=f"invalid image: {exc.code}",
+        ) from exc
+    clean_images = tuple(image.data_url for image in normalized_images)
     # 图片尚未接入队列，带图请求继续走同步图文处理链路。
     if settings.wechat_async_queue and not clean_images:
         try:

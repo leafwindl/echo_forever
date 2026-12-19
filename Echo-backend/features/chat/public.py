@@ -25,6 +25,12 @@ from features.chat.domain.entities import (
     ExternalAssistantDelivery,
 )
 from features.chat.domain.delivery import UnknownDeliveryReport
+from features.chat.domain.inbound_images import (
+    InvalidInboundImageError as InvalidInboundImageError,
+)
+from features.chat.domain.inbound_images import (
+    normalize_inbound_images as normalize_inbound_images,
+)
 from features.chat.application.reap_deliveries import DeliveryReaperRun
 from features.chat.infrastructure.container import (
     get_accept_chat_message_use_case,

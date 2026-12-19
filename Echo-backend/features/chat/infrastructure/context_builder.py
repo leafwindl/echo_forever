@@ -253,7 +253,13 @@ def _turn_input_message(
             content.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{image}"},
+                    "image_url": {
+                        "url": (
+                            image
+                            if image.lstrip().lower().startswith("data:image/")
+                            else f"data:image/png;base64,{image}"
+                        )
+                    },
                 }
             )
         return {"role": role, "content": content}

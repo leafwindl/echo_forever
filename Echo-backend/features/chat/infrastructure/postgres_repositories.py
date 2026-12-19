@@ -15,6 +15,10 @@ from features.chat.domain.entities import (
     ChatHistoryMessage,
     ExternalAssistantDelivery,
 )
+from features.chat.domain.inbound_images import (
+    image_attachment_metadata,
+    render_image_history_note,
+)
 from features.stickers.public import resolve_sticker_asset_url
 
 
@@ -367,7 +371,7 @@ def _add_message_attachments(
                     user_id,
                     "",
                     index,
-                    json.dumps({"url": part.url}, ensure_ascii=False),
+                    json.dumps(image_attachment_metadata(part.url), ensure_ascii=False),
                 ),
             )
         for index, part in enumerate(
@@ -930,6 +934,8 @@ def _append_history_facts(
             text = str(metadata.get("text") or "").strip()
             if text:
                 lines.append(f"[事实] {text}")
+        elif attachment_type == "image":
+            lines.append(f"[图片] {render_image_history_note(metadata)}")
     if not lines:
         return content
     return "\n".join([content, *lines]).strip()

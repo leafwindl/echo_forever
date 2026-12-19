@@ -1,0 +1,345 @@
+# ruff: noqa: ARG002
+import base64
+import json
+import sys
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from fastapi import BackgroundTasks, HTTPException
+from starlette.datastructures import State  # noqa: F401  (keep Starlette import stable)
+
+from features.agent.domain.entities import AgentTurnResult, ContentPart
+from features.chat.application import generate_reply as generate_reply_module
+from features.chat.application.generate_reply import GenerateChatReply
+from features.chat.domain.entities import ChatContext
+from features.chat.domain.inbound_images import (
+    MAX_INBOUND_IMAGE_BYTES,
+    MAX_INBOUND_IMAGE_COUNT,
+    InvalidInboundImageError,
+    image_attachment_metadata,
+    normalize_inbound_image,
+    normalize_inbound_images,
+)
+from features.chat.infrastructure.postgres_repositories import (
+    _add_message_attachments,
+    _append_history_facts,
+    _history_content_parts,
+    _render_timestamped_history,
+)
+
+PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR"
+    b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+    b"\x1f\x15\xc4\x89"
+)
+PNG_BASE64 = base64.b64encode(PNG_BYTES).decode("ascii")
+PNG_DATA_URL = f"data:image/png;base64,{PNG_BASE64}"
+
+
+class InboundImageValidationTests(unittest.TestCase):
+    def test_accepts_png_and_records_mime_size_digest_and_reference(self):
+        image = normalize_inbound_image(PNG_BASE64)
+        self.assertEqual(image.mime_type, "image/png")
+        self.assertEqual(image.size_bytes, len(PNG_BYTES))
+        self.assertEqual(image.data_url, PNG_DATA_URL)
+        self.assertEqual(len(image.sha256), 64)
+        self.assertEqual(
+            image.attachment_metadata(),
+            {
+                "url": PNG_DATA_URL,
+                "mime_type": "image/png",
+                "size_bytes": len(PNG_BYTES),
+                "sha256": image.sha256,
+            },
+        )
+
+    def test_accepts_existing_canonical_data_url_without_changing_bytes(self):
+        self.assertEqual(normalize_inbound_image(PNG_DATA_URL), normalize_inbound_image(PNG_BASE64))
+
+    def test_sniffs_supported_bitmap_formats(self):
+        samples = {
+            "image/jpeg": b"\xff\xd8\xff\xe0" + b"\x00" * 16,
+            "image/gif": b"GIF89a" + b"\x00" * 16,
+            "image/webp": b"RIFF" + (12).to_bytes(4, "little") + b"WEBP" + b"VP8 ",
+        }
+        for mime, payload in samples.items():
+            with self.subTest(mime=mime):
+                image = normalize_inbound_image(base64.b64encode(payload).decode("ascii"))
+                self.assertEqual(image.mime_type, mime)
+                self.assertTrue(image.data_url.startswith(f"data:{mime};base64,"))
+
+    def test_rejects_bad_encoding_unsupported_type_and_mime_mismatch(self):
+        cases = {
+            "not-base64!!": "invalid_image_encoding",
+            base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").decode("ascii"):
+                "unsupported_image_type",
+            "data:image/jpeg;base64," + PNG_BASE64: "image_mime_mismatch",
+            "data:image/svg+xml;base64," + PNG_BASE64: "unsupported_image_type",
+            "data:image/png;base64,": "empty_image",
+        }
+        for raw, expected_code in cases.items():
+            with self.subTest(expected_code=expected_code, raw=raw[:24]):
+                with self.assertRaises(InvalidInboundImageError) as raised:
+                    normalize_inbound_image(raw)
+                self.assertEqual(raised.exception.code, expected_code)
+
+    def test_rejects_too_large_and_too_many_images(self):
+        oversized = base64.b64encode(
+            PNG_BYTES + b"\x00" * (MAX_INBOUND_IMAGE_BYTES + 1)
+        ).decode("ascii")
+        with self.assertRaises(InvalidInboundImageError) as raised:
+            normalize_inbound_image(oversized)
+        self.assertEqual(raised.exception.code, "image_too_large")
+        with self.assertRaises(InvalidInboundImageError) as raised:
+            normalize_inbound_images((PNG_BASE64,) * (MAX_INBOUND_IMAGE_COUNT + 1))
+        self.assertEqual(raised.exception.code, "too_many_images")
+
+    def test_remote_image_reference_keeps_metadata_without_claiming_local_bytes(self):
+        self.assertEqual(
+            image_attachment_metadata("https://cos.example/frame.png"),
+            {"url": "https://cos.example/frame.png"},
+        )
+
+
+class _FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params):
+        self.conn.calls.append((sql, params))
+
+
+class _FakeConnection:
+    def __init__(self):
+        self.calls = []
+
+    def cursor(self):
+        return _FakeCursor(self)
+
+
+class AttachmentPersistenceTests(unittest.TestCase):
+    def test_add_message_attachments_stores_validated_image_metadata(self):
+        image = normalize_inbound_image(PNG_BASE64)
+        conn = _FakeConnection()
+        _add_message_attachments(
+            conn,
+            "user-1",
+            "msg-1",
+            (ContentPart(type="image", url=image.data_url),),
+            0,
+        )
+        self.assertEqual(len(conn.calls), 1)
+        sql, params = conn.calls[0]
+        self.assertIn("INSERT INTO chat_message_attachments", sql)
+        metadata = json.loads(params[5])
+        self.assertEqual(metadata, image.attachment_metadata())
+        self.assertEqual(metadata["url"], PNG_DATA_URL)
+
+    def test_history_uses_image_summary_not_base64_and_keeps_lookup_reference(self):
+        image = normalize_inbound_image(PNG_BASE64)
+        attachment = {"type": "image", "metadata": image.attachment_metadata()}
+        rendered = _append_history_facts(
+            "（微信）文件传输助手 给你发来图片",
+            (attachment,),
+        )
+        self.assertIn("收到一张图片（image/png，", rendered)
+        self.assertIn(f"{len(PNG_BYTES)} 字节", rendered)
+        self.assertNotIn(PNG_BASE64, rendered)
+        self.assertNotIn("data:image", rendered)
+
+        history = _render_timestamped_history(
+            [
+                {
+                    "message_id": "msg-1",
+                    "role": "user",
+                    "content": "看图",
+                    "created_at": datetime(2026, 12, 19, 9, 0, tzinfo=UTC),
+                    "conversation_channel": "wechat",
+                    "producer": "inbound",
+                }
+            ],
+            "Asia/Shanghai",
+            attachments={"msg-1": (attachment,)},
+        )
+        self.assertIn("来自微信端：看图", history[0]["content"])
+        self.assertIn("[图片] 收到一张图片", history[0]["content"])
+        self.assertNotIn(PNG_BASE64, history[0]["content"])
+
+        lookup_parts = _history_content_parts((attachment,), include_images=True)
+        self.assertEqual(len(lookup_parts), 1)
+        self.assertEqual(lookup_parts[0].type, "image")
+        self.assertEqual(lookup_parts[0].url, PNG_DATA_URL)
+        self.assertEqual(_history_content_parts((attachment,), include_images=False), ())
+
+
+class _CaptureConversationRepository:
+    def __init__(self):
+        self.turns = []
+        self.ensure_calls = []
+
+    def ensure_conversation(self, user_id, conversation_id):
+        self.ensure_calls.append((user_id, conversation_id))
+        return conversation_id or "conv-fake"
+
+    def add_chat_turn(self, **kwargs):
+        self.turns.append(kwargs)
+        return 101, 102
+
+
+class _CaptureContextProvider:
+    def __init__(self):
+        self.calls = []
+
+    async def build_context(self, user_id, user_message, conversation_id, conversation_mode, **kwargs):
+        self.calls.append(
+            {
+                "user_id": user_id,
+                "message": user_message,
+                "conversation_id": conversation_id,
+                "conversation_mode": conversation_mode,
+                **kwargs,
+            }
+        )
+        return ChatContext(
+            messages=[{"role": "user", "content": user_message}],
+            history_messages=[],
+        )
+
+
+class _StaticAgentOrchestrator:
+    async def run(self, user_id, message, messages, **kwargs):
+        return AgentTurnResult(reply_text="看到了", reply_segments=("看到了",))
+
+
+class WeChatImageTurnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_execute_persists_wechat_image_to_user_turn(self):
+        repository = _CaptureConversationRepository()
+        provider = _CaptureContextProvider()
+        use_case = GenerateChatReply(
+            conversation_repository=repository,
+            context_provider=provider,
+            summary_updater=None,
+            memory_scheduler=None,
+            agent_orchestrator=_StaticAgentOrchestrator(),
+        )
+        expected = normalize_inbound_image(PNG_BASE64)
+        with patch.object(generate_reply_module, "record_conversation_event"):
+            result = await use_case.execute(
+                user_id="user-1",
+                message="（微信）文件传输助手 给你发来图片",
+                conversation_id="conv-1",
+                user_images=(PNG_BASE64,),
+                message_channel="wechat",
+                memory_enabled=False,
+            )
+        self.assertEqual(provider.calls[0]["images"], (expected.data_url,))
+        self.assertEqual(len(repository.turns), 1)
+        turn = repository.turns[0]
+        self.assertEqual(turn["conversation_channel"], "wechat")
+        self.assertEqual(
+            turn["user_content_parts"],
+            (ContentPart(type="image", url=expected.data_url),),
+        )
+        self.assertEqual(result.reply, "看到了")
+
+    async def test_invalid_image_is_rejected_before_any_repository_write(self):
+        repository = _CaptureConversationRepository()
+        provider = _CaptureContextProvider()
+        use_case = GenerateChatReply(
+            conversation_repository=repository,
+            context_provider=provider,
+            summary_updater=None,
+            memory_scheduler=None,
+            agent_orchestrator=_StaticAgentOrchestrator(),
+        )
+        with self.assertRaises(InvalidInboundImageError) as raised:
+            await use_case.execute(
+                user_id="user-1",
+                message="看图",
+                conversation_id="conv-1",
+                user_images=("not-base64!!",),
+                message_channel="wechat",
+                memory_enabled=False,
+            )
+        self.assertEqual(raised.exception.code, "invalid_image_encoding")
+        self.assertEqual(repository.ensure_calls, [])
+        self.assertEqual(repository.turns, [])
+        self.assertEqual(provider.calls, [])
+
+    async def test_execute_does_not_duplicate_images_already_in_content_parts(self):
+        repository = _CaptureConversationRepository()
+        provider = _CaptureContextProvider()
+        use_case = GenerateChatReply(
+            conversation_repository=repository,
+            context_provider=provider,
+            summary_updater=None,
+            memory_scheduler=None,
+            agent_orchestrator=_StaticAgentOrchestrator(),
+        )
+        expected = normalize_inbound_image(PNG_BASE64)
+        existing = (ContentPart(type="image", url=expected.data_url),)
+        with patch.object(generate_reply_module, "record_conversation_event"):
+            await use_case.execute(
+                user_id="user-1",
+                message="看图",
+                conversation_id="conv-1",
+                user_content_parts=existing,
+                user_images=(PNG_BASE64,),
+                memory_enabled=False,
+            )
+        self.assertEqual(repository.turns[0]["user_content_parts"], existing)
+
+
+class WeChatEventRouterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_router_rejects_invalid_image_before_background_dispatch(self):
+        from types import SimpleNamespace
+
+        from features.desktop.interface.router import wechat_event
+
+        background = BackgroundTasks()
+        with patch(
+            "features.desktop.interface.router.authenticate_desktop_node",
+            return_value=SimpleNamespace(user_id="user-1"),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await wechat_event(
+                    {"chat": "文件传输助手", "content": "看图", "images": ["not-base64!!"]},
+                    background,
+                )
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(background.tasks, [])
+
+    async def test_router_accepts_valid_image_and_hands_canonical_reference_to_relay(self):
+        from types import SimpleNamespace
+
+        from features.desktop.interface.router import wechat_event
+
+        background = BackgroundTasks()
+        with patch(
+            "features.desktop.interface.router.authenticate_desktop_node",
+            return_value=SimpleNamespace(user_id="user-1"),
+        ):
+            result = await wechat_event(
+                {"chat": "文件传输助手", "content": "看图", "images": [PNG_BASE64]},
+                background,
+            )
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(background.tasks), 1)
+        task = background.tasks[0]
+        self.assertEqual(task.kwargs["images"], (PNG_DATA_URL,))
+        self.assertEqual(task.kwargs["user_id"], "user-1")
+
+
+if __name__ == "__main__":
+    unittest.main()

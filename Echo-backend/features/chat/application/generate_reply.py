@@ -37,6 +37,7 @@ from features.chat.domain.entities import (
     MemoryExtractionScheduleResult,
     PreparedChatReply,
 )
+from features.chat.domain.inbound_images import normalize_inbound_images
 from features.chat.domain.repositories import ChatConversationRepository
 from features.chat.domain.services import (
     ChatAgentOrchestrator,
@@ -412,6 +413,7 @@ class GenerateChatReply:
             raise ChatValidationError("Missing user_id")
         if not clean_message:
             raise ChatValidationError("Empty message")
+        normalized_images = normalize_inbound_images(user_images)
         untrusted_sources: tuple[UntrustedSource, ...] = ()
         if message_channel != CHAT_CHANNEL_APP:
             untrusted_sources = (
@@ -524,8 +526,10 @@ class GenerateChatReply:
             context_kwargs["speaker_role"] = speaker_role
         if not memory_enabled:
             context_kwargs["memory_enabled"] = False
-        if user_images:
-            context_kwargs["images"] = user_images
+        if normalized_images:
+            context_kwargs["images"] = tuple(
+                image.data_url for image in normalized_images
+            )
         if history_before_message_id is None:
             context = await self.context_provider.build_context(
                 clean_user_id,
@@ -823,6 +827,7 @@ class GenerateChatReply:
             raise ChatValidationError("Missing user_id")
         if not clean_message:
             raise ChatValidationError("Empty message")
+        normalized_images = normalize_inbound_images(user_images)
 
         resolved_conversation_id = (
             self.conversation_repository.ensure_conversation(clean_user_id, conversation_id)
@@ -831,13 +836,14 @@ class GenerateChatReply:
         )
 
         prepare_started_at = time.perf_counter()
+        canonical_images = tuple(image.data_url for image in normalized_images)
         prepared = await self.prepare(
             user_id=clean_user_id,
             message=clean_message,
             conversation_id=resolved_conversation_id,
             conversation_mode=conversation_mode,
             sticker_intent=sticker_intent,
-            user_images=user_images,
+            user_images=canonical_images,
             on_text_delta=on_text_delta,
             on_progress_text=on_progress_text,
             tools_enabled=tools_enabled,
@@ -853,6 +859,14 @@ class GenerateChatReply:
             len(prepared.reply),
             (time.perf_counter() - prepare_started_at) * 1000,
         )
+        existing_image_urls = {
+            part.url for part in user_content_parts if part.type == "image" and part.url
+        }
+        persisted_user_content_parts = tuple(user_content_parts) + tuple(
+            ContentPart(type="image", url=image.data_url)
+            for image in normalized_images
+            if image.data_url not in existing_image_urls
+        )
 
         result = await self._complete_turn(
             clean_user_id=clean_user_id,
@@ -861,7 +875,7 @@ class GenerateChatReply:
             reply=prepared.reply,
             user_message_type=user_message_type,
             assistant_message_type=assistant_message_type,
-            user_content_parts=user_content_parts,
+            user_content_parts=persisted_user_content_parts,
             assistant_content_parts=prepared.content_parts,
             channel=message_channel,
             visibility=message_visibility,
