@@ -289,6 +289,7 @@ async def build_proactive_writer_messages(
         user_message=brief or "主动消息",
         conversation_id=conversation_id,
         conversation_mode="proactive",
+        message_channel="app_chat",
     )
     if not context.proactive_writer_messages:
         return []

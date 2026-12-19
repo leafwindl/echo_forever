@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 from features.agent.domain.delivery import (
     build_natural_delivery_plan,
+    strip_echoed_history_labels,
     validate_agent_delivery_segments,
 )
 from features.agent.domain.entities import (
@@ -685,12 +686,15 @@ class GenerateChatReply:
             segments = delivery_plan.text_segments
         else:
             segments = tuple(
-                segment.strip()
+                cleaned
                 for segment in agent_result.reply_segments
-                if segment.strip()
+                if (cleaned := strip_echoed_history_labels(segment.strip()).strip())
             )
             if not segments and agent_result.reply_text.strip():
-                segments = (agent_result.reply_text.strip(),)
+                fallback = strip_echoed_history_labels(
+                    agent_result.reply_text.strip()
+                ).strip()
+                segments = (fallback,) if fallback else ()
         reply = "\n".join(segments)
         if conversation_mode != "call":
             style_violations = find_dialogue_style_violations(

@@ -13,6 +13,16 @@ _NATURAL_MAX_TEXT_SEGMENTS = 10
 _NATURAL_SEGMENT_TARGET_CHARS = 180
 _NATURAL_SHORT_SPLIT_MIN_CHARS = 45
 _NATURAL_SHORT_SPLIT_PERCENT = 55
+_ECHOED_HISTORY_LABEL = re.compile(
+    r"^\s*[\[\uff3b]\s*(?:主客户端|微信端|设备|B站自主|主动活动|主动消息|系统)"
+    r"\s*[\]\uff3d]\s*"
+)
+_JSON_ARRAY_PREFIX = re.compile(
+    r"^\[\s*(?:[\[\]{}\"'\d]|true\b|false\b|null\b)"
+)
+_STRUCTURAL_HISTORY_PREFIX = re.compile(
+    r"^[\[\uff3b]\s*(?:消息时间|会话时间边界|本条消息|来源|事实)"
+)
 _CONNECTIVE_PREFIXES = (
     "不过",
     "但是",
@@ -138,7 +148,8 @@ def validate_agent_delivery_segments(segments: tuple[str, ...]) -> None:
 
 def _validate_delivery_segment(segment: str) -> None:
     normalized = unicodedata.normalize("NFKC", segment)
-    if normalized.lstrip().startswith(("{", "[", "```")):
+    unstamped = strip_echoed_history_labels(normalized)
+    if _looks_like_protocol_prefix(unstamped):
         raise AgentDeliveryPlanError("Delivery contains protocol-like output")
     if _INTERNAL_CONTEXT_MARKER.search(normalized):
         raise AgentDeliveryPlanError("Delivery leaked internal time context")
@@ -148,6 +159,26 @@ def _validate_delivery_segment(segment: str) -> None:
         raise AgentDeliveryPlanError("Delivery contains an internal identifier")
     if _INTERNAL_CONTROL_MARKER.search(normalized):
         raise AgentDeliveryPlanError("Delivery leaked internal control context")
+
+
+def strip_echoed_history_labels(text: str) -> str:
+    """去掉模型复读的历史来源标签；当前渠道由服务端能力块声明。"""
+    cleaned = text
+    while True:
+        match = _ECHOED_HISTORY_LABEL.match(cleaned)
+        if match is None:
+            return cleaned
+        cleaned = cleaned[match.end():]
+
+
+def _looks_like_protocol_prefix(text: str) -> bool:
+    candidate = text.lstrip()
+    if candidate.startswith(("{", "```")):
+        return True
+    return (
+        _JSON_ARRAY_PREFIX.match(candidate) is not None
+        or _STRUCTURAL_HISTORY_PREFIX.match(candidate) is not None
+    )
 
 
 def build_natural_delivery_plan(
@@ -166,7 +197,7 @@ def build_natural_delivery_plan(
         clean = raw_text.strip()
         return AgentDeliveryPlan((clean,)) if clean else AgentDeliveryPlan(())
     if conversation_mode == "call":
-        clean = raw_text.strip()
+        clean = strip_echoed_history_labels(raw_text.strip()).strip()
         if not clean and not allow_empty:
             raise AgentDeliveryPlanError("Delivery output is empty")
         segments = (clean,) if clean else ()
@@ -177,14 +208,14 @@ def build_natural_delivery_plan(
     if sticker_placement not in _STICKER_PLACEMENTS:
         raise AgentDeliveryPlanError("sticker_placement has an invalid value")
 
-    clean = raw_text.strip()
+    clean = strip_echoed_history_labels(raw_text.strip()).strip()
     if not clean:
         if allow_empty:
             return AgentDeliveryPlan((), sticker_placement)
         raise AgentDeliveryPlanError("Natural delivery output is empty")
 
     normalized_clean = unicodedata.normalize("NFKC", clean)
-    if normalized_clean.startswith(("{", "[", "```")) or _DELIVERY_PROTOCOL_FIELD.search(
+    if _looks_like_protocol_prefix(normalized_clean) or _DELIVERY_PROTOCOL_FIELD.search(
         normalized_clean
     ):
         raise AgentDeliveryPlanError("Delivery contains protocol or JSON output")

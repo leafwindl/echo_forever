@@ -871,7 +871,7 @@ def _render_timestamped_history(
         )
         label = _history_source_label(row)
         if label:
-            rendered = f"[{label}] {rendered}"
+            rendered = f"来自{label}：{rendered}"
         messages.append(
             {
                 "role": str(row["role"]),

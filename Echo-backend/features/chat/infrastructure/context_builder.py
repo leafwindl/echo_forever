@@ -13,6 +13,10 @@ from shared.prompting.renderer import (
 
 from features.assistant_persona.public import get_assistant_persona
 from features.agent.domain.trust import UntrustedSource
+from features.chat.domain.channels import (
+    render_channel_capability_context,
+    resolve_channel_capability,
+)
 from features.chat.domain.dialogue_style import (
     should_pause_followup_questions,
     should_suppress_repeated_greeting,
@@ -382,8 +386,8 @@ async def build_chat_context(
     message_channel: str = "app_chat",
     images: tuple[str, ...] = (),
 ) -> ChatContext:
-    # 渠道标签已从正文移除；参数保留给调用方协议。
-    del message_channel
+    clean_channel = (message_channel or "app_chat").strip() or "app_chat"
+    channel_capability = resolve_channel_capability(clean_channel)
     is_call = conversation_mode == "call"
     clean_speaker_role = (speaker_role or "").strip().lower()
     unknown_speaker = clean_speaker_role in {"unknown", "known"}
@@ -571,6 +575,8 @@ async def build_chat_context(
         conversation_mode=conversation_mode,
         include_user_profile=conversation_mode != "proactive",
     )
+    channel_context = render_channel_capability_context(clean_channel)
+    messages.append({"role": "system", "content": channel_context})
     if unknown_speaker:
         messages.append(
             {
@@ -626,6 +632,9 @@ async def build_chat_context(
             conversation_mode=conversation_mode,
             include_user_profile=False,
         )
+        writer_base_messages.append(
+            {"role": "system", "content": channel_context}
+        )
         proactive_context_text = render_proactive_context(
             conversation_summary=summary_text,
             recent_user_messages=[
@@ -662,6 +671,7 @@ async def build_chat_context(
     return ChatContext(
         messages=messages,
         history_messages=history,
+        message_channel=channel_capability.channel,
         conversation_summary=summary_text,
         long_term_memories=long_term_memories,
         memory_retrieval_mode=memory_retrieval_mode,

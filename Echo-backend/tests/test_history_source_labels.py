@@ -83,7 +83,7 @@ class HistoryRenderTests(unittest.TestCase):
         rendered = _render_timestamped_history([_row()], "Asia/Shanghai")
 
         self.assertEqual(len(rendered), 1)
-        self.assertEqual(rendered[0]["content"], "[微信端] 你好")
+        self.assertEqual(rendered[0]["content"], "来自微信端：你好")
         self.assertEqual(rendered[0]["role"], "user")
 
     def test_render_keeps_autonomous_message_out_of_channels(self):
@@ -92,7 +92,7 @@ class HistoryRenderTests(unittest.TestCase):
             "Asia/Shanghai",
         )
 
-        self.assertTrue(rendered[0]["content"].startswith("[B站自主]"))
+        self.assertTrue(rendered[0]["content"].startswith("来自B站自主："))
 
     def test_render_without_any_source_leaves_content(self):
         row = _row()

@@ -128,10 +128,10 @@ class CrossChannelHistoryTests(unittest.TestCase):
         rendered, _ = _run_history(self._mixed_rows())
 
         contents = [message["content"] for message in rendered]
-        self.assertIn("[微信端] 微信里的研究问题", contents)
-        self.assertIn("[微信端] 微信里的回复", contents)
-        self.assertIn("[主客户端] APP 里的追问", contents)
-        self.assertIn("[B站自主] B 站刷到的视频", contents)
+        self.assertIn("来自微信端：微信里的研究问题", contents)
+        self.assertIn("来自微信端：微信里的回复", contents)
+        self.assertIn("来自主客户端：APP 里的追问", contents)
+        self.assertIn("来自B站自主：B 站刷到的视频", contents)
 
     def test_autonomous_message_is_not_attributed_to_app(self):
         rendered, _ = _run_history(self._mixed_rows())

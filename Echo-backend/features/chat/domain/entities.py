@@ -52,6 +52,7 @@ class ChatTurnStatus(StrEnum):
 class ChatContext:
     messages: list[dict[str, str]]
     history_messages: list[dict[str, str]]
+    message_channel: str = CHAT_CHANNEL_APP
     conversation_summary: str = ""
     long_term_memories: list[dict[str, object]] = field(default_factory=list)
     memory_retrieval_mode: str = "none"
