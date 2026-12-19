@@ -198,14 +198,36 @@ class PostgresAuthRepository(AuthRepository):
         if user is None:
             user_id = _phone_user_id(phone)
             cursor.execute(
-                """
-                INSERT INTO users (user_id, phone, phone_verified_at)
-                VALUES (%s, %s, NOW())
-                RETURNING user_id, status
-                """,
-                (user_id, phone),
+                "SELECT user_id, status FROM users WHERE user_id = %s FOR UPDATE",
+                (user_id,),
             )
-            user = cursor.fetchone()
+            existing_placeholder = cursor.fetchone()
+            if existing_placeholder is None:
+                cursor.execute(
+                    """
+                    INSERT INTO users (user_id, phone, phone_verified_at)
+                    VALUES (%s, %s, NOW())
+                    RETURNING user_id, status
+                    """,
+                    (user_id, phone),
+                )
+                user = cursor.fetchone()
+            else:
+                # Other user-owned endpoints may create a placeholder identity
+                # without a phone. Bind it to the verified phone instead of
+                # inserting the same deterministic user_id again.
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET phone = %s,
+                        phone_verified_at = COALESCE(phone_verified_at, NOW()),
+                        updated_at = NOW()
+                    WHERE user_id = %s
+                    RETURNING user_id, status
+                    """,
+                    (phone, user_id),
+                )
+                user = cursor.fetchone()
             cursor.execute(
                 """
                 INSERT INTO user_personas (
