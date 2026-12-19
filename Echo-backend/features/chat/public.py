@@ -16,6 +16,7 @@ from features.chat.domain.entities import (
     CHAT_CHANNEL_DEVICE,
     CHAT_CHANNEL_WECHAT,
     CHAT_VISIBILITY_MAIN,
+    ChatChannelForbiddenError,
     ChatContextClearResult,
     ChatHistoryPage,
     ChatMessageAcceptance,
@@ -24,6 +25,7 @@ from features.chat.domain.entities import (
     ChatTurnResult,
     ChatValidationError,
     ExternalAssistantDelivery,
+    InboundEventConflictError,
 )
 from features.chat.domain.delivery import UnknownDeliveryReport
 from features.chat.domain.inbound_images import (
@@ -159,8 +161,9 @@ def get_chat_message_detail(
     stable_message_id: str,
     *,
     channel: str = CHAT_CHANNEL_APP,
+    allowed_channels: tuple[str, ...] | frozenset[str] | None = None,
 ) -> dict[str, object] | None:
-    """当前登录账号回查自己某频道的消息详情（含图片内容，受频道约束）。"""
+    """当前登录账号回查自己某频道的消息详情（含图片内容，受服务端频道范围约束）。"""
     clean_user_id = user_id.strip()
     clean_message_id = stable_message_id.strip()
     clean_channel = channel.strip() or CHAT_CHANNEL_APP
@@ -172,6 +175,15 @@ def get_chat_message_detail(
         CHAT_CHANNEL_DEVICE,
     }:
         raise ChatValidationError("unsupported message channel")
+    scope = (
+        frozenset({CHAT_CHANNEL_APP})
+        if allowed_channels is None
+        else frozenset(item.strip() for item in allowed_channels if item.strip())
+    )
+    if clean_channel not in scope:
+        raise ChatChannelForbiddenError(
+            "message channel is not authorized for the current session"
+        )
     if not clean_message_id:
         return None
     return get_chat_message_detail_for_channel(
@@ -536,6 +548,7 @@ async def deliver_external_assistant_message(
 
 __all__ = [
     "CHAT_CHANNEL_WECHAT",
+    "ChatChannelForbiddenError",
     "ChatContextClearResult",
     "ChatHistoryPage",
     "ChatMessageAcceptance",
@@ -546,6 +559,7 @@ __all__ = [
     "DeliveryItem",
     "DeliveryReaperRun",
     "ExternalAssistantDelivery",
+    "InboundEventConflictError",
     "UnknownDeliveryReport",
     "build_chat_delivery_items",
     "compose_reply_text",

@@ -259,6 +259,79 @@ class InboundMessageIdempotencyTests(unittest.TestCase):
                     client_message_id="event-3",
                 )
 
+    def test_existing_channel_event_requires_same_attachments(self):
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock
+
+        from features.agent.domain.entities import ContentPart
+        from features.chat.domain.entities import InboundEventConflictError
+
+        conn = MagicMock()
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {
+            "id": 41,
+            "message_id": "msg_41",
+            "conversation_id": "conv-a",
+            "role": "user",
+            "content": "看图",
+            "message_type": "text",
+        }
+        conn.cursor.return_value.__enter__.return_value = cursor
+
+        @contextmanager
+        def fake_transaction():
+            yield conn
+
+        stored_attachment = {
+            "type": "image",
+            "resource_id": "",
+            "position": 0,
+            "metadata": {"url": "data:image/png;base64,AAAA"},
+        }
+        with (
+            patch.object(postgres_repositories, "transaction", new=fake_transaction),
+            patch.object(
+                postgres_repositories,
+                "_load_message_attachments",
+                return_value={"msg_41": (stored_attachment,)},
+            ),
+        ):
+            same = postgres_repositories.add_inbound_message(
+                user_id="user-a",
+                conversation_id="conv-a",
+                message="看图",
+                content_parts=(
+                    ContentPart(type="image", url="data:image/png;base64,AAAA"),
+                ),
+                conversation_channel="wechat",
+                client_message_id="event-4",
+            )
+            self.assertEqual(same, (41, "conv-a", False))
+            with self.assertRaises(InboundEventConflictError) as raised:
+                postgres_repositories.add_inbound_message(
+                    user_id="user-a",
+                    conversation_id="conv-a",
+                    message="看图",
+                    content_parts=(
+                        ContentPart(type="image", url="data:image/gif;base64,BBBB"),
+                    ),
+                    conversation_channel="wechat",
+                    client_message_id="event-4",
+                )
+            self.assertIn("attachments", str(raised.exception))
+            with self.assertRaises(InboundEventConflictError):
+                postgres_repositories.add_inbound_message(
+                    user_id="user-a",
+                    conversation_id="conv-a",
+                    message="看图",
+                    message_type="image",
+                    content_parts=(
+                        ContentPart(type="image", url="data:image/png;base64,AAAA"),
+                    ),
+                    conversation_channel="wechat",
+                    client_message_id="event-4",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

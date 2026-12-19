@@ -2,7 +2,7 @@
 import inspect
 import sys
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, create_autospec, patch
@@ -16,7 +16,10 @@ from features.agent.infrastructure.tools.schedule_tools import register_schedule
 from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.entities import PreparedChatReply
 from features.proactive_chat.application.worker import ProcessProactiveChatJobs
-from features.proactive_chat.domain.entities import ProactiveChatJob
+from features.proactive_chat.domain.entities import (
+    ProactiveChatJob,
+    ProactiveChatPreferences,
+)
 
 
 class FakeScheduleRepository:
@@ -562,6 +565,7 @@ class _GoalRepository:
         self.goal_reports: list[tuple[str, str]] = []
         self.goal_suppressed: list[tuple[str, str]] = []
         self.goal_failures: list[tuple[str, str]] = []
+        self.deferred: list[tuple[str, str]] = []
         self.messages = [
             {
                 "message_id": "msg_goal",
@@ -611,12 +615,13 @@ class _GoalRepository:
         self,
         job,
         *,
+        goal_id=None,
         result_status="success",
         result_summary="",
     ):
         if not self.goal_settle_accepted:
             return False
-        self.goal_reports.append((job.goal_id, result_status))
+        self.goal_reports.append((goal_id or job.goal_id, result_status))
         return True
 
     def fail_goal_job(self, job, *, goal_id, error_code, result_summary=""):
@@ -632,6 +637,10 @@ class _GoalRepository:
     def suppress_job(self, job_id, reason, lease_generation=None):
         self.suppressed.append((job_id, reason))
         return self.suppress_accepted
+
+    def defer_job_to(self, job_id, defer_until, reason, lease_generation=None):
+        self.deferred.append((job_id, reason))
+        return True
 
     def fail_job(self, job, error_code):
         self.failed.append((job.job_id, error_code))
@@ -757,6 +766,86 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
         repository.complete_goal_job.assert_called_once()
         wechat.assert_not_awaited()
         history.assert_not_awaited()
+
+    async def test_executed_action_seals_result_instead_of_deferring_quiet_goal(self):
+        repository = _GoalRepository(job=_goal_job(goal_id="goal_action"))
+        repository.goal.action_intent = "查天气"
+        repository.goal_reports.clear()
+        initial = SimpleNamespace(
+            enabled=True,
+            pause_indefinite=False,
+            paused_until=None,
+        )
+        quiet = ProactiveChatPreferences(
+            user_id="user_a",
+            enabled=True,
+            allow_echo_scheduling=True,
+            allow_spontaneous_chat=True,
+            timezone="UTC",
+            quiet_start=time(0, 0),
+            quiet_end=time(23, 59, 59, 999999),
+            explicit_reminder_quiet_policy="honor",
+            notification_preview=False,
+        )
+        repository.load_job_context = Mock(
+            side_effect=[
+                (initial, None, "conversation_a"),
+                (quiet, None, "conversation_a"),
+            ]
+        )
+        reply_generator = _signature_generator(
+            PreparedChatReply(reply="x", reply_segments=("x",))
+        )
+        worker = _worker(repository, reply_generator)
+        worker._execute_goal_actions = AsyncMock(
+            return_value=(("今天晴朗",), "success", "")
+        )
+
+        processed = await worker.run_once()
+
+        self.assertTrue(processed)
+        worker._execute_goal_actions.assert_awaited_once()
+        self.assertEqual(repository.goal_reports, [("goal_action", "success")])
+        self.assertEqual(repository.goal_suppressed, [])
+        self.assertEqual(repository.deferred, [])
+        self.assertFalse(repository.persisted)
+        repository.load_job_context.assert_called()
+
+    async def test_executed_action_is_not_rescheduled_when_proactive_disabled_later(self):
+        repository = _GoalRepository(job=_goal_job(goal_id="goal_action_disabled"))
+        repository.goal.action_intent = "查天气"
+        initial = SimpleNamespace(
+            enabled=True,
+            pause_indefinite=False,
+            paused_until=None,
+        )
+        disabled = SimpleNamespace(
+            enabled=False,
+            pause_indefinite=False,
+            paused_until=None,
+        )
+        repository.load_job_context = Mock(
+            side_effect=[
+                (initial, None, "conversation_a"),
+                (disabled, None, "conversation_a"),
+            ]
+        )
+        reply_generator = _signature_generator(
+            PreparedChatReply(reply="x", reply_segments=("x",))
+        )
+        worker = _worker(repository, reply_generator)
+        worker._execute_goal_actions = AsyncMock(
+            return_value=(("今天晴朗",), "success", "")
+        )
+
+        processed = await worker.run_once()
+
+        self.assertTrue(processed)
+        worker._execute_goal_actions.assert_awaited_once()
+        self.assertEqual(repository.goal_reports, [("goal_action_disabled", "success")])
+        self.assertEqual(repository.goal_suppressed, [])
+        self.assertEqual(repository.deferred, [])
+        self.assertFalse(repository.persisted)
 
 
 if __name__ == "__main__":

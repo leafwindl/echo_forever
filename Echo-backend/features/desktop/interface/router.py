@@ -204,7 +204,27 @@ async def wechat_event(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="chat and content are required",
         )
-    local_id = int(payload.get("local_id") or 0)
+    raw_local_id = payload.get("local_id")
+    if raw_local_id is None or raw_local_id == "":
+        local_id = 0
+    elif isinstance(raw_local_id, bool):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="local_id must be an integer",
+        )
+    else:
+        try:
+            local_id = int(raw_local_id)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="local_id must be an integer",
+            ) from exc
+        if local_id < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="local_id must be non-negative",
+            )
     raw_images = payload.get("images") or []
     if not isinstance(raw_images, (list, tuple)):
         raise HTTPException(
@@ -213,12 +233,26 @@ async def wechat_event(
         )
     source_created_at: datetime | None = None
     raw_created_at = payload.get("created_at")
-    if raw_created_at:
+    if raw_created_at not in (None, ""):
+        if not isinstance(raw_created_at, str):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="created_at must be an ISO-8601 string",
+            )
         try:
-            source_created_at = datetime.fromisoformat(str(raw_created_at))
-        except ValueError:
-            source_created_at = None
+            source_created_at = datetime.fromisoformat(raw_created_at)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="created_at must be an ISO-8601 string",
+            ) from exc
+    if local_id == 0 and source_created_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="local_id or created_at is required for wechat events",
+        )
     from features.chat.public import (
+        InboundEventConflictError,
         InvalidInboundImageError,
         normalize_inbound_images,
     )
@@ -269,6 +303,12 @@ async def wechat_event(
             images=clean_images,
             source_created_at=source_created_at,
         )
+    except InboundEventConflictError as exc:
+        logger.warning("wechat inbound event conflict local_id=%s", local_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:  # noqa: BLE001
         logger.warning("wechat inbound persistence failed local_id=%s", local_id, exc_info=True)
         raise HTTPException(

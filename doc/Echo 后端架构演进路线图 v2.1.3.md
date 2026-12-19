@@ -300,7 +300,9 @@ E（Gateway）依赖 A-1、A-2、B4；E 可与 C 并行，不阻塞 D 之前的�
 - **正确性独立审查（2026-12-19，基于 `b48a8e0`）**：A8 PASS；A5（P1-A5-01 生成后旧偏好、Echo 自建日程语义）与 A7（P1-A7-01 确认早于落库/事件重试、P1-A7-02 业务入口无法回查原图）BLOCKED；详见 `CODEX_REVIEW_A_PHASE_2_CORRECTNESS.md`。
 - **P1 修复（2026-12-19，待 Codex 定点复验）**：A5 在生成后副作用边界重读最新偏好/任务归属，Echo 自建日程受 `allow_spontaneous_chat` 约束；A7 微信入站先携渠道事件幂等键同步落库后返回 202，生成时只追加 assistant 回复，并新增 `GET /chat/messages/{message_id}?channel=app_chat` 受权图片详情查询，保留列表摘要。
 - **修复后验证**：A5/A7 定向与仓储测试 **42 passed**；受影响 Agent/Chat/Proactive 10 文件回归 **203 passed, 3 skipped, 14 subtests passed**；最终全量后端 **944 passed, 153 skipped, 0 failed, 2 warnings, 238 subtests passed**（首轮曾出现 4 个本机真实 AppContainer 环境失败，未跳过或弱化，最终复跑全部通过）；架构检查与 `git diff --check` 通过。详见 [A_PHASE_2_CORRECTNESS_REPORT.md](A_PHASE_2_CORRECTNESS_REPORT.md) 第八节。
-- **状态**：A-2 初审 A8 PASS、A5/A7 三个 P1 已本地修复，**等待 Codex 定点复验，尚未 Push**；复验 PASS 前 A-2 与阶段 B 仍阻断，不宣称验收通过或正式进入阶段 B。S3/S4 安全门槛状态不变。
+- **8ba8fd8 定点复验 P1 收口（2026-12-19，待 Codex 复验）**：① 已执行的动作 Goal 在静默/偏好关闭时直接封存结果并跳过通知，不再重排后重复执行；② 微信入站要求可靠事件标识（`local_id` 或合法 `created_at`），同键不同附件/类型明确 409，缺标识 400；③ 详情路由在响应边界转换领域附件 DTO，并用真实仓储→HTTP 200 集成测试验证；④ `CurrentUser` 带服务端确认的 `readable_channels`（默认仅 `app_chat`），跨渠道详情未授权返回 403，客户端查询不能扩大范围。详见 `A_PHASE_2_CORRECTNESS_REPORT.md` 第九节。
+- **本轮验证**：5 文件定向 **69 passed**；受影响 11 文件（含隔离 PostgreSQL）**155 passed**；全量后端配置隔离数据库 **1093 passed, 8 skipped, 4 failed**，4 failed 为既有环境受限的真实 AppContainer 用例（`CreateProcessW(AppContainer) failed: 5`，未改相关代码、未弱化），8 skipped 为 `test_speaker_lab.py` isolated lab DB only；架构检查与 `git diff --check` 通过。
+- **状态**：A8 保持 PASS；A-2 四个定点 P1 已本地修复，**等待 Codex 独立复验，尚未 Push**；复验 PASS 前 A-2 与阶段 B 仍阻断，不宣称验收通过或正式进入阶段 B。S3/S4 安全门槛状态不变。
 
 ### A-3 安全门槛（P0，S1–S4）
 
@@ -451,7 +453,7 @@ E（Gateway）依赖 A-1、A-2、B4；E 可与 C 并行，不阻塞 D 之前的�
 ## 二、阶段 B：契约与边界收敛
 
 **前置（v2.1.1 修正）**：A-1 + A-2 完成（**不要求 A-3**）。
-截至 2026-12-19：A-1 已通过独立审查；A-2 正确性审查 A8 PASS、A5/A7 三个 P1 已在本地修复并待 Codex 定点复验；A-2 复验 PASS 前阶段 B 仍阻断，不提前开始 B。
+截至 2026-12-19：A-1 已通过独立审查；A-2 正确性审查 A8 PASS，初审与 `8ba8fd8` 定点复验指出的 P1 均已在本地修复并待 Codex 独立复验；A-2 复验 PASS 前阶段 B 仍阻断，不提前开始 B。
 
 与 v2.0 计划基本一致，但增加"不对所有跨 feature 协作强制 Adapter"的修正。
 

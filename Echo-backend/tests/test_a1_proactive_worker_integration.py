@@ -292,6 +292,52 @@ class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._row("job_action")["attempt"], 1)
         self.assertEqual(self._messages(), 0)
 
+    async def test_action_goal_quiet_after_execution_skips_notification_without_retry(self):
+        self._insert_goal("goal_action_quiet", action_intent="selfie")
+        self._insert_job("job_action_quiet", goal_id="goal_action_quiet")
+        execute = AsyncMock(return_value=(("拍好了",), "success", ""))
+
+        async def execute_then_enter_quiet(*_args, **_kwargs):
+            with psycopg.connect(self.url) as conn:
+                conn.execute(
+                    """
+                    UPDATE proactive_chat_preferences
+                    SET quiet_start = '00:00', quiet_end = '23:59:59'
+                    WHERE user_id = %s
+                    """,
+                    (self.user_id,),
+                )
+            return await execute()
+
+        self.worker._execute_goal_actions = AsyncMock(
+            side_effect=execute_then_enter_quiet
+        )
+        with (
+            mock.patch(
+                "features.desktop.public.send_wechat_message",
+                new=AsyncMock(return_value=True),
+            ) as wechat,
+            mock.patch(
+                "features.chat.public.deliver_external_assistant_message",
+                new=AsyncMock(return_value=True),
+            ) as history,
+        ):
+            processed = await self.worker.run_once()
+
+        self.assertTrue(processed)
+        self.assertEqual(execute.await_count, 1)
+        self.assertEqual(self._row("job_action_quiet")["status"], "succeeded")
+        self.assertEqual(self._goal_status("goal_action_quiet"), "reported")
+        self.assertEqual(self._messages(), 0)
+        wechat.assert_not_awaited()
+        history.assert_not_awaited()
+
+        # 后续轮询不得再次领取已执行的 Goal。
+        await self.worker.run_once()
+        self.assertEqual(execute.await_count, 1)
+        self.assertEqual(self._row("job_action_quiet")["attempt"], 1)
+        self.assertEqual(self._messages(), 0)
+
     # ---------- 旧 Worker 归属失效 ----------
 
     async def _old_worker_scenarios(self) -> tuple[object, object]:

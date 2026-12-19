@@ -157,3 +157,39 @@
 - 首轮全量运行曾出现 4 个本机真实 AppContainer 集成环境失败（`test_host_isolation.py` 3 个文件 Worker 用例、`test_host_isolation_ops.py` 1 个命令用例；`CreateProcessW(AppContainer) failed: 5` 或 raw worker 访问临时路径被拒），未跳过或弱化；最终全量复跑这 4 项通过，结果为 **944 passed, 0 failed, 153 skipped**。153 skip 包含未配置数据库 URL（`ECHO_A1_TEST_DATABASE_URL` 110、`ECHO_A4_TEST_DATABASE_URL` 35、其他 1）及 `test_speaker_lab.py` 8 项（仅隔离实验库）。
 - 真实 PostgreSQL 隔离写入/回查测试因未配置数据库 URL 跳过（`ECHO_A1_TEST_DATABASE_URL` 等），本轮只证到内存/替身仓储和架构/接口单测；真实微信桥设备/客户端真机原图展示仍为 **NOT VERIFIED**，保留在 Follow-up。
 - 结论：**三个 P1 已 IMPLEMENTED / TESTED（本地定向、受影响回归、最终全量 0 failed）；A-2 与阶段 B 仍等待 Codex 定点复验，S3/S4 与阶段 C 状态不变，不 Push。**
+
+## 九、8ba8fd8 定点复验阻断项修复（2026-12-19）
+
+独立复验报告 `CODEX_REVIEW_A_PHASE_2_8ba8fd8.md` 结论为 A8 PASS、A-2 BLOCKED，指出 4 个 P1。本轮只收口这 4 项并保留既有未提交文档；不修改已通过验收的 A4/A1/A8，不 Push。
+
+### P1-A5-01：已执行动作的 Goal 因静默延期再次执行
+
+- `Echo-backend/features/proactive_chat/application/worker.py`：动作返回 `success`/`partial` 后标记 `action_executed`；动作后最新偏好为 `suppress` 或 `defer` 时调用 `_finish_executed_action()`，直接 `complete_goal_job()` 封存执行结果并跳过通知，不再 `defer_job_to()` 重排整项 Goal。尚未执行动作的 Goal 仍按原逻辑静默/延期；常规非静默动作路径保持原行为。未提前终结 running job，避免破坏 `persist_delivery` 的 Fencing 状态前置条件。
+- 回归：`test_proactive_chat_feature.py` 新增静默/后续关闭偏好下动作只执行一次且无延期/抑制/外发；`test_a1_proactive_worker_integration.py` 新增真实 Worker + 即时仓储回归，验证动作成功后进入静默：任务终结、通知跳过、外部投递零调用、下一轮不重复执行。
+
+### P1-A7-01：无可靠事件标识导致不同图片被当作重试吞掉
+
+- `Echo-backend/features/desktop/interface/router.py`：`local_id` 必须是整数（拒绝 bool/非整数/负数，缺省 0）；`created_at` 非空必须是合法 ISO-8601 字符串，否则 400；`local_id == 0` 且无 `created_at` 时返回 400，不再把不同无标识图片归并；事件幂等冲突返回 409。
+- `Echo-backend/features/chat/infrastructure/postgres_repositories.py`：`add_inbound_message()` 重放已有 `(user_id, client_message_id)` 时除 role、正文、类型外比对附件（规范图片 URL 等）；同键不同附件抛 `InboundEventConflictError`，微信路由映射 409；相同附件重试继续返回原记录 `created=False`。新增 `InboundEventConflictError` 并从 `chat/public.py` 导出。
+- 回归：`test_a7_wechat_images.py` 覆盖缺失/非法事件标识 400 且不派发、同事件不同附件 409；`test_chat_postgres_repository.py` 覆盖附件/类型冲突；`test_a7_chat_detail_integration.py` 用真实 PostgreSQL 验证同键同附件幂等、不同附件冲突。
+
+### P1-A7-02a / P1-A7-02b：详情 500 与跨渠道读取授权
+
+- `Echo-backend/features/chat/interface/router.py`：新增 `_detail_message_response()`，在响应边界将仓储返回的领域 `ContentPart`/`SourceReference`（或字典）转换为 `ChatDetailContentPart`/`ChatSource`，再构造 `ChatMessageDetailResponse`，不再把 dataclass 直接交给 Pydantic。
+- `Echo-backend/shared/interface/dependencies.py`、`Echo-backend/features/chat/domain/entities.py`、`Echo-backend/features/chat/public.py`：`CurrentUser` 带服务端确认的 `readable_channels`，Bearer 默认只授权 `app_chat`；`get_chat_message_detail()` 在查询序列化前校验请求频道位于授权范围，否则抛 `ChatChannelForbiddenError`；路由映射 403。客户端 `channel` 仅用于筛选获准范围，不能扩大权限；跨账号仍 404。
+- 回归：`test_a7_wechat_images.py` 更新详情路由单测，覆盖真实 dataclass DTO 转换、默认 APP 会话读微信 403、显式授权双频道 200、跨账号 404；新增 `test_a7_chat_detail_integration.py`，用隔离真实 PostgreSQL、本地临时签名密钥、真实 Bearer 解析与 FastAPI 路由验证：APP Bearer 回查自己的 APP 图片详情 HTTP 200、同一 Bearer 回查微信 403、未认证 401、服务端显式授予双频道后微信图片 200（此时使用 `CurrentUser` 依赖覆盖模拟服务端授权）、跨账号 404。
+
+### 验证与本轮结论
+
+| 检查 | 结果 |
+| --- | --- |
+| 本轮修改的 5 文件定向回归（偏好/Worker/微信/仓储/历史） | **69 passed, 1 warning** |
+| 受影响 11 文件（含真实 PostgreSQL、A1 Fencing、A7 真实详情） | **155 passed, 2 warnings in 174.46s** |
+| 全量后端（配置隔离 `ECHO_A1_TEST_DATABASE_URL` 与 `ECHO_A4_TEST_DATABASE_URL`） | **1093 passed, 8 skipped, 4 failed, 43 warnings in 291.29s** |
+| `python -B scripts/check_architecture.py` | **Architecture check passed** |
+| `git diff --check` | 通过（仅既有 LF/CRLF 提示） |
+
+- 全量 4 failed 均为既有真实 Windows AppContainer 集成测试，受当前环境 `CreateProcessW(AppContainer) failed: 5` / 无法创建 AppContainer 配置文件限制；单独复跑 `test_host_isolation.py` + `test_host_isolation_ops.py` 为 **41 passed, 4 failed**，失败用例名称与第八节列出的 4 项一致，本轮未改动 `host_isolation` 代码，不跳过、不弱化，保留为环境受限项（F17）。
+- 8 skipped 均为 `test_speaker_lab.py` 的 isolated lab DB only；本轮真实 PostgreSQL 临时库覆盖的 145 项原跳过测试已实际运行通过（对比未配置 DB 的 153 skipped）。
+- 新增集成测试在补充真实 Bearer（APP 200 / 微信 403 / 未认证 401）与显式双频道授权断言后单独复跑 **2 passed, 2 warnings**；全量运行发生在这项测试代码微调之前，期间产品代码未再改动；临时隔离数据库已清理。
+- 真实微信桥、真机客户端展示与真实模型采样仍为 **NOT VERIFIED**，保留 F13/F14/F15/F16；无新增阻断项。结论：4 个复验 P1 已 IMPLEMENTED / TESTED，等待 Codex 基于本修复独立复验；A-2 与阶段 B 在 PASS 前仍不计通过，S3/S4 与阶段 C 状态不变，不 Push。

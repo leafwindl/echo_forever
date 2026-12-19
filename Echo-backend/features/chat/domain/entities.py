@@ -23,6 +23,14 @@ class ChatValidationError(ValueError):
     """Raised when a chat use case receives invalid input."""
 
 
+class ChatChannelForbiddenError(ChatValidationError):
+    """Raised when the caller asks for a channel outside its server-side scope."""
+
+
+class InboundEventConflictError(ValueError):
+    """Raised when one inbound event id is reused for different content."""
+
+
 class ChatRequestInProgressError(RuntimeError):
     """Raised when the same user already has a chat request in progress."""
 

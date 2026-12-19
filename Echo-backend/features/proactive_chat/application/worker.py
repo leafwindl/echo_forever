@@ -441,6 +441,7 @@ class ProcessProactiveChatJobs:
 
             has_action = bool(goal.action_intent.strip())
             pure_action = has_action
+            action_executed = False
             if has_action:
                 segments, result_status, result_summary = await self._execute_goal_actions(
                     goal,
@@ -449,6 +450,8 @@ class ProcessProactiveChatJobs:
                     run_id=run_id,
                     claim_attempt=job.lease_generation,
                 )
+                # 动作成功或部分成功说明副作用已经发生，后续门禁不能重排整项 Goal。
+                action_executed = result_status in {"success", "partial"}
             else:
                 prepared = await self.reply_generator.prepare(
                     user_id=job.user_id,
@@ -489,9 +492,25 @@ class ProcessProactiveChatJobs:
                 now=datetime.now(UTC),
             )
             if latest_decision.outcome == "suppress":
+                if action_executed:
+                    return self._finish_executed_action(
+                        job,
+                        goal,
+                        result_status,
+                        result_summary,
+                        latest_decision.reason,
+                    )
                 self._settle_goal_suppressed(job, goal, latest_decision.reason)
                 return True
             if latest_decision.outcome == "defer" and latest_decision.defer_until is not None:
+                if action_executed:
+                    return self._finish_executed_action(
+                        job,
+                        goal,
+                        result_status,
+                        result_summary,
+                        latest_decision.reason,
+                    )
                 self.repository.defer_job_to(
                     job.job_id,
                     latest_decision.defer_until,
@@ -723,6 +742,38 @@ class ProcessProactiveChatJobs:
                 "部分动作失败：" + ",".join(failed_tools),
             )
         return tuple(guarded_segments), "success", ""
+
+    def _finish_executed_action(
+        self,
+        job,
+        goal,
+        result_status: str,
+        result_summary: str,
+        reason: str,
+    ) -> bool:
+        """动作已经执行：封存结果并跳过本次通知，禁止重排后重复执行。"""
+        if not self.repository.complete_goal_job(
+            job,
+            goal_id=goal.goal_id,
+            result_status=result_status,
+            result_summary=result_summary,
+        ):
+            logger.warning(
+                "Proactive executed goal report rejected, skip notification "
+                "job_id=%s goal_id=%s",
+                job.job_id,
+                goal.goal_id,
+            )
+            return True
+        logger.info(
+            "Proactive action already executed; skip notification "
+            "job_id=%s goal_id=%s status=%s reason=%s",
+            job.job_id,
+            goal.goal_id,
+            result_status,
+            reason,
+        )
+        return True
 
     def _settle_goal_suppressed(
         self, job, goal, reason: str, result_summary: str = ""

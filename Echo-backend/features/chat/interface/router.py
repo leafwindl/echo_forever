@@ -19,6 +19,7 @@ from features.agent.public import (
     get_default_confirmation_service,
 )
 from features.chat.domain.entities import (
+    ChatChannelForbiddenError,
     ChatHistoryMessage,
     ChatQueueFullError,
     ChatValidationError,
@@ -30,6 +31,7 @@ from features.chat.interface.schemas import (
     ChatAcceptedTurnResponse,
     ChatConfirmationResponse,
     ChatContentPart,
+    ChatDetailContentPart,
     ChatMessageDetailResponse,
     ChatHistoryMessageResponse,
     ChatHistoryResponse,
@@ -92,6 +94,54 @@ def _history_message_payload(item: ChatHistoryMessage) -> dict[str, object]:
     return _history_message_response(item).model_dump(mode="json")
 
 
+def _detail_message_response(detail: dict[str, object]) -> ChatMessageDetailResponse:
+    """把仓储域对象转换成 APP 详情 DTO，避免把 dataclass 直接交给响应模型。"""
+
+    def content_part(part: object) -> ChatDetailContentPart:
+        if isinstance(part, dict):
+            return ChatDetailContentPart(
+                type=part.get("type", "text"),
+                text=str(part.get("text") or ""),
+                sticker_id=str(part.get("sticker_id") or ""),
+                url=str(part.get("url") or ""),
+            )
+        return ChatDetailContentPart(
+            type=getattr(part, "type", "text"),
+            text=str(getattr(part, "text", "") or ""),
+            sticker_id=str(getattr(part, "sticker_id", "") or ""),
+            url=str(getattr(part, "url", "") or ""),
+        )
+
+    def source_item(source: object) -> ChatSource:
+        if isinstance(source, dict):
+            return ChatSource(
+                title=str(source.get("title") or ""),
+                url=str(source.get("url") or ""),
+                snippet=str(source.get("snippet") or ""),
+                published_at=source.get("published_at"),
+            )
+        return ChatSource(
+            title=str(getattr(source, "title", "") or ""),
+            url=str(getattr(source, "url", "") or ""),
+            snippet=str(getattr(source, "snippet", "") or ""),
+            published_at=getattr(source, "published_at", None),
+        )
+
+    return ChatMessageDetailResponse(
+        message_id=str(detail.get("message_id") or ""),
+        role=detail.get("role", "assistant"),
+        message_type=str(detail.get("message_type") or "text"),
+        content=str(detail.get("content") or ""),
+        content_parts=[
+            content_part(part) for part in (detail.get("content_parts") or [])
+        ],
+        sources=[source_item(source) for source in (detail.get("sources") or [])],
+        conversation_channel=detail.get("conversation_channel"),
+        producer=str(detail.get("producer") or ""),
+        created_at=detail["created_at"],
+    )
+
+
 def _encode_sse(event: ChatEvent) -> str:
     payload = json.dumps(event.data, ensure_ascii=False, separators=(",", ":"))
     return f"event: {event.event}\ndata: {payload}\n\n"
@@ -133,7 +183,13 @@ def chat_message_detail(
             current_user.user_id,
             stable_message_id,
             channel=channel,
+            allowed_channels=current_user.readable_channels,
         )
+    except ChatChannelForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except ChatValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -144,7 +200,7 @@ def chat_message_detail(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="message not found",
         )
-    return ChatMessageDetailResponse(**detail)
+    return _detail_message_response(detail)
 
 
 @router.post(

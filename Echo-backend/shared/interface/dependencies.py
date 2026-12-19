@@ -10,6 +10,8 @@ from shared.security import TokenError, TokenService, parse_verification_keys
 @dataclass(frozen=True)
 class CurrentUser:
     user_id: str
+    # 服务端由认证会话确定的频道范围；客户端查询参数只能在其中筛选，不能扩大它。
+    readable_channels: tuple[str, ...] = ("app_chat",)
 
 
 def _clean_user_id(value: object) -> str:
@@ -44,7 +46,7 @@ def resolve_current_user_from_token(authorization: str | None) -> CurrentUser | 
         user_id = _token_service().verify_token(token)
     except TokenError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-    return CurrentUser(user_id=user_id)
+    return CurrentUser(user_id=user_id, readable_channels=("app_chat",))
 
 
 async def get_current_user(

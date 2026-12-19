@@ -14,6 +14,7 @@ from features.chat.domain.entities import (
     CHAT_VISIBILITY_MAIN,
     ChatHistoryMessage,
     ExternalAssistantDelivery,
+    InboundEventConflictError,
 )
 from features.chat.domain.inbound_images import (
     image_attachment_metadata,
@@ -526,7 +527,7 @@ def add_inbound_message(
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id, conversation_id, role, content
+                SELECT id, message_id, conversation_id, role, content, message_type
                 FROM chat_messages
                 WHERE user_id = %s AND client_message_id = %s
                 LIMIT 1
@@ -535,10 +536,33 @@ def add_inbound_message(
             )
             return cursor.fetchone()
 
-    def existing_result(row) -> tuple[int, str, bool]:
+    def existing_result(conn, row) -> tuple[int, str, bool]:
         if str(row["role"]) != "user" or str(row["content"]) != message:
-            raise ValueError(
+            raise InboundEventConflictError(
                 "client_message_id cannot be reused with different chat content"
+            )
+        row_get = getattr(row, "get", None)
+        stored_type = row_get("message_type") if callable(row_get) else None
+        if stored_type is not None and str(stored_type) != message_type:
+            raise InboundEventConflictError(
+                "client_message_id cannot be reused with different message type"
+            )
+        expected_parts = tuple(
+            part
+            for part in content_parts
+            if (part.type == "image" and part.url)
+            or (part.type == "sticker" and part.sticker_id)
+        )
+        stable_message_id = row_get("message_id") if callable(row_get) else None
+        if stable_message_id:
+            attachments = _load_message_attachments(
+                conn, user_id, [str(stable_message_id)]
+            ).get(str(stable_message_id), ())
+        else:
+            attachments = ()
+        if _history_content_parts(attachments, include_images=True) != expected_parts:
+            raise InboundEventConflictError(
+                "client_message_id cannot be reused with different attachments"
             )
         return int(row["id"]), str(row["conversation_id"]), False
 
@@ -546,7 +570,7 @@ def add_inbound_message(
         with transaction() as conn:
             existing = existing_row(conn)
             if existing is not None:
-                return existing_result(existing)
+                return existing_result(conn, existing)
             message_id, stable_message_id = _add_message_record(
                 user_id=user_id,
                 role="user",
@@ -575,9 +599,9 @@ def add_inbound_message(
             raise
         with get_connection() as conn:
             existing = existing_row(conn)
-        if existing is None:
-            raise
-        return existing_result(existing)
+            if existing is None:
+                raise
+            return existing_result(conn, existing)
 
 
 def append_assistant_turn(
