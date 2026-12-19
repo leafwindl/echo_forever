@@ -61,6 +61,7 @@ from features.chat.infrastructure.postgres_repositories import (
 from features.chat.infrastructure.postgres_repositories import (
     list_recent_chat_user_ids as _list_recent_chat_user_ids,
 )
+from features.chat.interface.schemas import ChatMessageDetailResponse
 from features.conversation_events.public import (
     ACTOR_ECHO,
     EVENT_MESSAGE,
@@ -191,6 +192,25 @@ def get_chat_message_detail(
         clean_message_id,
         channel=clean_channel,
     )
+
+
+def get_chat_message_detail_response(
+    user_id: str,
+    stable_message_id: str,
+    *,
+    channel: str = CHAT_CHANNEL_APP,
+    allowed_channels: tuple[str, ...] | frozenset[str] | None = None,
+) -> ChatMessageDetailResponse | None:
+    """按已校验的频道范围读取消息，并返回可序列化的详情响应。"""
+    detail = get_chat_message_detail(
+        user_id,
+        stable_message_id,
+        channel=channel,
+        allowed_channels=allowed_channels,
+    )
+    if detail is None:
+        return None
+    return ChatMessageDetailResponse.from_detail(detail)
 
 
 def build_chat_delivery_items(

@@ -17,7 +17,11 @@ import db.postgres_connection as postgres_connection
 from db.postgres_schema import init_db
 from features.agent.domain.entities import ContentPart
 from features.chat.domain.entities import InboundEventConflictError
-from features.chat.infrastructure.postgres_repositories import add_inbound_message
+from features.chat.infrastructure.postgres_repositories import (
+    add_inbound_message,
+    get_history,
+    get_or_create_active_conversation,
+)
 from shared.config import settings
 
 TEST_URL_ENV = "ECHO_A1_TEST_DATABASE_URL"
@@ -57,7 +61,7 @@ class ChatDetailIntegrationTests(unittest.TestCase):
             conn.execute(f'CREATE DATABASE "{self.dbname}"')
         init_db(self.url)
         self.user_id = f"u_a7_{uuid.uuid4().hex[:8]}"
-        self.conversation_id = f"conv_a7_{uuid.uuid4().hex[:8]}"
+        self.conversation_id = get_or_create_active_conversation(self.user_id)
         self.image_url = "data:image/png;base64,iVBORw0KGgo="
 
     def tearDown(self):
@@ -95,10 +99,11 @@ class ChatDetailIntegrationTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from features.chat.interface import router as chat_router
+        from features.chat.public import list_chat_messages
+        from features.desktop.interface import router as desktop_router
+        from features.desktop.public import create_desktop_pairing_code
         from shared.interface.dependencies import (
-            CurrentUser,
             _token_service,
-            get_current_user,
         )
 
         row_id, _conv_id, created = self._add_event("a7-pg-detail-1", self.image_url)
@@ -115,11 +120,12 @@ class ChatDetailIntegrationTests(unittest.TestCase):
 
         app = FastAPI()
         app.include_router(chat_router.router)
+        app.include_router(desktop_router.router)
+        client = TestClient(app)
         # 默认客户端由真实签名 Bearer 解析为只获准 app_chat 的会话。
         token = _token_service().issue_token(self.user_id)
-        auth_client = TestClient(app)
         auth_headers = {"Authorization": f"Bearer {token}"}
-        app_response = auth_client.get(
+        app_response = client.get(
             f"/chat/messages/{app_stable_id}?channel=app_chat",
             headers=auth_headers,
         )
@@ -136,23 +142,48 @@ class ChatDetailIntegrationTests(unittest.TestCase):
 
         # 同一 APP Bearer 不能凭 query 读取微信原文/图片，即使账号归属正确。
         self.assertEqual(
-            auth_client.get(
+            client.get(
                 f"/chat/messages/{stable_id}?channel=wechat",
                 headers=auth_headers,
             ).status_code,
             403,
         )
         self.assertEqual(
-            auth_client.get(f"/chat/messages/{stable_id}?channel=wechat").status_code,
+            client.get(f"/chat/messages/{stable_id}?channel=wechat").status_code,
             401,
         )
 
-        # 服务端显式授予双频道范围后，真实仓储→HTTP 边界可以返回微信图片。
-        app.dependency_overrides[get_current_user] = lambda: CurrentUser(
-            user_id=self.user_id, readable_channels=("app_chat", "wechat")
+        # 本账号通过真实桌面配对入口取得绑定该账号的节点凭证；不覆盖认证依赖。
+        pairing = create_desktop_pairing_code(self.user_id)
+        paired = client.post(
+            "/desktop/nodes/pair",
+            json={
+                "code": pairing.code,
+                "name": "A7 微信桥测试节点",
+                "fingerprint": "a7-integration",
+                "capabilities": [],
+            },
         )
-        client = TestClient(app)
-        response = client.get(f"/chat/messages/{stable_id}?channel=wechat")
+        self.assertEqual(paired.status_code, 200, paired.text)
+        self.assertEqual(paired.json()["user_id"], self.user_id)
+        desktop_headers = {"Authorization": f"Bearer {paired.json()['token']}"}
+
+        self.assertEqual(
+            client.get(f"/desktop/wechat/messages/{stable_id}").status_code,
+            401,
+        )
+        # 节点凭证只获准 wechat，客户端频道参数不能扩大到其它频道。
+        self.assertEqual(
+            client.get(
+                f"/desktop/wechat/messages/{app_stable_id}?channel=app_chat",
+                headers=desktop_headers,
+            ).status_code,
+            403,
+        )
+        response = client.get(
+            f"/desktop/wechat/messages/{stable_id}?channel=wechat",
+            headers=desktop_headers,
+        )
 
         self.assertEqual(response.status_code, 200, response.text)
         payload = response.json()
@@ -164,22 +195,57 @@ class ChatDetailIntegrationTests(unittest.TestCase):
         self.assertEqual(len(images), 1)
         self.assertEqual(images[0]["url"], self.image_url)
 
-        # 默认 APP 会话只能读取 app_chat，不能凭 query 扩大频道范围。
-        app.dependency_overrides[get_current_user] = lambda: CurrentUser(
-            user_id=self.user_id
+        # 其他账号的合法桌面节点凭证只能读自己的微信记录。
+        other_pairing = create_desktop_pairing_code("other-user")
+        other_paired = client.post(
+            "/desktop/nodes/pair",
+            json={
+                "code": other_pairing.code,
+                "name": "其它账号节点",
+                "fingerprint": "a7-other",
+                "capabilities": [],
+            },
         )
+        self.assertEqual(other_paired.status_code, 200, other_paired.text)
+        other_headers = {
+            "Authorization": f"Bearer {other_paired.json()['token']}"
+        }
         self.assertEqual(
-            client.get(f"/chat/messages/{stable_id}?channel=wechat").status_code,
-            403,
-        )
-        # 其他账号即使拥有微信频道范围也查不到本人的消息。
-        app.dependency_overrides[get_current_user] = lambda: CurrentUser(
-            user_id="other-user", readable_channels=("app_chat", "wechat")
-        )
-        self.assertEqual(
-            client.get(f"/chat/messages/{stable_id}?channel=wechat").status_code,
+            client.get(
+                f"/desktop/wechat/messages/{stable_id}",
+                headers=other_headers,
+            ).status_code,
             404,
         )
+
+        # 普通会话列表和模型历史仍只带摘要，不暴露原图。
+        page = list_chat_messages(self.user_id, channel="wechat")
+        self.assertTrue(page.items)
+        self.assertTrue(
+            all(
+                part.type != "image"
+                for item in page.items
+                for part in item.content_parts
+            )
+        )
+        app_list = client.get("/chat/messages", headers=auth_headers)
+        self.assertEqual(app_list.status_code, 200, app_list.text)
+        self.assertTrue(
+            all(
+                part["type"] != "image"
+                for item in app_list.json()["items"]
+                for part in item["content_parts"]
+            )
+        )
+        model_history = get_history(
+            self.user_id,
+            limit=20,
+            conversation_id=self.conversation_id,
+            channel="wechat",
+        )
+        self.assertTrue(model_history)
+        self.assertNotIn(self.image_url, str(model_history))
+        self.assertNotIn("data:image", str(model_history))
 
     def test_reused_event_with_different_attachment_conflicts_in_real_repository(self):
         row_id, conversation_id, created = self._add_event(

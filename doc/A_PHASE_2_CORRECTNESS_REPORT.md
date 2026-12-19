@@ -3,7 +3,7 @@
 日期：2026-12-19
 分支：`feat/echo-a6-a12-a13-hardening`
 基线：A-1 已通过审查；A5/A7/A8 提交见下表。
-状态：**初审 A8 PASS、A5/A7 BLOCKED；2026-12-19 已修复三个 P1，等待 Codex 定点复验；尚未 Push，不宣称已通过验收或已正式取得阶段 B 准入资格。**
+状态：**初审 A8 PASS；`8ba8fd8` 复验的 4 项 P1 修复见第九节，`66523f7` 最终复验余下两项 P1 的修复与实测见第十节；等待 Codex 定点复验；尚未 Push，不宣称已通过验收或已正式取得阶段 B 准入资格。**
 
 ## 一、范围与提交关系
 
@@ -177,7 +177,7 @@
 
 - `Echo-backend/features/chat/interface/router.py`：新增 `_detail_message_response()`，在响应边界将仓储返回的领域 `ContentPart`/`SourceReference`（或字典）转换为 `ChatDetailContentPart`/`ChatSource`，再构造 `ChatMessageDetailResponse`，不再把 dataclass 直接交给 Pydantic。
 - `Echo-backend/shared/interface/dependencies.py`、`Echo-backend/features/chat/domain/entities.py`、`Echo-backend/features/chat/public.py`：`CurrentUser` 带服务端确认的 `readable_channels`，Bearer 默认只授权 `app_chat`；`get_chat_message_detail()` 在查询序列化前校验请求频道位于授权范围，否则抛 `ChatChannelForbiddenError`；路由映射 403。客户端 `channel` 仅用于筛选获准范围，不能扩大权限；跨账号仍 404。
-- 回归：`test_a7_wechat_images.py` 更新详情路由单测，覆盖真实 dataclass DTO 转换、默认 APP 会话读微信 403、显式授权双频道 200、跨账号 404；新增 `test_a7_chat_detail_integration.py`，用隔离真实 PostgreSQL、本地临时签名密钥、真实 Bearer 解析与 FastAPI 路由验证：APP Bearer 回查自己的 APP 图片详情 HTTP 200、同一 Bearer 回查微信 403、未认证 401、服务端显式授予双频道后微信图片 200（此时使用 `CurrentUser` 依赖覆盖模拟服务端授权）、跨账号 404。
+- 回归：`test_a7_wechat_images.py` 更新详情路由单测，覆盖真实 dataclass DTO 转换、默认 APP 会话读微信 403、显式授权双频道 200、跨账号 404；新增 `test_a7_chat_detail_integration.py`，用隔离真实 PostgreSQL、本地临时签名密钥、真实 Bearer 解析与 FastAPI 路由验证：APP Bearer 回查自己的 APP 图片详情 HTTP 200、同一 Bearer 回查微信 403、未认证 401、服务端显式授予双频道后微信图片 200（当时使用 `CurrentUser` 依赖覆盖模拟服务端授权；该项已在第十节替换为真实桌面节点凭证链路）、跨账号 404。
 
 ### 验证与本轮结论
 
@@ -193,3 +193,38 @@
 - 8 skipped 均为 `test_speaker_lab.py` 的 isolated lab DB only；本轮真实 PostgreSQL 临时库覆盖的 145 项原跳过测试已实际运行通过（对比未配置 DB 的 153 skipped）。
 - 新增集成测试在补充真实 Bearer（APP 200 / 微信 403 / 未认证 401）与显式双频道授权断言后单独复跑 **2 passed, 2 warnings**；全量运行发生在这项测试代码微调之前，期间产品代码未再改动；临时隔离数据库已清理。
 - 真实微信桥、真机客户端展示与真实模型采样仍为 **NOT VERIFIED**，保留 F13/F14/F15/F16；无新增阻断项。结论：4 个复验 P1 已 IMPLEMENTED / TESTED，等待 Codex 基于本修复独立复验；A-2 与阶段 B 在 PASS 前仍不计通过，S3/S4 与阶段 C 状态不变，不 Push。
+
+## 十、66523f7 最后一次定点收口：动作 Goal 不重跑与真实获权微信回查（2026-12-19）
+
+以 `66523f72991d3b8573571f66e2dfdf23ec924f67` 为复验基线，本轮只修“动作 Goal 不重跑”和“微信原图的合法回查”两项；已通过的偏好检查、图片入站落库与去重、详情 DTO 转换、默认频道拒绝、跨账号拒绝及 A8 保持实现不变。无数据库迁移。
+
+### A5：动作执行结果与通知结果分开
+
+- `Echo-backend/features/proactive_chat/application/worker.py`：
+  - `_execute_goal_actions()` 改为依据服务端已有的 `AgentToolResult` 判定动作是否已经执行：只有 `AgentToolStatus.COMPLETED` 才置 `action_executed=True`；返回四元组 `(segments, result_status, result_summary, action_executed)`。模型最终正文为空或被风格过滤为空、仅影响通知正文，不再抹掉已发生的工具执行事实；没有已完成工具且未完成/无正文时仍返回 `failed`、`action_executed=False`。
+  - `_deliver_goal_job()` 在动作执行后再次读取最新偏好；最新判断为 `suppress`/`defer` 且 `action_executed=True` 时调用 `_finish_executed_action()`，只执行 `repository.complete_goal_job(...)` 封存 Goal/Job，跳过通知、不调用 `defer_job_to()` 或 `suppress_goal_job()`，保留既有租约代次/Fencing 前置检查。静默结束后再次轮询不会重新领取。
+  - 动作已执行但可通知场景下，如果所有正文为空，也走 `_finish_executed_action(..., "empty_reply")` 封存结果而不重排。未执行动作的 Goal 仍按原逻辑在静默/关闭偏好时延期；有正文的常规动作路径和旧 Worker 被拒绝的路径保持不变。
+- 回归与实测：
+  - `Echo-backend/tests/test_a1_proactive_worker_integration.py` 新增真实 Worker、真实 PostgreSQL 仓储、真实 `OrchestrateChatWithAgent`/`ModelToolLoop`/`ToolExecutor` 与记录型 `computer_screenshot` 工具（`effect_class=OBSERVE`）的集成用例 `test_completed_tool_with_empty_model_reply_is_sealed_after_quiet_hours`。模型首轮发起工具调用、次轮返回空正文并在返回前把隔离库偏好切到静默；断言工具只被调用一次且有参数记录、Job `succeeded`/attempt=1、Goal `reported`/`result_status=success`、静默期间与静默结束后再次 `run_once()` 均返回 False、消息数 0、微信/外部历史投递零调用。测试不发送真实外部消息。
+  - `Echo-backend/tests/test_proactive_chat_feature.py` 更新旧 mock 为四元组，保留有正文动作及静默/关闭偏好回归；新增未执行动作在静默下仍进入 `deferred=[("job_goal","quiet_hours")]` 的回归。
+  - `Echo-backend/tests/test_a1_proactive_worker_integration.py` 保留旧代次无法封存/投递、有正文动作先提交后投递回归。
+
+### A7：接通真实获权的微信原图回查
+
+- `Echo-backend/features/desktop/interface/router.py` 新增 `GET /desktop/wechat/messages/{stable_message_id}`：复用既有 `authenticate_desktop_node()` 验证配对桌面节点 Bearer，服务端固定 `allowed_channels=("wechat",)`，调用 `features.chat.public.get_chat_message_detail_response()` 查询并返回详情 DTO。未认证返回 401；非法频道返回 400；节点尝试读取未获准频道返回 403；不存在或跨账号返回 404。
+- `Echo-backend/features/chat/public.py` 新增 `get_chat_message_detail_response()`，封装既有 `get_chat_message_detail()` 的频道范围校验并调用 `ChatMessageDetailResponse.from_detail()`；`chat/interface/router.py` 的 `_detail_message_response()` 仍复用该 DTO 转换。默认 APP Bearer 仍只获准 `app_chat`，客户端 `channel` 仅筛选已获准范围，不能扩权。
+- 授权依据沿用既有桌面节点约定：`scripts/create_desktop_pairing_code.py` / `create_desktop_pairing_code(user_id)` 为服务端运维签发绑定指定账号的一次性配对码；`POST /desktop/nodes/pair` 消耗配对码并签发绑定 `node.user_id` 的节点凭证；新详情路由只接受该真实凭证并固定微信频道范围。测试不覆盖 FastAPI 认证/授权依赖。
+- `Echo-backend/tests/test_a7_chat_detail_integration.py` 在隔离真实 PostgreSQL 上验证：先通过真实入站写入保存测试 PNG data URL 图片；默认 APP Bearer 查本人 APP 图片 200；同账号 APP Bearer 指定 `channel=wechat` 仍 403；未认证 401；本账号真实桌面节点配对后查该微信图片 200，返回的原图 URL 与存储入站图一致；其它账号的合法桌面节点查该图 404；节点读取非获准频道 403；普通会话列表（仓储和 HTTP）与模型 `get_history()` 结果均不返回原图或 `data:image`。
+
+### 命令、结果与未验证项
+
+| 检查 | 命令摘要 | 实际结果 |
+| --- | --- | --- |
+| 两项隔离 PostgreSQL 实测与 A1 Worker 集成 | `ECHO_A1_TEST_DATABASE_URL=postgresql://echo:***@127.0.0.1:55433/echo_a1_test` 下运行 `python -B -m pytest Echo-backend/tests/test_a7_chat_detail_integration.py Echo-backend/tests/test_proactive_chat_feature.py Echo-backend/tests/test_a1_proactive_worker_integration.py -q` | **34 passed, 1 warning in 42.81s**；警告为测试客户端 httpx 弃用提示 |
+| 相关后端回归（14 文件：chat history/postgres repository、a7 wechat images、a5 contact preferences、desktop、proactive repository/fencing、cross-channel/internal history、chat feature/async/action intent/action routing、agent run repository） | 同一隔离 `ECHO_A1_TEST_DATABASE_URL` 下运行 `python -B -m pytest ... -q` | **215 passed, 35 skipped, 1 warning in 82.41s**；跳过项为未设置 `ECHO_A4_TEST_DATABASE_URL` 的隔离数据库用例 |
+| 全量后端 | 同一 `ECHO_A1_TEST_DATABASE_URL` 下运行 `python -B -m pytest Echo-backend/tests -q` | **1060 passed, 4 failed, 43 skipped, 43 warnings in 380.75s**；失败均为既有真实 Windows AppContainer 环境限制用例（`test_host_isolation.py` 3 项 + `test_host_isolation_ops.py` 1 项，`CreateProcessW(AppContainer) failed: 5`）；43 skip 为 35 项未配置 `ECHO_A4_TEST_DATABASE_URL` 加 `test_speaker_lab.py` 8 项（仅隔离实验库）；未跳过或弱化失败 |
+| 架构检查 | `python -B scripts/check_architecture.py` | **Architecture check passed** |
+| 空白/补丁检查 | `git diff --check` | 退出码 0；仅 Git LF/CRLF 提示 |
+
+- 隔离数据库测试均自行创建 `echo_a1_test_a7_*` / `a1_test_worker_*` 临时库并在用例后清理；未触碰生产数据库。真实外部微信桥设备、真机客户端图片展示与真实模型采样仍 **NOT VERIFIED**，沿用此前 Follow-up；全量 4 项 AppContainer 失败为当前机器环境受限项，不宣称通过。
+- 结论：**两项收口修复已 IMPLEMENTED / TESTED（真实隔离 PostgreSQL、真实 Worker、真实桌面节点配对/详情路由）；本轮独立本地提交等待 Codex 基于 `66523f7` 定点复验。A-2 与阶段 B 在 PASS 前不宣称通过；S3/S4 与阶段 C 状态沿用此前结论；不 Push、不合并、不部署。**

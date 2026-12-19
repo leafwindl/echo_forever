@@ -747,7 +747,7 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
         )
         worker = _worker(repository, reply_generator)
         worker._execute_goal_actions = AsyncMock(
-            return_value=(("今天晴朗",), "success", "")
+            return_value=(("今天晴朗",), "success", "", True)
         )
 
         with (
@@ -798,7 +798,7 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
         )
         worker = _worker(repository, reply_generator)
         worker._execute_goal_actions = AsyncMock(
-            return_value=(("今天晴朗",), "success", "")
+            return_value=((), "success", "", True)
         )
 
         processed = await worker.run_once()
@@ -835,7 +835,7 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
         )
         worker = _worker(repository, reply_generator)
         worker._execute_goal_actions = AsyncMock(
-            return_value=(("今天晴朗",), "success", "")
+            return_value=((), "success", "", True)
         )
 
         processed = await worker.run_once()
@@ -845,6 +845,47 @@ class A1ProactiveWorkerFencingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repository.goal_reports, [("goal_action_disabled", "success")])
         self.assertEqual(repository.goal_suppressed, [])
         self.assertEqual(repository.deferred, [])
+        self.assertFalse(repository.persisted)
+
+    async def test_unexecuted_action_still_defers_quiet_goal(self):
+        repository = _GoalRepository(job=_goal_job(goal_id="goal_action_unexecuted"))
+        repository.goal.action_intent = "selfie"
+        initial = SimpleNamespace(
+            enabled=True,
+            pause_indefinite=False,
+            paused_until=None,
+        )
+        quiet = ProactiveChatPreferences(
+            user_id="user_a",
+            enabled=True,
+            allow_echo_scheduling=True,
+            allow_spontaneous_chat=True,
+            timezone="UTC",
+            quiet_start=time(0, 0),
+            quiet_end=time(23, 59, 59, 999999),
+            explicit_reminder_quiet_policy="honor",
+            notification_preview=False,
+        )
+        repository.load_job_context = Mock(
+            side_effect=[
+                (initial, None, "conversation_a"),
+                (quiet, None, "conversation_a"),
+            ]
+        )
+        reply_generator = _signature_generator(
+            PreparedChatReply(reply="x", reply_segments=("x",))
+        )
+        worker = _worker(repository, reply_generator)
+        worker._execute_goal_actions = AsyncMock(
+            return_value=((), "failed", "主动执行未完成：empty_reply", False)
+        )
+
+        processed = await worker.run_once()
+
+        self.assertTrue(processed)
+        worker._execute_goal_actions.assert_awaited_once()
+        self.assertEqual(repository.goal_reports, [])
+        self.assertEqual(repository.deferred, [("job_goal", "quiet_hours")])
         self.assertFalse(repository.persisted)
 
 

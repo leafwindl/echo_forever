@@ -18,12 +18,32 @@ import os
 import unittest
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock, Mock
 
 import db.postgres_connection as postgres_connection
 import psycopg
 from db.postgres_schema import init_db
+from features.agent.application.execute_tool import ToolExecutor
+from features.agent.application.orchestrate_chat import OrchestrateChatWithAgent
+from features.agent.domain.entities import (
+    AgentModelResponse,
+    AgentToolCall,
+    AgentToolResult,
+    AgentToolStatus,
+    ToolSpecification,
+)
+from features.agent.domain.tools import (
+    ToolDefinition,
+    ToolExecutionContext,
+    ToolRegistry,
+)
+from features.agent.domain.trust import ContentTrust, EffectClass
+from features.agent.infrastructure.postgres_repository import PostgresAgentRunRepository
+from features.agent.infrastructure.tools.computer_tools import (
+    ComputerScreenshotArguments,
+)
 from features.chat.domain.entities import PreparedChatReply
 from features.proactive_chat.application.worker import ProcessProactiveChatJobs
 from features.proactive_chat.infrastructure.postgres_repository import (
@@ -67,6 +87,29 @@ class _FlakyReplyGenerator:
             reply_segments=("早",),
             run_id=f"run_flaky_{self.calls}",
         )
+
+
+class _ToolThenEmptyModel:
+    """第一次调用记录型工具，第二次返回空正文，并让测试库进入静默。"""
+
+    def __init__(self, on_empty):
+        self.on_empty = on_empty
+        self.calls = 0
+
+    async def complete(self, _messages, _tools, **_kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            return AgentModelResponse(
+                tool_calls=(
+                    AgentToolCall(
+                        call_id="call_record_screen",
+                        tool_name="computer_screenshot",
+                        arguments={"question": "记录一次屏幕"},
+                    ),
+                )
+            )
+        self.on_empty()
+        return AgentModelResponse(text="")
 
 
 class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -269,7 +312,7 @@ class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self._insert_job("job_action", goal_id="goal_action")
         self.worker.lease_seconds = 1
         self.worker._execute_goal_actions = AsyncMock(
-            return_value=(("拍好了",), "success", "")
+            return_value=(("拍好了",), "success", "", True)
         )
         states_at_delivery: list[tuple[str, str]] = []
         note = Mock(
@@ -295,7 +338,7 @@ class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_action_goal_quiet_after_execution_skips_notification_without_retry(self):
         self._insert_goal("goal_action_quiet", action_intent="selfie")
         self._insert_job("job_action_quiet", goal_id="goal_action_quiet")
-        execute = AsyncMock(return_value=(("拍好了",), "success", ""))
+        execute = AsyncMock(return_value=(("拍好了",), "success", "", True))
 
         async def execute_then_enter_quiet(*_args, **_kwargs):
             with psycopg.connect(self.url) as conn:
@@ -338,6 +381,129 @@ class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._row("job_action_quiet")["attempt"], 1)
         self.assertEqual(self._messages(), 0)
 
+    async def test_completed_tool_with_empty_model_reply_is_sealed_after_quiet_hours(self):
+        self._insert_goal("goal_action_recorded", action_intent="selfie")
+        self._insert_job("job_action_recorded", goal_id="goal_action_recorded")
+        recorded: list[dict] = []
+
+        def enter_quiet():
+            with psycopg.connect(self.url) as conn:
+                conn.execute(
+                    """
+                    UPDATE proactive_chat_preferences
+                    SET quiet_start = '00:00', quiet_end = '23:59:59'
+                    WHERE user_id = %s
+                    """,
+                    (self.user_id,),
+                )
+
+        registry = ToolRegistry()
+
+        async def record_screen(
+            _context: ToolExecutionContext, arguments: ComputerScreenshotArguments
+        ) -> AgentToolResult:
+            recorded.append(arguments.model_dump())
+            return AgentToolResult(
+                call_id="",
+                tool_name="computer_screenshot",
+                status=AgentToolStatus.COMPLETED,
+                data={"recorded": True},
+                safe_for_model="已记录屏幕内容。",
+                trust=ContentTrust.TRUSTED,
+            )
+
+        registry.register(
+            ToolDefinition(
+                specification=ToolSpecification(
+                    name="computer_screenshot",
+                    description="测试记录型工具",
+                    timeout_seconds=30,
+                    allowed_modes=("chat", "proactive"),
+                    max_calls_per_turn=2,
+                    max_successful_calls_per_turn=2,
+                    effect_class=EffectClass.OBSERVE,
+                ),
+                arguments_model=ComputerScreenshotArguments,
+                handler=record_screen,
+            )
+        )
+        agent = OrchestrateChatWithAgent(
+            repository=PostgresAgentRunRepository(),
+            model=_ToolThenEmptyModel(enter_quiet),
+            registry=registry,
+            executor=ToolExecutor(registry),
+            max_steps=4,
+            max_tool_calls=2,
+            run_timeout_seconds=30,
+            proactive_max_tool_calls=2,
+        )
+
+        with (
+            mock.patch(
+                "features.chat.public.build_proactive_writer_messages",
+                new=AsyncMock(
+                    return_value=[{"role": "system", "content": "主动动作测试"}]
+                ),
+            ),
+            mock.patch(
+                "features.agent.public.load_tool_availability",
+                new=AsyncMock(
+                    return_value=SimpleNamespace(
+                        desktop_online=False,
+                        phone_online=False,
+                        echo_computer_online=True,
+                    )
+                ),
+            ),
+            mock.patch(
+                "features.agent.public.get_chat_agent", return_value=agent
+            ),
+            mock.patch(
+                "features.desktop.public.send_wechat_message",
+                new=AsyncMock(return_value=True),
+            ) as wechat,
+            mock.patch(
+                "features.chat.public.deliver_external_assistant_message",
+                new=AsyncMock(return_value=True),
+            ) as history,
+        ):
+            processed = await self.worker.run_once()
+
+        self.assertTrue(processed)
+        self.assertEqual(
+            recorded, [{"question": "记录一次屏幕"}]
+        )
+        self.assertEqual(self._row("job_action_recorded")["status"], "succeeded")
+        self.assertEqual(self._row("job_action_recorded")["attempt"], 1)
+        self.assertEqual(self._goal_status("goal_action_recorded"), "reported")
+        with psycopg.connect(self.url) as conn, conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT result_status FROM proactive_goals WHERE goal_id = %s",
+                ("goal_action_recorded",),
+            )
+            self.assertEqual(cursor.fetchone()[0], "success")
+        self.assertEqual(self._messages(), 0)
+        wechat.assert_not_awaited()
+        history.assert_not_awaited()
+
+        # 静默期间及静默结束后再次轮询，均不得重新领取同一 Goal。
+        self.assertFalse(await self.worker.run_once())
+        with psycopg.connect(self.url) as conn:
+            conn.execute(
+                """
+                UPDATE proactive_chat_preferences
+                SET quiet_start = '00:00', quiet_end = '00:00'
+                WHERE user_id = %s
+                """,
+                (self.user_id,),
+            )
+        self.assertFalse(await self.worker.run_once())
+        self.assertEqual(recorded, [{"question": "记录一次屏幕"}])
+        self.assertEqual(self._row("job_action_recorded")["attempt"], 1)
+        self.assertEqual(self._messages(), 0)
+        wechat.assert_not_awaited()
+        history.assert_not_awaited()
+
     # ---------- 旧 Worker 归属失效 ----------
 
     async def _old_worker_scenarios(self) -> tuple[object, object]:
@@ -349,7 +515,7 @@ class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         new_job = self.repo.claim_due_job(300, "run_new")
         self.assertIsNotNone(new_job)
         self.worker._execute_goal_actions = AsyncMock(
-            return_value=(("旧回复",), "success", "")
+            return_value=(("旧回复",), "success", "", True)
         )
         return old_job, new_job
 
@@ -421,7 +587,7 @@ class _WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.worker._execute_goal_actions = AsyncMock(
-            return_value=(("旧回复",), "success", "")
+            return_value=(("旧回复",), "success", "", True)
         )
         note = Mock()
 

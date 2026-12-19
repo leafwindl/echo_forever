@@ -329,3 +329,48 @@ async def wechat_event(
             conversation_id=inbound_conversation_id,
         )
     return {"ok": True}
+
+
+@router.get("/wechat/messages/{stable_message_id}")
+def get_wechat_message_detail(
+    stable_message_id: str,
+    channel: str = "wechat",
+    authorization: Annotated[str, Header()] = "",
+):
+    """已配对桌面节点回查本账号获准的微信消息（含原图）。"""
+    from features.chat.public import (
+        ChatChannelForbiddenError,
+        ChatValidationError,
+        get_chat_message_detail_response,
+    )
+
+    token = authorization.removeprefix("Bearer ").strip()
+    node = authenticate_desktop_node(token)
+    if node is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid node token",
+        )
+    try:
+        response = get_chat_message_detail_response(
+            node.user_id,
+            stable_message_id,
+            channel=channel,
+            allowed_channels=("wechat",),
+        )
+    except ChatChannelForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ChatValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if response is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="message not found",
+        )
+    return response

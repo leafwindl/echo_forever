@@ -31,7 +31,6 @@ from features.chat.interface.schemas import (
     ChatAcceptedTurnResponse,
     ChatConfirmationResponse,
     ChatContentPart,
-    ChatDetailContentPart,
     ChatMessageDetailResponse,
     ChatHistoryMessageResponse,
     ChatHistoryResponse,
@@ -96,50 +95,7 @@ def _history_message_payload(item: ChatHistoryMessage) -> dict[str, object]:
 
 def _detail_message_response(detail: dict[str, object]) -> ChatMessageDetailResponse:
     """把仓储域对象转换成 APP 详情 DTO，避免把 dataclass 直接交给响应模型。"""
-
-    def content_part(part: object) -> ChatDetailContentPart:
-        if isinstance(part, dict):
-            return ChatDetailContentPart(
-                type=part.get("type", "text"),
-                text=str(part.get("text") or ""),
-                sticker_id=str(part.get("sticker_id") or ""),
-                url=str(part.get("url") or ""),
-            )
-        return ChatDetailContentPart(
-            type=getattr(part, "type", "text"),
-            text=str(getattr(part, "text", "") or ""),
-            sticker_id=str(getattr(part, "sticker_id", "") or ""),
-            url=str(getattr(part, "url", "") or ""),
-        )
-
-    def source_item(source: object) -> ChatSource:
-        if isinstance(source, dict):
-            return ChatSource(
-                title=str(source.get("title") or ""),
-                url=str(source.get("url") or ""),
-                snippet=str(source.get("snippet") or ""),
-                published_at=source.get("published_at"),
-            )
-        return ChatSource(
-            title=str(getattr(source, "title", "") or ""),
-            url=str(getattr(source, "url", "") or ""),
-            snippet=str(getattr(source, "snippet", "") or ""),
-            published_at=getattr(source, "published_at", None),
-        )
-
-    return ChatMessageDetailResponse(
-        message_id=str(detail.get("message_id") or ""),
-        role=detail.get("role", "assistant"),
-        message_type=str(detail.get("message_type") or "text"),
-        content=str(detail.get("content") or ""),
-        content_parts=[
-            content_part(part) for part in (detail.get("content_parts") or [])
-        ],
-        sources=[source_item(source) for source in (detail.get("sources") or [])],
-        conversation_channel=detail.get("conversation_channel"),
-        producer=str(detail.get("producer") or ""),
-        created_at=detail["created_at"],
-    )
+    return ChatMessageDetailResponse.from_detail(detail)
 
 
 def _encode_sse(event: ChatEvent) -> str:

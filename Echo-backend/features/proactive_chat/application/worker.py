@@ -443,15 +443,18 @@ class ProcessProactiveChatJobs:
             pure_action = has_action
             action_executed = False
             if has_action:
-                segments, result_status, result_summary = await self._execute_goal_actions(
+                (
+                    segments,
+                    result_status,
+                    result_summary,
+                    action_executed,
+                ) = await self._execute_goal_actions(
                     goal,
                     conversation_id,
                     owner_ref=job.job_id,
                     run_id=run_id,
                     claim_attempt=job.lease_generation,
                 )
-                # 动作成功或部分成功说明副作用已经发生，后续门禁不能重排整项 Goal。
-                action_executed = result_status in {"success", "partial"}
             else:
                 prepared = await self.reply_generator.prepare(
                     user_id=job.user_id,
@@ -518,6 +521,17 @@ class ProcessProactiveChatJobs:
                     lease_generation=job.lease_generation,
                 )
                 return True
+            if pure_action and action_executed and not any(
+                segment.strip() for segment in segments
+            ):
+                # 工具已经产生副作用，只是没有可展示正文；封存结果，不重排也不通知。
+                return self._finish_executed_action(
+                    job,
+                    goal,
+                    result_status,
+                    result_summary,
+                    "empty_reply",
+                )
             if pure_action:
                 # L0 只写内部历史；L1/L2 才接触用户。
                 from features.agent.public import get_action_spec, parse_action_kind
@@ -656,7 +670,7 @@ class ProcessProactiveChatJobs:
         owner_ref: str | None = None,
         run_id: str | None = None,
         claim_attempt: int | None = None,
-    ) -> tuple[tuple[str, ...], str, str]:
+    ) -> tuple[tuple[str, ...], str, str, bool]:
         """给模型一次主动机会：可以照念头做，也可以换个更有理由的动作。
 
         `action_intent` 只是倾向，不是命令；代码只负责判断结果、兜底和记账。
@@ -678,14 +692,14 @@ class ProcessProactiveChatJobs:
             action_intent=goal.action_intent,
         )
         if not messages:
-            return (), "failed", "主动动作提示缺失"
+            return (), "failed", "主动动作提示缺失", False
         if (
             owner_ref
             and run_id
             and job_run_owner_state(owner_ref, run_id, claim_attempt or 0)
             is not None
         ):
-            return (), "failed", "租约已失效"
+            return (), "failed", "租约已失效", False
         try:
             result = await run_chat_agent(
                 user_id=goal.user_id,
@@ -704,19 +718,39 @@ class ProcessProactiveChatJobs:
                 ),
             )
         except Exception as exc:
-            return (), "failed", f"主动执行异常：{type(exc).__name__}"
+            return (), "failed", f"主动执行异常：{type(exc).__name__}", False
 
         segments = result.reply_segments or (
             (result.reply_text,) if result.reply_text.strip() else ()
         )
-        if result.status != AgentRunStatus.COMPLETED or not segments:
-            return (), "failed", f"主动执行未完成：{result.error_code or 'empty_reply'}"
+        # 工具执行结果由服务端写入：COMPLETED 表示动作已经发生（含部分成功）。
+        completed_tools = [
+            tool_result.tool_name
+            for tool_result in result.tool_results
+            if tool_result.status == AgentToolStatus.COMPLETED
+        ]
+        failed_tools = [
+            tool_result.tool_name
+            for tool_result in result.tool_results
+            if tool_result.status in {AgentToolStatus.FAILED, AgentToolStatus.TIMED_OUT}
+        ]
+        action_executed = bool(completed_tools)
+        if result.status != AgentRunStatus.COMPLETED:
+            detail = f"主动执行未完成：{result.error_code or 'empty_reply'}"
+            if action_executed:
+                return (), "partial", detail, True
+            return (), "failed", detail, False
         # 工具结果返回后可能已被新 Worker 接管；丢失归属时不得继续交付。
         if (
             job_run_owner_state(owner_ref or "", run_id or "", claim_attempt or 0)
             is not None
         ):
-            return (), "failed", "租约已失效"
+            return (
+                (),
+                "partial" if action_executed else "failed",
+                "租约已失效",
+                action_executed,
+            )
 
         guarded_segments: list[str] = []
         for segment in segments:
@@ -727,21 +761,16 @@ class ProcessProactiveChatJobs:
             )
             if cleaned.strip():
                 guarded_segments.append(cleaned.strip())
-        if not guarded_segments:
-            return (), "failed", "风格检查后为空"
-
-        failed_tools = [
-            tool_result.tool_name
-            for tool_result in result.tool_results
-            if tool_result.status in {AgentToolStatus.FAILED, AgentToolStatus.TIMED_OUT}
-        ]
+        if not guarded_segments and not action_executed:
+            return (), "failed", "风格检查后为空", False
         if failed_tools:
             return (
                 tuple(guarded_segments),
                 "partial",
                 "部分动作失败：" + ",".join(failed_tools),
+                action_executed,
             )
-        return tuple(guarded_segments), "success", ""
+        return tuple(guarded_segments), "success", "", action_executed
 
     def _finish_executed_action(
         self,
