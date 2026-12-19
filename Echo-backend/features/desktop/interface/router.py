@@ -34,6 +34,7 @@ from features.desktop.public import (
     enqueue_wechat_message,
     list_desktop_nodes,
     pair_desktop_node,
+    persist_wechat_inbound_message,
     relay_wechat_message,
     revoke_desktop_node,
 )
@@ -254,14 +255,37 @@ async def wechat_event(
                 detail="chat queue unavailable, retry later",
             ) from exc
         return {"ok": True}
-    background.add_task(
-        relay_wechat_message,
-        user_id=node.user_id,
-        chat=chat,
-        content=content[:2000],
-        local_id=local_id,
-        images=clean_images,
-        source_created_at=source_created_at,
-        use_async_queue=False,
-    )
+    # 202 代表已可靠接收：先在真实聊天记录中保存用户消息与图片附件，再异步生成回复。
+    try:
+        (
+            inbound_message_id,
+            inbound_conversation_id,
+            inbound_created,
+        ) = await persist_wechat_inbound_message(
+            user_id=node.user_id,
+            chat=chat,
+            content=content[:2000],
+            local_id=local_id,
+            images=clean_images,
+            source_created_at=source_created_at,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("wechat inbound persistence failed local_id=%s", local_id, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="chat persistence unavailable, retry later",
+        ) from exc
+    if inbound_created:
+        background.add_task(
+            relay_wechat_message,
+            user_id=node.user_id,
+            chat=chat,
+            content=content[:2000],
+            local_id=local_id,
+            images=clean_images,
+            source_created_at=source_created_at,
+            use_async_queue=False,
+            existing_user_message_id=inbound_message_id,
+            conversation_id=inbound_conversation_id,
+        )
     return {"ok": True}

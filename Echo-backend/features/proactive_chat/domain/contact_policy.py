@@ -70,6 +70,12 @@ def decide_contact(
         return ContactDecision("suppress", "spontaneous_disabled")
     if (
         kind is ContactKind.SCHEDULE
+        and schedule_created_by != "user_request"
+        and not allow_spontaneous
+    ):
+        return ContactDecision("suppress", "spontaneous_disabled")
+    if (
+        kind is ContactKind.SCHEDULE
         and schedule_created_by == "echo_agent"
         and not allow_echo
     ):

@@ -297,8 +297,10 @@ E（Gateway）依赖 A-1、A-2、B4；E 可与 C 并行，不阻塞 D 之前的�
 - **A5 已完成独立提交**：`0cfb11a9f29fa3abbb47accc4f3a5dea68327d7f`。新增 `contact_policy.py` 统一判定 `schedule` / `spontaneous` / `presence_goal`，覆盖总开关、自发开关、Echo 排程、暂停、连续未回复与静默时段；`test_a5_contact_preferences.py` 通过，无 DB 迁移。
 - **A8 已完成独立提交**：`300d8b54558969ac505f8b5fac40d66dfd32fa7b`。新增渠道能力声明与 system 块，历史渲染改为 `来自渠道：...`，输出去除复读来源标签并保留协议检查；`test_channel_context_a8.py` 通过。**真实模型采样评测尚未运行（NOT VERIFIED）**，已记录 Follow-up。
 - **A7 已完成独立提交**：`d1762bfc0a89843d007965edef980fae054c3e29`。新增入站图片领域校验与规范化（PNG/JPEG/GIF/WebP、单张 5 MiB、最多 4 张），微信入口提前校验并在 `chat_message_attachments` 写入 MIME/大小/SHA-256/取回引用；历史显示“收到一张图片”摘要，附件以独立 `image` part 回查。客户端展示/真机验收未执行（Follow-up）。
-- **验证**：A5/A7/A8 集成组合 `104 passed, 3 skipped`；全量后端 `927 passed, 4 failed, 153 skipped`（4 个失败为当前环境无法创建 AppContainer 配置导致，非 A-2 改动路径）；架构检查与 `git diff --check` 通过。详见 [A_PHASE_2_CORRECTNESS_REPORT.md](A_PHASE_2_CORRECTNESS_REPORT.md)。
-- **状态**：A-2 代码与文档**实施完成，待 Codex 批次独立审查，尚未 Push**；审查 PASS 前不宣称 A-2 验收通过或正式进入阶段 B。S3/S4 安全门槛状态不变。
+- **正确性独立审查（2026-12-19，基于 `b48a8e0`）**：A8 PASS；A5（P1-A5-01 生成后旧偏好、Echo 自建日程语义）与 A7（P1-A7-01 确认早于落库/事件重试、P1-A7-02 业务入口无法回查原图）BLOCKED；详见 `CODEX_REVIEW_A_PHASE_2_CORRECTNESS.md`。
+- **P1 修复（2026-12-19，待 Codex 定点复验）**：A5 在生成后副作用边界重读最新偏好/任务归属，Echo 自建日程受 `allow_spontaneous_chat` 约束；A7 微信入站先携渠道事件幂等键同步落库后返回 202，生成时只追加 assistant 回复，并新增 `GET /chat/messages/{message_id}?channel=app_chat` 受权图片详情查询，保留列表摘要。
+- **修复后验证**：A5/A7 定向与仓储测试 **42 passed**；受影响 Agent/Chat/Proactive 10 文件回归 **203 passed, 3 skipped, 14 subtests passed**；最终全量后端 **944 passed, 153 skipped, 0 failed, 2 warnings, 238 subtests passed**（首轮曾出现 4 个本机真实 AppContainer 环境失败，未跳过或弱化，最终复跑全部通过）；架构检查与 `git diff --check` 通过。详见 [A_PHASE_2_CORRECTNESS_REPORT.md](A_PHASE_2_CORRECTNESS_REPORT.md) 第八节。
+- **状态**：A-2 初审 A8 PASS、A5/A7 三个 P1 已本地修复，**等待 Codex 定点复验，尚未 Push**；复验 PASS 前 A-2 与阶段 B 仍阻断，不宣称验收通过或正式进入阶段 B。S3/S4 安全门槛状态不变。
 
 ### A-3 安全门槛（P0，S1–S4）
 
@@ -449,7 +451,7 @@ E（Gateway）依赖 A-1、A-2、B4；E 可与 C 并行，不阻塞 D 之前的�
 ## 二、阶段 B：契约与边界收敛
 
 **前置（v2.1.1 修正）**：A-1 + A-2 完成（**不要求 A-3**）。
-截至 2026-12-19：A-1 已通过独立审查；A-2 已提交待批次审查，Codex PASS 后满足 B 的前置条件；当前不提前开始 B。
+截至 2026-12-19：A-1 已通过独立审查；A-2 正确性审查 A8 PASS、A5/A7 三个 P1 已在本地修复并待 Codex 定点复验；A-2 复验 PASS 前阶段 B 仍阻断，不提前开始 B。
 
 与 v2.0 计划基本一致，但增加"不对所有跨 feature 协作强制 Adapter"的修正。
 

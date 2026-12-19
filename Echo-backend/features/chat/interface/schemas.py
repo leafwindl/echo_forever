@@ -74,6 +74,25 @@ class ChatHistoryResponse(BaseModel):
     next_after_id: int | None = None
 
 
+class ChatDetailContentPart(BaseModel):
+    type: Literal["text", "sticker", "image"]
+    text: str = ""
+    sticker_id: str = ""
+    url: str = ""
+
+
+class ChatMessageDetailResponse(BaseModel):
+    message_id: str
+    role: Literal["user", "assistant"]
+    message_type: str
+    content: str
+    content_parts: list[ChatDetailContentPart] = Field(default_factory=list)
+    sources: list[ChatSource] = Field(default_factory=list)
+    conversation_channel: str | None = None
+    producer: str = ""
+    created_at: datetime
+
+
 class ChatAcceptedTurnResponse(BaseModel):
     turn_id: str
     status: str

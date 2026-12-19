@@ -154,3 +154,9 @@
   - `test_startup_recovery_requires_matching_hash_and_owned_target`：备份摘要被篡改时拒绝清理；修复备份后，当前半写 `new[:4]+old[4:]` 仍被保留且事务目录保留，不再自动恢复旧版。
 - **验证**：`ControlledFileCommitTests` **20 passed**；`test_host_isolation_ops.py` + `test_host_isolation.py` `-k "not AppContainer"` **40 passed, 5 deselected, 5 warnings**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **893 passed, 4 failed, 153 skipped, 41 warnings**（27.22s），4 个失败仍为本机既有环境阻断 `CreateProcessW(AppContainer) failed: 5`（未跳过或弱化）；`python -B scripts/check_architecture.py` → **Architecture check passed**；`git diff --check` 退出码 0。未触碰客户端，不涉及 Flutter/Harmony 复跑。
 - **结论边界**：本轮只关闭 P1-A12-06 的启动恢复误判；P1-A12-09 与其余既有结论维持。可信处置流程、Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离、真实 APP 宿主确认与真机流程仍未完成或未验证，**S3/S4 仍未通过，阶段 C 仍阻断，不 Push，等待 Codex 定点复验。**
+
+## 第十六轮：A-2 正确性 P1 修复联动（2026-12-19，基于 `ad58d05`/`b48a8e0`）
+
+- **范围**：本轮只关闭 A-2 正确性审查的 A5/A7 三个 P1；A12 受控文件、命令策略、Broker 与隔离 Worker 代码契约未改，既有 A12/S3 结论不变。
+- **联动验证（本轮实际执行）**：定向 `test_a5_contact_preferences.py`、`test_a7_wechat_images.py`、`test_chat_postgres_repository.py` **42 passed**；受影响 10 文件（A5/A7/仓储/A8/历史来源隔离/摘要来源/微信投递/Agent，命令见 `A_PHASE_2_CORRECTNESS_REPORT.md` 第八节）**203 passed, 3 skipped, 14 subtests passed**；最终全量后端 `python -B -m pytest Echo-backend/tests -q -rs` → **944 passed, 153 skipped, 0 failed, 2 warnings, 238 subtests passed in 19.83s**（首轮曾出现 4 个本机真实 AppContainer 环境失败，未跳过或弱化，最终复跑全部通过）；`scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。未涉及客户端/真机，不改变 S3/S4 验收矩阵状态。
+- **边界**：A-2 修复待 Codex 定点复验；A12/S3 剩余阻断项与阶段 C 继续阻断，不 Push。

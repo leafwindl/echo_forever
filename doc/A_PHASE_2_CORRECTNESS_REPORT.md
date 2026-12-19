@@ -3,7 +3,7 @@
 日期：2026-12-19
 分支：`feat/echo-a6-a12-a13-hardening`
 基线：A-1 已通过审查；A5/A7/A8 提交见下表。
-状态：**实施与本地测试完成，等待 Codex 批次独立审查；尚未 Push，不宣称已通过验收或已正式取得阶段 B 准入资格。**
+状态：**初审 A8 PASS、A5/A7 BLOCKED；2026-12-19 已修复三个 P1，等待 Codex 定点复验；尚未 Push，不宣称已通过验收或已正式取得阶段 B 准入资格。**
 
 ## 一、范围与提交关系
 
@@ -119,4 +119,41 @@
 
 - 本地分支：`feat/echo-a6-a12-a13-hardening`
 - 提交链：`339fa82` → `0cfb11a`（A5）→ `300d8b5`（A8）→ `d1762bf`（A7）
-- 未 Push、未合并 `main`、未部署生产数据库迁移；等待 Codex 批次独立审查。
+- 文档收尾提交：`b48a8e0`（A-2 实施报告、验证与阶段 B 准入说明）。
+- 未 Push、未合并 `main`、未部署生产数据库迁移；初审后已按下方第八节修复并等待 Codex 定点复验。
+
+## 八、正确性审查 P1 修复（2026-12-19，基于 `ad58d05`/`b48a8e0`）
+
+独立审查报告 `CODEX_REVIEW_A_PHASE_2_CORRECTNESS.md` 的结论为 A8 PASS、A5/A7 BLOCKED、A-2 与阶段 B BLOCKED；本轮只关闭三个 P1，不修改已通过的 A8、A-1、A6、A12/A13。
+
+### P1-A5-01：偏好关闭后的投递边界与 Echo 自建日程语义
+
+- `Echo-backend/features/proactive_chat/domain/contact_policy.py`：`schedule` 按 `origin` 区分，Echo 自建日程受 `allow_spontaneous_chat` 约束；用户显式提醒仍只受总开关、Echo 排程开关、暂停/未回复/静默等既有规则约束。
+- `Echo-backend/features/proactive_chat/application/worker.py`：生成完成、产生持久化或外发副作用前重新读取最新用户偏好/暂停/静默状态，并重查任务仍归属当前用户与轮次；普通主动消息、提醒、Echo 自建日程、Presence Goal 均按最新状态重判，生成过程中关闭主动消息后不再落库或外发；保留既有显式提醒例外与 Fencing。
+- 测试 `Echo-backend/tests/test_a5_contact_preferences.py` 新增“生成期间切换偏好”和自建日程开关用例。
+
+### P1-A7-01：微信 202 前同步落库与渠道事件幂等
+
+- `Echo-backend/features/desktop/application/wechat_events.py` 新增 `persist_wechat_inbound_message`，在微信路由返回 202 前同步保存用户消息和图片附件；落库失败返回 503 且不创建后台任务。
+- `Echo-backend/features/chat/infrastructure/postgres_repositories.py` 新增 `add_inbound_message` 与 `append_assistant_turn`，并由 `chat/domain/repositories.py`、`chat/infrastructure/adapters.py`、`chat/public.py` 透出 `record_inbound_message`；复用 `(user_id, client_message_id)` 既有唯一索引与 `_wechat_client_message_id(chat, local_id, content, source_created_at)` 作为渠道事件幂等键。相同事件重试只回查已有记录并返回 `created=False`，不重复写入或派发后台生成；同键不同内容拒绝。
+- `Echo-backend/features/chat/application/generate_reply.py` 支持 `existing_user_message_id`：历史读取截止到该用户消息之前，生成完成只追加 assistant 轮，不重复写已持久化的用户消息和附件；旧文本生成路径保持兼容。
+
+### P1-A7-02：当前客户端/业务入口可回查原图
+
+- `Echo-backend/features/chat/infrastructure/postgres_repositories.py` 新增 `get_chat_message_detail_for_channel`（按用户、稳定消息 ID、`main_chat`、`active`、指定渠道回查，APP 兼容历史 NULL 渠道）并保留 `get_message_by_id` 兼容。
+- `Echo-backend/features/chat/domain/repositories.py`、`chat/infrastructure/adapters.py`、`chat/public.py` 透出详情查询；`Echo-backend/features/chat/interface/router.py` 新增 `GET /chat/messages/{message_id}?channel=app_chat`，鉴权使用现有 `get_current_user`，非法渠道 400、不存在/越权/非可见消息 404；`chat/interface/schemas.py` 新增 `ChatDetailContentPart` 的 `image` part。原列表接口继续只返回摘要，不改变历史默认契约。
+- 测试 `Echo-backend/tests/test_a7_wechat_images.py` 覆盖：202 前落库、持久化失败 503、事件重试不重复派发、既有 user id 只追加 assistant、详情接口按用户/渠道返回图片且保留摘要过滤。
+
+### 验证与未验证范围
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| 定向安全与图片/偏好测试 | `python -B -m pytest Echo-backend/tests/test_a5_contact_preferences.py Echo-backend/tests/test_a7_wechat_images.py Echo-backend/tests/test_chat_postgres_repository.py -q -rs` | **42 passed** |
+| 受影响 Agent/Chat/Proactive 回归（10 文件） | `python -B -m pytest Echo-backend/tests/test_a5_contact_preferences.py Echo-backend/tests/test_a7_wechat_images.py Echo-backend/tests/test_chat_postgres_repository.py Echo-backend/tests/test_channel_context_a8.py Echo-backend/tests/test_history_source_labels.py Echo-backend/tests/test_cross_channel_history.py Echo-backend/tests/test_internal_history_isolation.py Echo-backend/tests/test_summary_sources.py Echo-backend/tests/test_wechat_delivery.py Echo-backend/tests/test_agent_feature.py -q -rs` | **203 passed, 3 skipped, 14 subtests passed in 3.63s**（3 skip 为 `ECHO_A1_TEST_DATABASE_URL not set`） |
+| 全量后端 | `python -B -m pytest Echo-backend/tests -q -rs` | **944 passed, 153 skipped, 0 failed, 2 warnings, 238 subtests passed in 19.83s** |
+| 架构检查 | `python -B scripts/check_architecture.py` | **Architecture check passed** |
+| Diff 检查 | `git diff --check` | 通过（仅 LF/CRLF 提示） |
+
+- 首轮全量运行曾出现 4 个本机真实 AppContainer 集成环境失败（`test_host_isolation.py` 3 个文件 Worker 用例、`test_host_isolation_ops.py` 1 个命令用例；`CreateProcessW(AppContainer) failed: 5` 或 raw worker 访问临时路径被拒），未跳过或弱化；最终全量复跑这 4 项通过，结果为 **944 passed, 0 failed, 153 skipped**。153 skip 包含未配置数据库 URL（`ECHO_A1_TEST_DATABASE_URL` 110、`ECHO_A4_TEST_DATABASE_URL` 35、其他 1）及 `test_speaker_lab.py` 8 项（仅隔离实验库）。
+- 真实 PostgreSQL 隔离写入/回查测试因未配置数据库 URL 跳过（`ECHO_A1_TEST_DATABASE_URL` 等），本轮只证到内存/替身仓储和架构/接口单测；真实微信桥设备/客户端真机原图展示仍为 **NOT VERIFIED**，保留在 Follow-up。
+- 结论：**三个 P1 已 IMPLEMENTED / TESTED（本地定向、受影响回归、最终全量 0 failed）；A-2 与阶段 B 仍等待 Codex 定点复验，S3/S4 与阶段 C 状态不变，不 Push。**

@@ -159,6 +159,54 @@ class ChatConversationRepositoryAdapter(ChatConversationRepository):
     def count_user_messages(self, user_id: str, conversation_id: str) -> int:
         return postgres_repositories.count_user_messages(user_id, conversation_id)
 
+    def add_inbound_message(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message: str,
+        message_type: str = "text",
+        content_parts=(),
+        conversation_channel: str = CHAT_CHANNEL_APP,
+        visibility: str = CHAT_VISIBILITY_MAIN,
+        client_message_id: str | None = None,
+    ) -> tuple[int, str, bool]:
+        return postgres_repositories.add_inbound_message(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            message=message,
+            message_type=message_type,
+            content_parts=content_parts,
+            conversation_channel=conversation_channel,
+            visibility=visibility,
+            client_message_id=client_message_id,
+        )
+
+    def append_assistant_turn(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        user_message_id: int,
+        assistant_reply: str,
+        assistant_message_type: str = "text",
+        assistant_content_parts=(),
+        conversation_channel: str = CHAT_CHANNEL_APP,
+        visibility: str = CHAT_VISIBILITY_MAIN,
+        context_notes=(),
+    ) -> tuple[int, int]:
+        return postgres_repositories.append_assistant_turn(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            user_message_id=user_message_id,
+            assistant_reply=assistant_reply,
+            assistant_message_type=assistant_message_type,
+            assistant_content_parts=assistant_content_parts,
+            conversation_channel=conversation_channel,
+            visibility=visibility,
+            context_notes=context_notes,
+        )
+
     def list_recent_user_messages(
         self,
         user_id: str,

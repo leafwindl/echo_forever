@@ -199,6 +199,50 @@ class ProcessProactiveChatJobs:
                 return True
             if self._suppress_changed_spontaneous_job(job, schedule, "before_persistence"):
                 return True
+            # 生成耗时期间用户可能已经关闭自发消息或暂停联系；提交前按最新偏好重新判定，
+            # 显式用户日程继续由 decide_contact 的 explicit 分支保护。
+            preference, schedule, conversation_id = self.repository.load_job_context(job)
+            if job.schedule_id is not None and schedule is None:
+                self.repository.suppress_job(
+                    job.job_id,
+                    "schedule_deleted",
+                    lease_generation=job.lease_generation,
+                )
+                return True
+            if schedule is not None and schedule.status != "active":
+                self.repository.suppress_job(
+                    job.job_id,
+                    "schedule_inactive",
+                    lease_generation=job.lease_generation,
+                )
+                return True
+            latest_decision = decide_contact(
+                preference,
+                kind=(
+                    ContactKind.SPONTANEOUS
+                    if schedule is None
+                    else ContactKind.SCHEDULE
+                ),
+                now=datetime.now(UTC),
+                schedule_created_by=(
+                    schedule.created_by if schedule is not None else None
+                ),
+            )
+            if latest_decision.outcome == "suppress":
+                self.repository.suppress_job(
+                    job.job_id,
+                    latest_decision.reason,
+                    lease_generation=job.lease_generation,
+                )
+                return True
+            if latest_decision.outcome == "defer" and latest_decision.defer_until is not None:
+                self.repository.defer_job_to(
+                    job.job_id,
+                    latest_decision.defer_until,
+                    latest_decision.reason,
+                    lease_generation=job.lease_generation,
+                )
+                return True
             duplicate_checker = getattr(self.repository, "has_recent_assistant_content", None)
             if (
                 schedule is None
@@ -437,6 +481,24 @@ class ProcessProactiveChatJobs:
                     return True
                 segments = prepared.reply_segments
                 result_status, result_summary = "success", ""
+            # 生成或动作完成后再次读取最新偏好，禁止使用过期视图触发外部投递。
+            preference, _schedule, conversation_id = self.repository.load_job_context(job)
+            latest_decision = decide_contact(
+                preference,
+                kind=ContactKind.PRESENCE_GOAL,
+                now=datetime.now(UTC),
+            )
+            if latest_decision.outcome == "suppress":
+                self._settle_goal_suppressed(job, goal, latest_decision.reason)
+                return True
+            if latest_decision.outcome == "defer" and latest_decision.defer_until is not None:
+                self.repository.defer_job_to(
+                    job.job_id,
+                    latest_decision.defer_until,
+                    latest_decision.reason,
+                    lease_generation=job.lease_generation,
+                )
+                return True
             if pure_action:
                 # L0 只写内部历史；L1/L2 才接触用户。
                 from features.agent.public import get_action_spec, parse_action_kind

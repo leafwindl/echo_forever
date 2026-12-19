@@ -79,7 +79,17 @@ class ContactPolicyMatrixTests(unittest.TestCase):
             now=NOW,
             schedule_created_by="echo_agent",
         )
-        self.assertEqual(echo_decision.outcome, "send")
+        self.assertEqual(echo_decision.outcome, "suppress")
+        self.assertEqual(echo_decision.reason, "spontaneous_disabled")
+        for creator in ("system_policy", None):
+            policy_decision = decide_contact(
+                pref,
+                kind=ContactKind.SCHEDULE,
+                now=NOW,
+                schedule_created_by=creator,
+            )
+            self.assertEqual(policy_decision.outcome, "suppress")
+            self.assertEqual(policy_decision.reason, "spontaneous_disabled")
         explicit = decide_contact(
             pref,
             kind=ContactKind.SCHEDULE,
@@ -87,6 +97,13 @@ class ContactPolicyMatrixTests(unittest.TestCase):
             schedule_created_by="user_request",
         )
         self.assertEqual(explicit.outcome, "send")
+        allowed = decide_contact(
+            _prefs(allow_spontaneous_chat=True, quiet_start=time(0, 0), quiet_end=time(0, 0)),
+            kind=ContactKind.SCHEDULE,
+            now=NOW,
+            schedule_created_by="echo_agent",
+        )
+        self.assertEqual(allowed.outcome, "send")
 
     def test_echo_scheduling_toggle_only_blocks_echo_schedule(self):
         pref = _prefs(allow_echo_scheduling=False, quiet_start=time(0, 0), quiet_end=time(0, 0))
@@ -150,11 +167,22 @@ class ContactPolicyMatrixTests(unittest.TestCase):
 
 
 class _WorkerRepository:
-    def __init__(self, *, job, preference, schedule=None, goal=None):
+    def __init__(
+        self,
+        *,
+        job,
+        preference,
+        schedule=None,
+        goal=None,
+        preference_after_generation=None,
+    ):
         self.job = job
         self.preference = preference
         self.schedule = schedule
         self.goal = goal
+        self.preference_after_generation = preference_after_generation
+        self.load_calls = 0
+        self.persisted: list[dict[str, object]] = []
         self.suppressed: list[tuple[str, str]] = []
         self.goal_suppressed: list[tuple[str, str]] = []
 
@@ -165,7 +193,17 @@ class _WorkerRepository:
         return None
 
     def load_job_context(self, _job):
+        self.load_calls += 1
+        if self.load_calls > 1 and self.preference_after_generation is not None:
+            return self.preference_after_generation, self.schedule, "conversation_a"
         return self.preference, self.schedule, "conversation_a"
+
+    def count_goals_reported_today(self, _user_id):
+        return 0
+
+    def persist_delivery(self, **kwargs):
+        self.persisted.append(kwargs)
+        return []
 
     def spontaneous_job_context_changed(self, _job):
         return False
@@ -269,6 +307,87 @@ class ProactivePreferenceEnforcementTests(unittest.IsolatedAsyncioTestCase):
 
         generator.prepare.assert_awaited_once()
         self.assertIn(("job_a", "agent_skip"), repo.suppressed)
+
+    async def test_preference_disabled_during_generation_suppresses_before_persist(self):
+        pref = _prefs(quiet_start=time(0, 0), quiet_end=time(0, 0))
+        later_pref = _prefs(
+            allow_spontaneous_chat=False,
+            quiet_start=time(0, 0),
+            quiet_end=time(0, 0),
+        )
+        repo = _WorkerRepository(
+            job=_job(),
+            preference=pref,
+            preference_after_generation=later_pref,
+        )
+        worker, generator = _worker(repo)
+        generator.prepare.return_value = PreparedChatReply(
+            reply="问候", reply_segments=("问候",), error_code=None
+        )
+
+        await worker.run_once()
+
+        generator.prepare.assert_awaited_once()
+        self.assertGreaterEqual(repo.load_calls, 2)
+        self.assertEqual(repo.suppressed, [("job_a", "spontaneous_disabled")])
+        self.assertEqual(repo.persisted, [])
+
+    async def test_echo_schedule_disabled_during_generation_is_suppressed(self):
+        schedule = SimpleNamespace(
+            schedule_id="schedule_a", created_by="echo_agent", intent="问候", status="active"
+        )
+        pref = _prefs(allow_spontaneous_chat=True, quiet_start=time(0, 0), quiet_end=time(0, 0))
+        later_pref = _prefs(
+            allow_spontaneous_chat=False,
+            quiet_start=time(0, 0),
+            quiet_end=time(0, 0),
+        )
+        repo = _WorkerRepository(
+            job=_job(schedule_id="schedule_a"),
+            preference=pref,
+            schedule=schedule,
+            preference_after_generation=later_pref,
+        )
+        worker, generator = _worker(repo)
+        generator.prepare.return_value = PreparedChatReply(
+            reply="问候", reply_segments=("问候",), error_code=None
+        )
+
+        await worker.run_once()
+
+        self.assertEqual(repo.suppressed, [("job_a", "spontaneous_disabled")])
+        self.assertEqual(repo.persisted, [])
+
+    async def test_goal_suppressed_when_spontaneous_disabled_during_generation(self):
+        goal = SimpleNamespace(
+            goal_id="goal_a",
+            user_id="user_a",
+            intent="问候一下",
+            action_intent="",
+            plan="",
+        )
+        pref = _prefs(quiet_start=time(0, 0), quiet_end=time(0, 0))
+        later_pref = _prefs(
+            allow_spontaneous_chat=False,
+            quiet_start=time(0, 0),
+            quiet_end=time(0, 0),
+        )
+        repo = _WorkerRepository(
+            job=_job(goal_id="goal_a"),
+            preference=pref,
+            goal=goal,
+            preference_after_generation=later_pref,
+        )
+        worker, generator = _worker(repo)
+        generator.prepare.return_value = PreparedChatReply(
+            reply="问候", reply_segments=("问候",), error_code=None
+        )
+
+        await worker.run_once()
+
+        generator.prepare.assert_awaited_once()
+        self.assertEqual(repo.goal_suppressed, [("goal_a", "spontaneous_disabled")])
+        self.assertEqual(repo.persisted, [])
 
 
 class _PresencePolicy:

@@ -256,20 +256,36 @@ class GenerateChatReply:
         memory_enabled: bool = True,
         source_created_at: datetime | None = None,
         context_notes: tuple[ContextNote, ...] = (),
+        existing_user_message_id: int | None = None,
     ) -> ChatTurnResult:
-        user_message_id, assistant_message_id = self.conversation_repository.add_chat_turn(
-            user_id=clean_user_id,
-            conversation_id=resolved_conversation_id,
-            user_message=clean_message,
-            assistant_reply=reply,
-            user_message_type=user_message_type,
-            assistant_message_type=assistant_message_type,
-            user_content_parts=user_content_parts,
-            assistant_content_parts=assistant_content_parts,
-            conversation_channel=channel,
-            visibility=visibility,
-            context_notes=context_notes,
-        )
+        if existing_user_message_id is not None:
+            user_message_id, assistant_message_id = (
+                self.conversation_repository.append_assistant_turn(
+                    user_id=clean_user_id,
+                    conversation_id=resolved_conversation_id,
+                    user_message_id=existing_user_message_id,
+                    assistant_reply=reply,
+                    assistant_message_type=assistant_message_type,
+                    assistant_content_parts=assistant_content_parts,
+                    conversation_channel=channel,
+                    visibility=visibility,
+                    context_notes=context_notes,
+                )
+            )
+        else:
+            user_message_id, assistant_message_id = self.conversation_repository.add_chat_turn(
+                user_id=clean_user_id,
+                conversation_id=resolved_conversation_id,
+                user_message=clean_message,
+                assistant_reply=reply,
+                user_message_type=user_message_type,
+                assistant_message_type=assistant_message_type,
+                user_content_parts=user_content_parts,
+                assistant_content_parts=assistant_content_parts,
+                conversation_channel=channel,
+                visibility=visibility,
+                context_notes=context_notes,
+            )
         self._record_message_events(
             user_id=clean_user_id,
             conversation_id=resolved_conversation_id,
@@ -819,6 +835,7 @@ class GenerateChatReply:
         speaker_name: str | None = None,
         memory_enabled: bool = True,
         source_created_at: datetime | None = None,
+        existing_user_message_id: int | None = None,
     ) -> ChatTurnResult:
         clean_user_id = user_id.strip()
         clean_message = message.strip()
@@ -852,6 +869,7 @@ class GenerateChatReply:
             speaker_name=speaker_name,
             memory_enabled=memory_enabled,
             message_channel=message_channel,
+            history_before_message_id=existing_user_message_id,
         )
         logger.info(
             "LLM reply generated for user_id=%s text_length=%s duration_ms=%.1f",
@@ -884,6 +902,7 @@ class GenerateChatReply:
             memory_enabled=memory_enabled,
             source_created_at=source_created_at,
             context_notes=prepared.context_notes,
+            existing_user_message_id=existing_user_message_id,
         )
         result.sources = prepared.sources
         result.content_parts = prepared.content_parts

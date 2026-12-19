@@ -5,7 +5,7 @@ import sys
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -186,6 +186,7 @@ class AttachmentPersistenceTests(unittest.TestCase):
 class _CaptureConversationRepository:
     def __init__(self):
         self.turns = []
+        self.appended = []
         self.ensure_calls = []
 
     def ensure_conversation(self, user_id, conversation_id):
@@ -195,6 +196,10 @@ class _CaptureConversationRepository:
     def add_chat_turn(self, **kwargs):
         self.turns.append(kwargs)
         return 101, 102
+
+    def append_assistant_turn(self, **kwargs):
+        self.appended.append(kwargs)
+        return kwargs["user_message_id"], 202
 
 
 class _CaptureContextProvider:
@@ -300,6 +305,38 @@ class WeChatImageTurnTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(repository.turns[0]["user_content_parts"], existing)
 
+    async def test_existing_inbound_message_appends_reply_without_duplicate_user_turn(self):
+        repository = _CaptureConversationRepository()
+        provider = _CaptureContextProvider()
+        use_case = GenerateChatReply(
+            conversation_repository=repository,
+            context_provider=provider,
+            summary_updater=None,
+            memory_scheduler=None,
+            agent_orchestrator=_StaticAgentOrchestrator(),
+        )
+        image = normalize_inbound_image(PNG_BASE64)
+        with patch.object(generate_reply_module, "record_conversation_event"):
+            result = await use_case.execute(
+                user_id="user-1",
+                message="（微信）文件传输助手 给你发来图片",
+                conversation_id="conv-1",
+                user_images=(PNG_BASE64,),
+                message_channel="wechat",
+                memory_enabled=False,
+                existing_user_message_id=77,
+            )
+        self.assertEqual(result.reply, "看到了")
+        self.assertEqual(repository.turns, [])
+        self.assertEqual(len(repository.appended), 1)
+        appended = repository.appended[0]
+        self.assertEqual(appended["user_message_id"], 77)
+        self.assertEqual(appended["conversation_id"], "conv-1")
+        self.assertEqual(appended["assistant_reply"], "看到了")
+        self.assertEqual(appended["conversation_channel"], "wechat")
+        self.assertEqual(provider.calls[0]["history_before_message_id"], 77)
+        self.assertEqual(provider.calls[0]["images"], (image.data_url,))
+
 
 class WeChatEventRouterTests(unittest.IsolatedAsyncioTestCase):
     async def test_router_rejects_invalid_image_before_background_dispatch(self):
@@ -329,16 +366,190 @@ class WeChatEventRouterTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "features.desktop.interface.router.authenticate_desktop_node",
             return_value=SimpleNamespace(user_id="user-1"),
+        ), patch(
+            "features.desktop.interface.router.persist_wechat_inbound_message",
+            new=AsyncMock(return_value=(77, "conv-wechat-1", True)),
+        ) as persist:
+            result = await wechat_event(
+                {"chat": "文件传输助手", "content": "看图", "images": [PNG_BASE64]},
+                background,
+            )
+        self.assertEqual(result, {"ok": True})
+        persist.assert_awaited_once()
+        self.assertEqual(persist.await_args.kwargs["user_id"], "user-1")
+        self.assertEqual(persist.await_args.kwargs["chat"], "文件传输助手")
+        self.assertEqual(persist.await_args.kwargs["images"], (PNG_DATA_URL,))
+        self.assertEqual(len(background.tasks), 1)
+        task = background.tasks[0]
+        self.assertEqual(task.kwargs["images"], (PNG_DATA_URL,))
+        self.assertEqual(task.kwargs["user_id"], "user-1")
+        self.assertEqual(task.kwargs["existing_user_message_id"], 77)
+        self.assertEqual(task.kwargs["conversation_id"], "conv-wechat-1")
+        self.assertFalse(task.kwargs["use_async_queue"])
+
+    async def test_router_persists_before_background_dispatch(self):
+        from types import SimpleNamespace
+
+        from features.desktop.interface.router import wechat_event
+
+        background = BackgroundTasks()
+        observed_background_sizes = []
+
+        async def persist_then_return(**_kwargs):
+            observed_background_sizes.append(len(background.tasks))
+            return 88, "conv-wechat-2", True
+
+        with patch(
+            "features.desktop.interface.router.authenticate_desktop_node",
+            return_value=SimpleNamespace(user_id="user-1"),
+        ), patch(
+            "features.desktop.interface.router.persist_wechat_inbound_message",
+            side_effect=persist_then_return,
         ):
             result = await wechat_event(
                 {"chat": "文件传输助手", "content": "看图", "images": [PNG_BASE64]},
                 background,
             )
         self.assertEqual(result, {"ok": True})
+        self.assertEqual(observed_background_sizes, [0])
         self.assertEqual(len(background.tasks), 1)
-        task = background.tasks[0]
-        self.assertEqual(task.kwargs["images"], (PNG_DATA_URL,))
-        self.assertEqual(task.kwargs["user_id"], "user-1")
+        self.assertEqual(background.tasks[0].kwargs["existing_user_message_id"], 88)
+
+    async def test_router_does_not_dispatch_again_when_event_retry_is_existing(self):
+        from types import SimpleNamespace
+
+        from features.desktop.interface.router import wechat_event
+
+        background = BackgroundTasks()
+        with patch(
+            "features.desktop.interface.router.authenticate_desktop_node",
+            return_value=SimpleNamespace(user_id="user-1"),
+        ), patch(
+            "features.desktop.interface.router.persist_wechat_inbound_message",
+            new=AsyncMock(return_value=(77, "conv-wechat-1", False)),
+        ):
+            result = await wechat_event(
+                {"chat": "文件传输助手", "content": "看图", "images": [PNG_BASE64]},
+                background,
+            )
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(background.tasks, [])
+
+    async def test_router_returns_503_and_keeps_background_empty_when_persist_fails(self):
+        from types import SimpleNamespace
+
+        from features.desktop.interface.router import wechat_event
+
+        background = BackgroundTasks()
+        with patch(
+            "features.desktop.interface.router.authenticate_desktop_node",
+            return_value=SimpleNamespace(user_id="user-1"),
+        ), patch(
+            "features.desktop.interface.router.persist_wechat_inbound_message",
+            new=AsyncMock(side_effect=RuntimeError("database unavailable")),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await wechat_event(
+                    {"chat": "文件传输助手", "content": "看图", "images": [PNG_BASE64]},
+                    background,
+                )
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(raised.exception.detail, "chat persistence unavailable, retry later")
+        self.assertEqual(background.tasks, [])
+
+    async def test_persist_helper_records_wechat_image_content_part(self):
+        from features.agent.domain.entities import ContentPart
+        from features.desktop.application import wechat_events
+
+        with patch.object(
+            wechat_events,
+            "record_inbound_message",
+            return_value=(44, "conv-wechat-3", True),
+        ) as record:
+            result = await wechat_events.persist_wechat_inbound_message(
+                user_id="user-1",
+                chat="文件传输助手",
+                content="看图",
+                local_id="local-1",
+                images=(PNG_DATA_URL,),
+            )
+        self.assertEqual(result, (44, "conv-wechat-3", True))
+        record.assert_called_once()
+        kwargs = record.call_args.kwargs
+        self.assertEqual(kwargs["user_id"], "user-1")
+        self.assertEqual(kwargs["message_channel"], "wechat")
+        self.assertEqual(
+            kwargs["client_message_id"],
+            wechat_events._wechat_client_message_id("文件传输助手", "local-1", "看图", None),
+        )
+        self.assertEqual(
+            kwargs["content_parts"],
+            (ContentPart(type="image", url=PNG_DATA_URL),),
+        )
+
+
+class ChatMessageDetailTests(unittest.TestCase):
+    def test_public_lookup_validates_channel_and_scopes_user(self):
+        from features.chat import public as chat_public
+        from features.chat.domain.entities import ChatValidationError
+
+        with patch.object(
+            chat_public,
+            "get_chat_message_detail_for_channel",
+            return_value={"message_id": "msg_1"},
+        ) as lookup:
+            result = chat_public.get_chat_message_detail(
+                " user-1 ", " msg_1 ", channel="wechat"
+            )
+        self.assertEqual(result, {"message_id": "msg_1"})
+        lookup.assert_called_once_with("user-1", "msg_1", channel="wechat")
+        with self.assertRaises(ChatValidationError):
+            chat_public.get_chat_message_detail("user-1", "msg_1", channel="unknown")
+
+    def test_detail_route_requires_authentication_and_returns_image_part(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from features.chat.interface import router as chat_router
+        from shared.interface.dependencies import CurrentUser, get_current_user
+
+        app = FastAPI()
+        app.include_router(chat_router.router)
+        detail = {
+            "message_id": "msg_img",
+            "role": "user",
+            "message_type": "text",
+            "content": "看图",
+            "content_parts": [
+                {"type": "text", "text": "看图"},
+                {"type": "image", "url": PNG_DATA_URL},
+            ],
+            "sources": [],
+            "conversation_channel": "wechat",
+            "producer": "inbound",
+            "created_at": "2026-12-19T10:00:00+00:00",
+        }
+        with patch.object(
+            chat_router,
+            "get_chat_message_detail",
+            side_effect=lambda _user_id, message_id, channel: (
+                detail if message_id == "msg_img" and channel == "wechat" else None
+            ),
+        ):
+            client = TestClient(app)
+            unauth = client.get("/chat/messages/msg_img?channel=wechat")
+            self.assertEqual(unauth.status_code, 401)
+
+            app.dependency_overrides[get_current_user] = lambda: CurrentUser(user_id="user-1")
+            ok = client.get("/chat/messages/msg_img?channel=wechat")
+            self.assertEqual(ok.status_code, 200)
+            payload = ok.json()
+            self.assertEqual(payload["message_id"], "msg_img")
+            self.assertEqual(payload["content_parts"][1]["type"], "image")
+            self.assertEqual(payload["content_parts"][1]["url"], PNG_DATA_URL)
+
+            missing = client.get("/chat/messages/msg_other?channel=wechat")
+            self.assertEqual(missing.status_code, 404)
 
 
 if __name__ == "__main__":

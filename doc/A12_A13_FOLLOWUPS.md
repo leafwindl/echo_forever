@@ -151,3 +151,16 @@
   - P2：`_pending_transaction_for` 每次变更扫描全部受管事务清单，事务量很大时需索引/缓存优化；当前按目录规模线性扫描，不改变隔离语义。
   - P2：无有效清单或无法校验的孤立事务目录/冲突事务保留现场；后续可提供只读诊断/受控清理运维入口，不自动删除。
   - 环境/阶段阻断：真实 AppContainer 4 个集成用例仍受本机 `CreateProcessW(AppContainer) failed: 5` 阻断；可信处置入口、Desktop Interaction Worker、最小授权 IPC/重启防重放、真实 OS 子孙进程隔离实测、真实 APP 宿主确认与真机流程、真实微信入站全链仍未验证。**S3/S4 仍未完整通过，阶段 C 继续阻断，不 Push。**
+
+## 第十六轮状态：A-2 正确性 P1 修复（2026-12-19，基于 `ad58d05`/`b48a8e0`）
+
+- **本轮已修复（待 Codex 定点复验）**：
+  - P1-A5-01：`contact_policy.decide_contact` 将 Echo 自建日程纳入 `allow_spontaneous_chat`；`proactive_chat/application/worker.py` 在生成后、持久化/外发前重新读取最新偏好和任务归属，覆盖普通主动、提醒、Echo 自建日程与 Presence Goal，保留显式用户提醒例外及 Fencing。证据：`test_a5_contact_preferences.py` 新增生成期间偏好切换、自建日程开关用例。
+  - P1-A7-01：微信路由在 202 前调用 `persist_wechat_inbound_message` 同步写入用户消息和附件，失败返回 503 且不入后台任务；`add_inbound_message`/`record_inbound_message` 使用 `(user_id, client_message_id)` 唯一索引与 `_wechat_client_message_id(chat, local_id, content, source_created_at)` 幂等键；重试只返回已有记录且不再派发；`GenerateChatReply` 对既有 user id 只追加 assistant，历史截止到该消息之前。证据：`test_a7_wechat_images.py`、`test_chat_postgres_repository.py`。
+  - P1-A7-02：新增 `get_chat_message_detail_for_channel` 与 `GET /chat/messages/{message_id}?channel=app_chat`（`get_current_user` 鉴权，按用户/渠道/可见性过滤，返回 `image` detail part），原列表摘要不变。证据：`test_a7_wechat_images.py` 新详情/权限/渠道用例。
+- **本轮验证**：定向 42 passed；受影响 10 文件（命令见 `A_PHASE_2_CORRECTNESS_REPORT.md` 第八节）203 passed, 3 skipped, 14 subtests passed；最终全量后端 **944 passed, 153 skipped, 0 failed, 2 warnings, 238 subtests passed in 19.83s**（首轮曾出现真实 AppContainer 环境失败 4 项，未跳过/弱化，最终复跑全部通过）；`scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。真实 PostgreSQL 隔离写入/回查与真实微信桥/真机图片显示未运行，保持 **NOT VERIFIED**。
+- **Follow-up**：
+  - P2：微信入站事件幂等键目前由 `chat + local_id + content + source_created_at` 推导；若上游桥在重试时改写 `source_created_at` 或同一 local_id 被彻底复用，需桥侧稳定事件 ID 才能更强幂等（本轮按既有 `_wechat_client_message_id` 口径）。
+  - P2：原图回查当前返回 data URL 详情，客户端真机图片展示/缓存/大小预算仍未实现，不阻断后端复验。
+  - P2：A-2 真实 PostgreSQL 隔离写入与回查测试需要 `ECHO_A1_TEST_DATABASE_URL` 环境，本轮跳过，需在 CI/可用数据库环境补证。
+  - 阶段阻断不变：**A-2 等待 Codex 定点复验，S3/S4 与阶段 B/C 继续阻断，不 Push。**

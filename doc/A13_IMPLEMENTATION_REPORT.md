@@ -122,3 +122,11 @@
 - **后端回归（2026-12-18）**：定向 `test_a13_source_e2e.py test_a13_cancel_authorization.py test_trusted_confirmation.py test_trusted_reminder_confirmation.py test_host_isolation.py test_host_isolation_ops.py test_review_fixes.py -q -k "not AppContainer"` → **57 passed, 5 deselected**（包含网页、微信工具、OCR 三类已通过的真实工具装配到零外发回归；本轮未改其语义）。全量 `python -B -m pytest Echo-backend/tests -q` → **883 passed, 4 failed, 153 skipped**；4 failed 均为本机 AppContainer `CreateProcessW failed: 5` 环境阻断，非 A13 逻辑回归。`python -B scripts/check_architecture.py` 通过。
 - **行为与边界**：日程取消仍保留 A13-03 授权语义：主人语音无匹配一次性授权时返回 `untrusted_high_risk_requires_confirmation`；可由已认证 APP 在确认页查看服务端保存的操作/目标/参数并确认或拒绝，确认后仅执行绑定操作一次。确认请求当前仍为进程内存储（重启丢失、不跨进程），无 SSE 推送，客户端采用轮询；未在真机或模拟器上执行验收（当前 `adb` 无设备），因此**真实 APP 宿主真机确认流程、正反业务真机验收标 NOT VERIFIED**，Widget/API 测试不等同真机证据。
 - **结论边界**：本轮只完成文件提交最终对象绑定与最小客户端确认入口，未新增确认 UI 以外的授权框架、未改 ADR 状态；S4 完整验收与阶段 C 准入仍未通过（真实微信入站全链、真机确认验收、A12 Desktop Worker/最小授权 IPC/子进程隔离仍缺），不 Push，等待 Codex 验收。
+
+## 第十轮：A-2 正确性 P1 修复联动（2026-12-19，基于 `ad58d05`/`b48a8e0`）
+
+- **范围**：本轮只关闭 `CODEX_REVIEW_A_PHASE_2_CORRECTNESS.md` 的 A5/A7 三个 P1，不修改 A13 已通过的行为和测试契约（A13-03 取消授权、提醒快路径、工具路径确认、网页/微信/OCR 来源回归保持原样）。
+- **A5 偏好修复**：`contact_policy.py` 将 Echo 自建日程纳入 `allow_spontaneous_chat`；`worker.py` 在生成后、持久化/外发副作用前重读最新偏好与任务归属，覆盖普通主动、提醒、Echo 自建日程、Presence Goal，保留显式用户提醒例外和 Fencing。
+- **A7 图片持久化与回查**：微信路由在返回 202 前同步持久化用户消息与图片附件，失败返回 503；使用既有 `_wechat_client_message_id` 作为渠道事件幂等键并复用 `chat_messages(user_id, client_message_id)` 唯一索引，重试不重复写入/派发；`GenerateChatReply` 对既有 user id 只追加 assistant；新增 `GET /chat/messages/{message_id}?channel=app_chat` 受权详情接口，按账号/渠道返回原图引用，保留列表摘要。
+- **回归验证（本轮实际执行）**：定向 `test_a5_contact_preferences.py test_a7_wechat_images.py test_chat_postgres_repository.py` **42 passed**；受影响 10 文件（命令见 `A_PHASE_2_CORRECTNESS_REPORT.md` 第八节）**203 passed, 3 skipped, 14 subtests passed**；最终全量后端 **944 passed, 153 skipped, 0 failed, 2 warnings, 238 subtests passed in 19.83s**（首轮曾出现 4 个本机真实 AppContainer `CreateProcessW(AppContainer) failed: 5`/临时路径拒绝的环境失败，未跳过或弱化，最终复跑全部通过）；`scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。
+- **边界**：真实 PostgreSQL 隔离写入与接口回查测试因未配置 `ECHO_A1_TEST_DATABASE_URL` 等跳过，真实微信桥/客户端真机原图展示仍 **NOT VERIFIED**；A-2 待 Codex 定点复验，S3/S4 与阶段 C 状态不变，不 Push。

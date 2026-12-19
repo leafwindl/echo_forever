@@ -263,3 +263,12 @@
   - `test_startup_recovery_requires_matching_hash_and_owned_target`：备份被篡改时不动现场；修复备份后对真实半写目标仍保持冲突现场，不自动恢复。
 - **测试结果**：`ControlledFileCommitTests` **20 passed**；`test_host_isolation_ops.py` + `test_host_isolation.py` `-k "not AppContainer"` **40 passed, 5 deselected, 5 warnings**；全量后端 `python -B -m pytest Echo-backend/tests -q` → **893 passed, 4 failed, 153 skipped, 41 warnings**（27.22s）；4 个失败均为本机既有环境阻断 `CreateProcessW(AppContainer) failed: 5`（`test_host_isolation.py` 3 个真实文件 Worker 用例 + `test_host_isolation_ops.py` 1 个真实命令用例），未跳过或弱化；`python -B scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。未改动客户端，不涉及 Flutter/Harmony 复跑。
 - **未验证/阻断**：真实 AppContainer 4 个环境失败用例、可信处置/恢复入口、真实桌面交互 Worker、最小授权 IPC 与重启防重放、真实 APP 宿主确认与真机流程、真实微信入站全链路仍未验证；S3 原 11 项与 S4 六类矩阵其余状态不变。**S3/S4 仍未通过，阶段 C 继续阻断，不 Push，等待 Codex 定点复验。**
+
+## 第十六轮验证快照：A-2 正确性 P1 修复（2026-12-19，基于 `ad58d05`/`b48a8e0`）
+
+- **修复范围**：只处理 `CODEX_REVIEW_A_PHASE_2_CORRECTNESS.md` 的 P1-A5-01、P1-A7-01、P1-A7-02；A8 PASS 与 A1/A6/A12/A13 已通过项不改。
+- **回归证据**：
+  - A5：`test_a5_contact_preferences.py` 新增生成期间关闭主动聊天与 Echo 自建日程受 `allow_spontaneous_chat` 约束用例；`worker.py` 生成后副作用前重读最新偏好与任务归属，普通主动、提醒、Echo 自建日程、Presence Goal 均按最新状态重判，显式提醒例外/ Fencing 保留。
+  - A7：`test_a7_wechat_images.py` 覆盖 202 前落库、持久化失败 503、事件重试不重复派发、既有 user id 只追加 assistant、`GET /chat/messages/{message_id}?channel=app_chat` 按用户/渠道返回图片并保留列表摘要；`test_chat_postgres_repository.py` 新增真实仓储幂等测试（新增/命中已有/同键不同内容拒绝，隔离数据库未配置时跳过）。
+  - 定向 `test_a5_contact_preferences.py test_a7_wechat_images.py test_chat_postgres_repository.py` → **42 passed**；受影响 10 文件回归（命令见 `A_PHASE_2_CORRECTNESS_REPORT.md` 第八节）→ **203 passed, 3 skipped, 14 subtests passed**；最终全量后端 `python -B -m pytest Echo-backend/tests -q -rs` → **944 passed, 153 skipped, 0 failed, 2 warnings, 238 subtests passed in 19.83s**（首轮曾出现 4 个本机真实 AppContainer 环境失败：`CreateProcessW(AppContainer) failed: 5` 或 raw worker 临时路径拒绝，未跳过或弱化，最终复跑全部通过）；`python -B scripts/check_architecture.py` 通过；`git diff --check` 退出码 0。
+- **未验证/边界**：真实 PostgreSQL 隔离写入/回查（未配置 `ECHO_A1_TEST_DATABASE_URL` 等跳过的用例）、真实微信桥图片入站与客户端真机原图展示、真实模型采样仍未验证；S3/S4 矩阵保持原状态，**阶段 B/C 继续阻断，不 Push，等待 Codex 定点复验。**

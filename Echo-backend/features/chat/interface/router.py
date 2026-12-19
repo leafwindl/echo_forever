@@ -30,6 +30,7 @@ from features.chat.interface.schemas import (
     ChatAcceptedTurnResponse,
     ChatConfirmationResponse,
     ChatContentPart,
+    ChatMessageDetailResponse,
     ChatHistoryMessageResponse,
     ChatHistoryResponse,
     ChatMessageAcceptedResponse,
@@ -39,6 +40,7 @@ from features.chat.interface.schemas import (
 from features.chat.public import (
     accept_chat_message,
     clear_chat_context,
+    get_chat_message_detail,
     list_chat_messages,
 )
 from features.stickers.infrastructure.postgres_repository import PostgresStickerRepository
@@ -118,6 +120,31 @@ def chat_messages(
         next_before_id=page.next_before_id,
         next_after_id=page.next_after_id,
     )
+
+
+@router.get("/messages/{stable_message_id}", response_model=ChatMessageDetailResponse)
+def chat_message_detail(
+    stable_message_id: str,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+    channel: str = Query(default="app_chat"),
+):
+    try:
+        detail = get_chat_message_detail(
+            current_user.user_id,
+            stable_message_id,
+            channel=channel,
+        )
+    except ChatValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="message not found",
+        )
+    return ChatMessageDetailResponse(**detail)
 
 
 @router.post(

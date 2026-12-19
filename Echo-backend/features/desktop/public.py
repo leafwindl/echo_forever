@@ -59,6 +59,8 @@ async def relay_wechat_message(
     images: tuple[str, ...] = (),
     source_created_at: datetime | None = None,
     use_async_queue: bool = False,
+    existing_user_message_id: int | None = None,
+    conversation_id: str | None = None,
 ) -> None:
     """微信桥事件入口：Echo 回复后把结果发回微信。"""
     # 延迟导入：wechat_events 依赖 chat.public，而 chat 侧也可能导入 desktop
@@ -73,6 +75,31 @@ async def relay_wechat_message(
         images=images,
         source_created_at=source_created_at,
         use_async_queue=use_async_queue,
+        existing_user_message_id=existing_user_message_id,
+        conversation_id=conversation_id,
+    )
+
+
+async def persist_wechat_inbound_message(
+    *,
+    user_id: str,
+    chat: str,
+    content: str,
+    local_id: int,
+    images: tuple[str, ...] = (),
+    source_created_at: datetime | None = None,
+) -> tuple[int, str, bool]:
+    from features.desktop.application.wechat_events import (
+        persist_wechat_inbound_message as _persist,
+    )
+
+    return await _persist(
+        user_id=user_id,
+        chat=chat,
+        content=content,
+        local_id=local_id,
+        images=images,
+        source_created_at=source_created_at,
     )
 
 

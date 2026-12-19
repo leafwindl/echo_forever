@@ -507,6 +507,140 @@ def add_chat_turn(
         return user_message_id, assistant_message_id
 
 
+def add_inbound_message(
+    *,
+    user_id: str,
+    conversation_id: str,
+    message: str,
+    message_type: str = "text",
+    content_parts: tuple[ContentPart, ...] = (),
+    conversation_channel: str = CHAT_CHANNEL_APP,
+    visibility: str = CHAT_VISIBILITY_MAIN,
+    client_message_id: str | None = None,
+) -> tuple[int, str, bool]:
+    """先持久化已接收的用户消息；同一渠道事件重试只命中已有记录。"""
+
+    def existing_row(conn):
+        if not client_message_id:
+            return None
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, conversation_id, role, content
+                FROM chat_messages
+                WHERE user_id = %s AND client_message_id = %s
+                LIMIT 1
+                """,
+                (user_id, client_message_id),
+            )
+            return cursor.fetchone()
+
+    def existing_result(row) -> tuple[int, str, bool]:
+        if str(row["role"]) != "user" or str(row["content"]) != message:
+            raise ValueError(
+                "client_message_id cannot be reused with different chat content"
+            )
+        return int(row["id"]), str(row["conversation_id"]), False
+
+    try:
+        with transaction() as conn:
+            existing = existing_row(conn)
+            if existing is not None:
+                return existing_result(existing)
+            message_id, stable_message_id = _add_message_record(
+                user_id=user_id,
+                role="user",
+                content=message,
+                conversation_id=conversation_id,
+                message_type=message_type,
+                conn=conn,
+                client_message_id=client_message_id,
+                conversation_channel=conversation_channel,
+                visibility=visibility,
+                producer="inbound",
+            )
+            _add_message_attachments(
+                conn,
+                user_id,
+                stable_message_id,
+                content_parts,
+                position_offset=1 if message else 0,
+            )
+            return message_id, conversation_id, True
+    except ValueError:
+        raise
+    except Exception:
+        # 并发重试可能同时插入同一事件；唯一索引兜底后回查已提交记录。
+        if not client_message_id:
+            raise
+        with get_connection() as conn:
+            existing = existing_row(conn)
+        if existing is None:
+            raise
+        return existing_result(existing)
+
+
+def append_assistant_turn(
+    *,
+    user_id: str,
+    conversation_id: str,
+    user_message_id: int,
+    assistant_reply: str,
+    assistant_message_type: str = "text",
+    assistant_content_parts: tuple[ContentPart, ...] = (),
+    conversation_channel: str = CHAT_CHANNEL_APP,
+    visibility: str = CHAT_VISIBILITY_MAIN,
+    context_notes: tuple[ContextNote, ...] = (),
+) -> tuple[int, int]:
+    """给已经持久化的用户消息追加一次助手回复，不重复插入用户消息。"""
+    with transaction() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, conversation_channel, visibility
+                FROM chat_messages
+                WHERE id = %s
+                  AND user_id = %s
+                  AND conversation_id = %s
+                  AND role = 'user'
+                  AND status = 'active'
+                """,
+                (user_message_id, user_id, conversation_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise ValueError("User message is unavailable for assistant reply")
+        actual_channel = str(row["conversation_channel"] or conversation_channel)
+        actual_visibility = str(row["visibility"] or visibility)
+        assistant_message_id, assistant_stable_message_id = _add_message_record(
+            user_id=user_id,
+            role="assistant",
+            content=assistant_reply,
+            conversation_id=conversation_id,
+            message_type=assistant_message_type,
+            conn=conn,
+            in_reply_to_message_id=user_message_id,
+            conversation_channel=actual_channel,
+            visibility=actual_visibility,
+            producer="agent",
+        )
+        _add_message_attachments(
+            conn,
+            user_id,
+            assistant_stable_message_id,
+            assistant_content_parts,
+            position_offset=1 if assistant_reply else 0,
+        )
+        _add_context_notes(
+            conn,
+            user_id,
+            assistant_stable_message_id,
+            context_notes,
+            position_offset=100,
+        )
+        return user_message_id, assistant_message_id
+
+
 def count_user_messages(user_id: str, conversation_id: str) -> int:
     with get_connection() as conn, conn.cursor() as cursor:
         cursor.execute(
@@ -826,7 +960,46 @@ def get_message_by_id(user_id: str, message_id: str) -> dict[str, object] | None
             return None
         attachments = _load_message_attachments(conn, user_id, [clean_message_id])
 
-    attachment_rows = attachments.get(clean_message_id, ())
+    return _message_detail_payload(row, attachments.get(clean_message_id, ()))
+
+
+def get_chat_message_detail_for_channel(
+    user_id: str,
+    message_id: str,
+    *,
+    channel: str = CHAT_CHANNEL_APP,
+) -> dict[str, object] | None:
+    """供当前账号回查自己某频道的主聊天消息（含图片附件）。"""
+    clean_message_id = message_id.strip()
+    if not clean_message_id:
+        return None
+    with get_connection() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT id, message_id, role, content, message_type, created_at,
+                   conversation_channel, producer, in_reply_to_message_id,
+                   agent_turn_id, reply_group_id, sequence_in_group
+            FROM chat_messages
+            WHERE user_id = %s AND message_id = %s
+              AND visibility = 'main_chat' AND status = 'active'
+              AND (
+                  conversation_channel = %s
+                  OR (%s = 'app_chat' AND conversation_channel IS NULL)
+              )
+            """,
+            (user_id, clean_message_id, channel, channel),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        attachments = _load_message_attachments(conn, user_id, [clean_message_id])
+    return _message_detail_payload(row, attachments.get(clean_message_id, ()))
+
+
+def _message_detail_payload(
+    row: dict[str, object],
+    attachment_rows: tuple[dict[str, object], ...],
+) -> dict[str, object]:
     return {
         "message_id": str(row["message_id"]),
         "internal_id": int(row["id"]),

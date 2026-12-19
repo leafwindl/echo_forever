@@ -38,6 +38,33 @@ class ChatConversationRepository(Protocol):
         context_notes: tuple[ContextNote, ...] = (),
     ) -> tuple[int, int]: ...
 
+    def add_inbound_message(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message: str,
+        message_type: str = "text",
+        content_parts: tuple[ContentPart, ...] = (),
+        conversation_channel: str = CHAT_CHANNEL_APP,
+        visibility: str = CHAT_VISIBILITY_MAIN,
+        client_message_id: str | None = None,
+    ) -> tuple[int, str, bool]: ...
+
+    def append_assistant_turn(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        user_message_id: int,
+        assistant_reply: str,
+        assistant_message_type: str = "text",
+        assistant_content_parts: tuple[ContentPart, ...] = (),
+        conversation_channel: str = CHAT_CHANNEL_APP,
+        visibility: str = CHAT_VISIBILITY_MAIN,
+        context_notes: tuple[ContextNote, ...] = (),
+    ) -> tuple[int, int]: ...
+
     def count_user_messages(self, user_id: str, conversation_id: str) -> int: ...
 
     def list_recent_user_messages(

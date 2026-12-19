@@ -13,6 +13,7 @@ from features.agent.domain.entities import (
 )
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
+    CHAT_CHANNEL_DEVICE,
     CHAT_CHANNEL_WECHAT,
     CHAT_VISIBILITY_MAIN,
     ChatContextClearResult,
@@ -48,6 +49,7 @@ from features.chat.infrastructure.container import (
 from features.chat.infrastructure.events import ChatEvent, get_chat_event_broker
 from features.chat.infrastructure.postgres_repositories import (
     add_external_assistant_message,
+    get_chat_message_detail_for_channel,
     list_recent_assistant_contents,
 )
 from features.chat.infrastructure.postgres_repositories import (
@@ -152,6 +154,33 @@ def list_chat_messages(
     )
 
 
+def get_chat_message_detail(
+    user_id: str,
+    stable_message_id: str,
+    *,
+    channel: str = CHAT_CHANNEL_APP,
+) -> dict[str, object] | None:
+    """当前登录账号回查自己某频道的消息详情（含图片内容，受频道约束）。"""
+    clean_user_id = user_id.strip()
+    clean_message_id = stable_message_id.strip()
+    clean_channel = channel.strip() or CHAT_CHANNEL_APP
+    if not clean_user_id:
+        return None
+    if clean_channel not in {
+        CHAT_CHANNEL_APP,
+        CHAT_CHANNEL_WECHAT,
+        CHAT_CHANNEL_DEVICE,
+    }:
+        raise ChatValidationError("unsupported message channel")
+    if not clean_message_id:
+        return None
+    return get_chat_message_detail_for_channel(
+        clean_user_id,
+        clean_message_id,
+        channel=clean_channel,
+    )
+
+
 def build_chat_delivery_items(
     reply_segments: tuple[str, ...],
     content_parts: tuple[ContentPart, ...],
@@ -211,6 +240,7 @@ async def generate_chat_reply(
     speaker_name: str | None = None,
     memory_enabled: bool = True,
     source_created_at: datetime | None = None,
+    existing_user_message_id: int | None = None,
 ) -> ChatTurnResult:
     use_case = get_generate_chat_reply_use_case()
     return await use_case.execute(
@@ -233,6 +263,36 @@ async def generate_chat_reply(
         speaker_name=speaker_name,
         memory_enabled=memory_enabled,
         source_created_at=source_created_at,
+        existing_user_message_id=existing_user_message_id,
+    )
+
+
+def record_inbound_message(
+    *,
+    user_id: str,
+    message: str,
+    message_type: str = "text",
+    content_parts: tuple[ContentPart, ...] = (),
+    message_channel: str = CHAT_CHANNEL_APP,
+    conversation_id: str | None = None,
+    client_message_id: str | None = None,
+) -> tuple[int, str, bool]:
+    """同步保存已接收的用户消息（含附件），返回 (message_id, conversation_id, created)。"""
+    use_case = get_generate_chat_reply_use_case()
+    repository = use_case.conversation_repository
+    resolved_conversation_id = (
+        repository.ensure_conversation(user_id, conversation_id)
+        if conversation_id
+        else repository.get_or_create_active_conversation(user_id)
+    )
+    return repository.add_inbound_message(
+        user_id=user_id,
+        conversation_id=resolved_conversation_id,
+        message=message,
+        message_type=message_type,
+        content_parts=content_parts,
+        conversation_channel=message_channel,
+        client_message_id=client_message_id,
     )
 
 

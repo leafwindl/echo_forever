@@ -12,11 +12,13 @@ from urllib.parse import urlsplit
 
 from features.chat.public import (
     CHAT_CHANNEL_WECHAT,
+    ContentPart,
     DeliveryItem,
     accept_chat_message,
     build_chat_delivery_items,
     compose_reply_text,
     generate_chat_reply,
+    record_inbound_message,
 )
 from features.desktop.application.desktop_service import DesktopService
 from features.desktop.application.remote_command import run_remote_command
@@ -239,6 +241,8 @@ async def handle_wechat_message(
     images: tuple[str, ...] = (),
     source_created_at: datetime | None = None,
     use_async_queue: bool = False,
+    existing_user_message_id: int | None = None,
+    conversation_id: str | None = None,
 ) -> None:
     """把微信新消息交给 Echo，回复按回复分段逐条发回微信。
 
@@ -255,6 +259,8 @@ async def handle_wechat_message(
             images=images,
             source_created_at=source_created_at,
             use_async_queue=use_async_queue,
+            existing_user_message_id=existing_user_message_id,
+            conversation_id=conversation_id,
         )
 
 
@@ -301,6 +307,36 @@ async def enqueue_wechat_message(
     )
 
 
+async def persist_wechat_inbound_message(
+    *,
+    user_id: str,
+    chat: str,
+    content: str,
+    local_id: int,
+    images: tuple[str, ...] = (),
+    source_created_at: datetime | None = None,
+) -> tuple[int, str, bool]:
+    """在返回 202 之前同步保存微信用户消息和图片附件。
+
+    同一条微信渠道事件重试时复用既有幂等键，只返回已有记录，不重复写入。
+    """
+    message_text = _build_wechat_message_text(chat, content, images)
+    content_parts = tuple(
+        ContentPart(type="image", url=image_url) for image_url in images
+    )
+    return await asyncio.to_thread(
+        record_inbound_message,
+        user_id=user_id,
+        message=message_text,
+        message_type="text",
+        content_parts=content_parts,
+        message_channel=CHAT_CHANNEL_WECHAT,
+        client_message_id=_wechat_client_message_id(
+            chat, local_id, content, source_created_at
+        ),
+    )
+
+
 async def _handle_wechat_message_locked(
     *,
     service: DesktopService,
@@ -311,6 +347,8 @@ async def _handle_wechat_message_locked(
     images: tuple[str, ...] = (),
     source_created_at: datetime | None = None,
     use_async_queue: bool = False,
+    existing_user_message_id: int | None = None,
+    conversation_id: str | None = None,
 ) -> None:
     try:
         message_text = _build_wechat_message_text(chat, content, images)
@@ -338,10 +376,12 @@ async def _handle_wechat_message_locked(
         result = await generate_chat_reply(
             user_id,
             message=message_text,
+            conversation_id=conversation_id,
             conversation_mode="chat",
             user_images=images,
             message_channel=CHAT_CHANNEL_WECHAT,
             source_created_at=source_created_at,
+            existing_user_message_id=existing_user_message_id,
         )
         segments = tuple(
             segment.strip() for segment in result.reply_segments if segment.strip()
