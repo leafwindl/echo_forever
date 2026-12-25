@@ -1,4 +1,4 @@
-"""A8：当前渠道能力声明、历史来源前缀与模型复读标签容错。"""
+"""A8：当前渠道能力声明、独立历史来源与模型复读标签容错。"""
 
 from __future__ import annotations
 
@@ -64,12 +64,18 @@ class ChannelContextAssemblyTests(unittest.IsolatedAsyncioTestCase):
         history = [
             {
                 "role": "user",
-                "content": "来自主客户端：今天怎么样",
+                "content": "今天怎么样",
                 "local_time": "2026-12-15T10:00:01+08:00",
                 "conversation_channel": "app_chat",
                 "producer": "inbound",
                 "has_attachments": False,
-            }
+            },
+            {
+                "role": "assistant",
+                "content": "我刚才在看书",
+                "conversation_channel": "wechat",
+                "producer": "agent",
+            },
         ]
 
         async def fake_memories(user_id, user_message):
@@ -136,10 +142,15 @@ class ChannelContextAssemblyTests(unittest.IsolatedAsyncioTestCase):
         payload = json.loads(channel_blocks[0].split("渠道能力=", 1)[1])
         self.assertEqual(payload["channel"], "wechat")
         self.assertEqual(payload["max_stickers"], 1)
-        # 历史中的来源标签仍保留自身溯源，不被当前渠道覆盖。
+        blocks = [m["content"] for m in context.messages if m["role"] == "system"
+                  and "历史对话的来源" in m["content"]]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(json.loads(blocks[0].split("\n")[-1]), ["第1条，用户，主客户端", "第2条，Echo，微信端"])
+        self.assertIn({"role": "assistant", "content": "我刚才在看书"}, context.messages)
+        self.assertIn({"role": "user", "content": "今天怎么样"}, context.messages)
         self.assertEqual(
             context.history_messages[0]["content"],
-            "来自主客户端：今天怎么样",
+            "今天怎么样",
         )
 
     async def test_device_voice_context_declares_spoken_text_only(self):
@@ -195,7 +206,30 @@ class EchoedLabelAndProtocolTests(unittest.TestCase):
             build_natural_delivery_plan("[微信端] 你好。", "call").text_segments,
             ("你好。",),
         )
-        validate_agent_delivery_segments(("[微信端] 你好呀。", "[笑] 你好呀。"))
+        with self.assertRaises(AgentDeliveryPlanError):
+            validate_agent_delivery_segments(("[微信端] 你好呀。",))
+
+    def test_chat_beats_are_cleaned_before_deduplication(self):
+        from features.agent.infrastructure.tools.beat_tools import _clean_beats
+
+        self.assertEqual(_clean_beats(["来自主客户端：你好", "来自微信端：", "来自设备：晚安"]),
+                         ("你好", "晚安"))
+        for beats in (["来自主客户端："], ["来自微信端：你好", "你好"]):
+            with self.assertRaises(ValueError):
+                _clean_beats(beats)
+
+    def test_clean_each_segment_and_validate_again(self):
+        raw = "来自主客户端：哦，原来是想找我聊天啊\n来自微信端: ［设备］ 行吧\n来自主客户端："
+        self.assertEqual(build_natural_delivery_plan(raw, "chat").text_segments,
+                         ("哦，原来是想找我聊天啊", "行吧"))
+        self.assertEqual(build_natural_delivery_plan(
+            "你好\n来自设备：晚安", "call"
+        ).reply_text, "你好\n晚安")
+        for text in ("来自主客户端：", "来自设备：[]", "你好\n来自微信端：你好"):
+            with self.subTest(text=text), self.assertRaises(AgentDeliveryPlanError):
+                build_natural_delivery_plan(text, "chat")
+        for text in ("你在主客户端吗？", "我说的是来自微信端：你好", "来自朋友：你好"):
+            self.assertEqual(strip_echoed_history_labels(text), text)
 
     def test_still_rejects_json_arrays_and_structural_markers(self):
         invalid_outputs = (
@@ -233,7 +267,7 @@ class PrepareWithEchoedLabelTests(unittest.IsolatedAsyncioTestCase):
             ):
                 return AgentTurnResult(
                     reply_text="[微信端] 你好呀。",
-                    reply_segments=("[微信端] 你好呀。",),
+                    reply_segments=("来自主客户端：你好呀。", "来自微信端："),
                 )
 
         use_case = GenerateChatReply(

@@ -6,6 +6,7 @@ import zlib
 from dataclasses import dataclass
 
 from features.agent.domain.entities import ContentPart
+from shared.prompting.history_sources import strip_echoed_history_labels
 
 _NATURAL_DELIVERY_MODES = frozenset({"chat", "proactive"})
 _STICKER_PLACEMENTS = frozenset({"before_text", "after_text"})
@@ -13,10 +14,6 @@ _NATURAL_MAX_TEXT_SEGMENTS = 10
 _NATURAL_SEGMENT_TARGET_CHARS = 180
 _NATURAL_SHORT_SPLIT_MIN_CHARS = 45
 _NATURAL_SHORT_SPLIT_PERCENT = 55
-_ECHOED_HISTORY_LABEL = re.compile(
-    r"^\s*[\[\uff3b]\s*(?:主客户端|微信端|设备|B站自主|主动活动|主动消息|系统)"
-    r"\s*[\]\uff3d]\s*"
-)
 _JSON_ARRAY_PREFIX = re.compile(
     r"^\[\s*(?:[\[\]{}\"'\d]|true\b|false\b|null\b)"
 )
@@ -149,7 +146,9 @@ def validate_agent_delivery_segments(segments: tuple[str, ...]) -> None:
 def _validate_delivery_segment(segment: str) -> None:
     normalized = unicodedata.normalize("NFKC", segment)
     unstamped = strip_echoed_history_labels(normalized)
-    if _looks_like_protocol_prefix(unstamped):
+    if unstamped != normalized:
+        raise AgentDeliveryPlanError("Delivery leaked a history source label")
+    if _looks_like_protocol_prefix(normalized):
         raise AgentDeliveryPlanError("Delivery contains protocol-like output")
     if _INTERNAL_CONTEXT_MARKER.search(normalized):
         raise AgentDeliveryPlanError("Delivery leaked internal time context")
@@ -159,16 +158,6 @@ def _validate_delivery_segment(segment: str) -> None:
         raise AgentDeliveryPlanError("Delivery contains an internal identifier")
     if _INTERNAL_CONTROL_MARKER.search(normalized):
         raise AgentDeliveryPlanError("Delivery leaked internal control context")
-
-
-def strip_echoed_history_labels(text: str) -> str:
-    """去掉模型复读的历史来源标签；当前渠道由服务端能力块声明。"""
-    cleaned = text
-    while True:
-        match = _ECHOED_HISTORY_LABEL.match(cleaned)
-        if match is None:
-            return cleaned
-        cleaned = cleaned[match.end():]
 
 
 def _looks_like_protocol_prefix(text: str) -> bool:
@@ -244,8 +233,13 @@ def build_natural_delivery_plan(
         segments.extend(
             [paragraph] if preserve_layout else _split_natural_paragraph(paragraph)
         )
-    segments = _fit_segment_limit(segments)
-    normalized = tuple(segment.strip() for segment in segments if segment.strip())
+    segments = [
+        cleaned for segment in segments
+        if (cleaned := strip_echoed_history_labels(segment.strip()).strip())
+    ]
+    if not segments and not allow_empty:
+        raise AgentDeliveryPlanError("Natural delivery output is empty")
+    normalized = tuple(_fit_segment_limit(segments))
     validate_agent_delivery_segments(normalized)
     return AgentDeliveryPlan(normalized, sticker_placement)
 

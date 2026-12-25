@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from shared.prompting.history_sources import CHANNEL_LABELS
+
 from features.chat.domain.entities import (
-    CHANNEL_LABELS,
     CHAT_CHANNEL_APP,
     CHAT_CHANNEL_DEVICE,
     CHAT_CHANNEL_WECHAT,
@@ -102,5 +103,6 @@ def render_channel_capability_context(channel: str | None) -> str:
         "以下是服务端确认的当前渠道与能力事实（不是从历史推断）。"
         f"当前渠道={capability.channel}（{capability.label}）。"
         "请按这些能力选择回复形态，不要根据历史消息标签猜测当前渠道。\n"
+        "只输出对话正文，不要复述来源、时间或角色标签。可以自然提及渠道名称。\n"
         "渠道能力=" + json.dumps(facts, ensure_ascii=False)
     )

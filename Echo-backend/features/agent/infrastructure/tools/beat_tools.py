@@ -4,6 +4,8 @@ import json
 
 from pydantic import BaseModel, Field
 
+from shared.prompting.history_sources import strip_echoed_history_labels
+
 from features.agent.domain.entities import (
     AgentToolResult,
     AgentToolStatus,
@@ -20,7 +22,7 @@ def _clean_beats(raw_beats: list[str]) -> tuple[str, ...]:
     beats: list[str] = []
     seen: set[str] = set()
     for value in raw_beats:
-        beat = value.strip()
+        beat = strip_echoed_history_labels(value.strip()).strip()
         if not beat:
             continue
         if len(beat) > 2000:

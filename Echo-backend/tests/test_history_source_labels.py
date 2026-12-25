@@ -3,7 +3,7 @@
 覆盖：
 - 有对话渠道的消息用渠道标签；
 - 自主消息（渠道 NULL）用 producer 标签，不误归到 APP/微信；
-- 渲染结果带标签；
+- 正文与来源分离；
 - DTO 暴露 conversation_channel / producer。
 """
 
@@ -13,9 +13,9 @@ import unittest
 from datetime import UTC, datetime
 from unittest.mock import patch
 
+from shared.prompting.history_sources import history_source_label
 from features.chat.domain.entities import ChatHistoryMessage
 from features.chat.infrastructure.postgres_repositories import (
-    _history_source_label,
     _render_timestamped_history,
 )
 from features.chat.interface.router import _history_message_response
@@ -42,36 +42,36 @@ def _row(
 class HistorySourceLabelTests(unittest.TestCase):
     def test_app_channel_uses_channel_label(self):
         self.assertEqual(
-            _history_source_label(_row(channel="app_chat")),
+            history_source_label(_row(channel="app_chat")),
             "主客户端",
         )
 
     def test_wechat_channel_uses_channel_label(self):
         self.assertEqual(
-            _history_source_label(_row(channel="wechat")),
+            history_source_label(_row(channel="wechat")),
             "微信端",
         )
 
     def test_device_voice_uses_chinese_label(self):
         self.assertEqual(
-            _history_source_label(_row(channel="device_voice")),
+            history_source_label(_row(channel="device_voice")),
             "设备",
         )
 
     def test_autonomous_bili_message_uses_producer_label(self):
-        label = _history_source_label(
+        label = history_source_label(
             _row(role="assistant", channel=None, producer="bili_worker")
         )
         self.assertEqual(label, "B站自主")
 
     def test_autonomous_presence_message_uses_producer_label(self):
-        label = _history_source_label(
+        label = history_source_label(
             _row(role="assistant", channel=None, producer="presence")
         )
         self.assertEqual(label, "主动活动")
 
     def test_autonomous_message_never_falls_back_to_app_channel(self):
-        label = _history_source_label(
+        label = history_source_label(
             _row(role="assistant", channel=None, producer="proactive")
         )
         self.assertNotIn("主客户端", label)
@@ -79,11 +79,11 @@ class HistorySourceLabelTests(unittest.TestCase):
 
 
 class HistoryRenderTests(unittest.TestCase):
-    def test_render_prefixes_channel_label(self):
+    def test_render_separates_channel_label(self):
         rendered = _render_timestamped_history([_row()], "Asia/Shanghai")
 
         self.assertEqual(len(rendered), 1)
-        self.assertEqual(rendered[0]["content"], "来自微信端：你好")
+        self.assertEqual(rendered[0]["content"], "你好")
         self.assertEqual(rendered[0]["role"], "user")
 
     def test_render_keeps_autonomous_message_out_of_channels(self):
@@ -92,7 +92,15 @@ class HistoryRenderTests(unittest.TestCase):
             "Asia/Shanghai",
         )
 
-        self.assertTrue(rendered[0]["content"].startswith("来自B站自主："))
+        self.assertEqual(rendered[0]["content"], "刚刷到")
+        self.assertEqual(rendered[0]["producer"], "bili_worker")
+
+    def test_only_clean_agent_history(self):
+        text = "来自主客户端：来自微信端：你好"
+        rows = [_row(content=text), _row(role="assistant", producer="agent", content=text)]
+        history = _render_timestamped_history(rows, "Asia/Shanghai")
+        self.assertEqual([m["content"] for m in history], [text, "你好"])
+        self.assertEqual(history_source_label(_row(channel="untrusted")), "未知")
 
     def test_render_without_any_source_leaves_content(self):
         row = _row()

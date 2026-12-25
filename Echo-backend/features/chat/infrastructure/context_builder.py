@@ -4,6 +4,7 @@ import re
 from datetime import UTC, datetime
 
 from shared.config import settings
+from shared.prompting.history_sources import history_source_label
 from shared.prompting.renderer import (
     PERSONA_ANCHOR_POLICY,
     estimate_prompt_tokens,
@@ -449,6 +450,7 @@ async def build_chat_context(
         )
     )
     history_times: list[dict[str, str]] = []
+    history_sources: list[str] = []
     cleaned_history: list[dict[str, str]] = []
     untrusted_sources: list[UntrustedSource] = []
     if summary_text:
@@ -457,6 +459,8 @@ async def build_chat_context(
             UntrustedSource(source_type="conversation_summary")
         )
     for message in history:
+        message = message.copy()
+        source = history_source_label(message)
         local_time = message.pop("local_time", None)
         channel = str(message.pop("conversation_channel", "") or "").strip()
         producer = str(message.pop("producer", "") or "").strip().lower()
@@ -464,14 +468,19 @@ async def build_chat_context(
         untrusted_sources.extend(
             _history_untrusted_sources(channel, producer, has_attachments)
         )
+        if is_call:
+            spoken = _build_call_history([message])
+            if not spoken:
+                continue
+            message = spoken[0]
+        speaker = {"user": "用户", "assistant": "Echo"}.get(message.get("role"), "其他")
+        history_sources.append(f"第{len(history_sources) + 1}条，{speaker}，{source}")
         cleaned_history.append(message)
         if local_time:
             history_times.append(
                 {"role": str(message.get("role") or ""), "local_time": str(local_time)}
             )
     history = cleaned_history
-    if is_call:
-        history = _build_call_history(history)
     pause_followup_questions = should_pause_followup_questions(history, user_message)
     conversation_timing = (
         None
@@ -617,6 +626,12 @@ async def build_chat_context(
     internal_context = _render_internal_context_notes(internal_notes)
     if internal_context:
         messages.append({"role": "system", "content": internal_context})
+    if history_sources:
+        messages.append({
+            "role": "system",
+            "content": "以下历史对话的来源按消息顺序一一对应，不含本轮输入。历史渠道以此记录为准，不能用当前渠道推断。允许回答渠道问题，不把标签加在正文前。\n"
+            + json.dumps(history_sources, ensure_ascii=False),
+        })
     messages.extend(history)
     if _should_inject_persona_anchor(history, conversation_mode):
         messages.append({"role": "system", "content": PERSONA_ANCHOR_POLICY})

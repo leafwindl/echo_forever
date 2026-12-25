@@ -274,9 +274,9 @@ class HistoryVisibilityTests(unittest.TestCase):
         self.assertEqual(
             [m["content"] for m in rendered],
             [
-                "来自主客户端：第一条主对话",
-                "来自微信端：第二条主对话",
-                "来自微信端：微信历史导入",
+                "第一条主对话",
+                "第二条主对话",
+                "微信历史导入",
             ],
         )
         self.assertEqual([m["role"] for m in rendered], ["user", "assistant", "user"])
@@ -294,7 +294,7 @@ class HistoryVisibilityTests(unittest.TestCase):
         self.assertIn("AND conversation_id = %s", query)
         self.assertEqual(
             [m["content"] for m in rendered],
-            ["来自微信端：第二条主对话", "来自微信端：微信历史导入"],
+            ["第二条主对话", "微信历史导入"],
         )
         self.assertEqual(params, ["user-a", "conv-a", 0, 2])
 
@@ -306,7 +306,7 @@ class HistoryVisibilityTests(unittest.TestCase):
         self.assertIn("AND conversation_channel = %s", query)
         self.assertEqual(
             [m["content"] for m in rendered],
-            ["来自微信端：第二条主对话", "来自微信端：微信历史导入"],
+            ["第二条主对话", "微信历史导入"],
         )
         self.assertEqual(params, ["user-a", 0, "wechat", 5])
 
@@ -316,7 +316,7 @@ class HistoryVisibilityTests(unittest.TestCase):
         self.assertIn("AND id < %s", query)
         self.assertEqual(
             [m["content"] for m in rendered],
-            ["来自主客户端：第一条主对话", "来自微信端：第二条主对话"],
+            ["第一条主对话", "第二条主对话"],
         )
         self.assertEqual(params, ["user-a", 0, 4, 5])
 

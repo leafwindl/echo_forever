@@ -172,7 +172,8 @@ class AttachmentPersistenceTests(unittest.TestCase):
             "Asia/Shanghai",
             attachments={"msg-1": (attachment,)},
         )
-        self.assertIn("来自微信端：看图", history[0]["content"])
+        self.assertEqual(history[0]["conversation_channel"], "wechat")
+        self.assertTrue(history[0]["content"].startswith("看图"))
         self.assertIn("[图片] 收到一张图片", history[0]["content"])
         self.assertNotIn(PNG_BASE64, history[0]["content"])
 

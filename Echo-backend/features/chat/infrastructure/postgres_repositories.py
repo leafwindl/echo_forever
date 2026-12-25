@@ -5,11 +5,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from db.postgres_connection import get_connection, transaction
 from shared.config import settings
+from shared.prompting.history_sources import strip_echoed_history_labels
 
 from features.agent.domain.entities import ContentPart, ContextNote, SourceReference
 from features.auth.public import ensure_user_identity
 from features.chat.domain.entities import (
-    CHANNEL_LABELS,
     CHAT_CHANNEL_APP,
     CHAT_VISIBILITY_MAIN,
     ChatHistoryMessage,
@@ -1066,13 +1066,15 @@ def _render_timestamped_history(
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=UTC)
         local_created_at = created_at.astimezone(zone)
+        content = str(row["content"])
+        if row["role"] == "assistant" and row.get("producer") == "agent":
+            cleaned = strip_echoed_history_labels(content)
+            if cleaned != content:
+                content = cleaned.strip()
         rendered = _append_history_facts(
-            str(row["content"]),
+            content,
             (attachments or {}).get(str(row["message_id"] or ""), ()),
         )
-        label = _history_source_label(row)
-        if label:
-            rendered = f"来自{label}：{rendered}"
         messages.append(
             {
                 "role": str(row["role"]),
@@ -1088,24 +1090,6 @@ def _render_timestamped_history(
             }
         )
     return messages
-
-
-# 自主消息没有对话渠道，用 producer 标签说明它由谁发起；
-# 有渠道的消息一律用渠道标签，避免把自主消息误归到 APP/微信。
-_PRODUCER_HISTORY_LABELS = {
-    "bili_worker": "B站自主",
-    "presence": "主动活动",
-    "proactive": "主动消息",
-    "system": "系统",
-}
-
-
-def _history_source_label(row) -> str:
-    channel = str(row.get("conversation_channel") or "").strip()
-    if channel:
-        return CHANNEL_LABELS.get(channel, channel)
-    producer = str(row.get("producer") or "").strip()
-    return _PRODUCER_HISTORY_LABELS.get(producer, producer)
 
 
 def _append_history_facts(
