@@ -81,7 +81,7 @@ export class EchoRepository {
 
   async getChatHistory(beforeId?: number, afterId?: number): Promise<Record<string, Object>> {
     const query: Record<string, string> = {};
-    query.limit = '10';
+    query.limit = afterId === undefined ? '10' : '50';
     if (beforeId !== undefined) query.before_id = String(beforeId);
     if (afterId !== undefined) query.after_id = String(afterId);
     return this.api.get<Record<string, Object>>('/chat/messages', query);
@@ -89,7 +89,7 @@ export class EchoRepository {
 
   async getChatHistoryPage(beforeId?: number, afterId?: number): Promise<Record<string, Object>> {
     const query: Record<string, string> = {};
-    query.limit = '10';
+    query.limit = afterId === undefined ? '10' : '50';
     if (beforeId !== undefined) query.before_id = String(beforeId);
     if (afterId !== undefined) query.after_id = String(afterId);
     return this.api.get<Record<string, Object>>('/chat/messages', query);
@@ -620,7 +620,9 @@ export function messageFromJson(item: Record<string, Object>): ChatMessage {
     role: String(item.role ?? ''),
     content: String(item.content ?? item.text ?? ''),
     createdAt: String(item.created_at ?? ''),
-    clientMessageId: item.client_message_id === undefined ? undefined : String(item.client_message_id),
+    replyGroupId: String(item.reply_group_id ?? ''),
+    sequenceInGroup: Number(item.sequence_in_group ?? 0),
+    clientMessageId: String(item.client_message_id ?? ''),
     status: item.status === undefined ? undefined : String(item.status),
     sources: Array.isArray(item.sources) ? item.sources as Array<Record<string, Object>> : [],
     stickerUrl

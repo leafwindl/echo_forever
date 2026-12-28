@@ -624,3 +624,58 @@ test('native secondary screens top-align scroll content and route hardware back 
   assert.match(devices, /if \(this\.actionSheet\) \{ this\.actionSheet = false; return; \}/);
   assert.match(index, /this\.page === 'devices' && this\.deviceBackHandler/);
 });
+
+const { ChatRevealQueue, revealDelay } = load('model/ChatReveal.ets');
+const { messageFromJson } = load('data/EchoRepository.ets', {
+  '../common/ApiClient': {}, '../common/AppConfig': config, '../model/ApiModels': models,
+  '../model/AppRelease': releases
+});
+function bubble(n) {
+  return messageFromJson({
+    message_id: 101 + n, role: 'assistant', message_type: 'text',
+    content: '你 🙂', created_at: new Date().toISOString(),
+    reply_group_id: 'reply', sequence_in_group: n, client_message_id: null
+  });
+}
+
+test('history and SSE preserve group metadata and use local Unicode timing', () => {
+  const m = bubble(1);
+  assert.equal(m.clientMessageId, '');
+  assert.equal(m.replyGroupId, 'reply');
+  assert.equal(revealDelay(bubble(0), Date.now()), 0);
+  assert.equal(revealDelay(m, Date.now()), 580);
+  assert.equal(revealDelay({...m, role: 'user'}, Date.now()), 0);
+  assert.equal(revealDelay({...m, messageType: 'sticker'}, Date.now()), 400);
+  assert.equal(revealDelay({...m, content: '长'.repeat(80)}, Date.now()), 2500);
+  assert.equal(revealDelay(m, Date.now() + 11000), 0);
+});
+
+test('SSE and recovery deduplicate pending items and interruption cancels timer', async () => {
+  const queue = new ChatRevealQueue();
+  const visible = [];
+  const show = m => visible.push(m);
+  queue.enqueue([bubble(1),bubble(0),bubble(2)], visible, show);
+  queue.enqueue([bubble(0),bubble(1)], visible, show);
+  assert.deepEqual(visible.map(m => m.id), [101]);
+  assert.equal(queue.hasPending(), true);
+  visible.push(...queue.drain());
+  queue.enqueue([bubble(1),bubble(2)], visible, show);
+  await new Promise(resolve => setTimeout(resolve, 680));
+  assert.equal(queue.hasPending(), false);
+  assert.deepEqual(visible.map(m => m.id), [101,102,103]);
+});
+
+test('split followup waits and a reset drops the previous queue', async () => {
+  const queue = new ChatRevealQueue();
+  const visible = [];
+  const show = m => visible.push(m);
+  queue.enqueue([bubble(0)], visible, show);
+  queue.enqueue([bubble(1)], visible, show);
+  assert.equal(visible.length, 1);
+  await new Promise(resolve => setTimeout(resolve, 650));
+  assert.equal(visible.length, 2);
+  queue.enqueue([bubble(2)], visible, show);
+  queue.drain();
+  assert.equal(queue.hasPending(), false);
+  assert.deepEqual(visible.map(m => m.id), [101,102]);
+});

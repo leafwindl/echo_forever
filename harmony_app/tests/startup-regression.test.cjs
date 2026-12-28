@@ -165,7 +165,7 @@ const { StartupHarness } = compile(`
     greetingMessage() { return { id: 0, content: 'greeting' }; }
     restartGreetingMessage() { return { id: 0, content: 'restart' }; }
     ${method('  private async restoreSession()', '  private configureRepository(')}
-    ${method('  private async loadChat()', '  private async send()')}
+    ${method('  private async loadChat(', '  private async send()')}
   }
   function messageFromJson(item) { return { id: item.message_id, content: item.content }; }
 `);
@@ -252,4 +252,42 @@ test('Harmony app and ability icons use the cropped 1024px PNG', () => {
   assert.equal(app.app.icon, '$media:echo_launcher_icon');
   assert.equal(module.module.abilities[0].icon, app.app.icon);
   assert.equal(module.module.abilities[0].startWindowIcon, app.app.icon);
+});
+
+test('typing follows both stream and pending replies; interruption flushes before send', () => {
+  const { ChatRevealQueue } = compile(fs.readFileSync(path.join(ets, 'model/ChatReveal.ets'), 'utf8'));
+  const { ChatHarness } = compile(`
+    export class ChatHarness {
+      messages = [];
+      eventGeneration = 0;
+      serverTyping = false;
+      echoTyping = false;
+      constructor(queue, repo) { this.revealQueue = queue; this.repository = repo; }
+      scrollChatToBottom() {}
+      ${method('  private async startEvents()', '  private greetingMessage()')}
+      ${method('  private mergeMessages(', '  private scrollChatToBottom()')}
+    }
+    function messageFromJson(item) { return item; }
+  `);
+  let emit;
+  const page = new ChatHarness(new ChatRevealQueue(), {
+    subscribeChat: (_, cb) => { emit = cb; return new Promise(() => {}); }
+  });
+  void page.startEvents();
+  const messages = [0,1,2].map(n => ({
+    id: 4+n, role: 'assistant', messageType: 'text', content: '气泡',
+    createdAt: new Date().toISOString(), replyGroupId:'a', sequenceInGroup:n
+  }));
+  emit('chat.typing.started', {});
+  emit('chat.delivery.created', {messages});
+  emit('chat.sync', {messages});
+  emit('chat.typing.stopped', {});
+  assert.equal(page.echoTyping, true);
+  assert.deepEqual(page.messages.map(m => m.id), [4]);
+  page.flushReplies();
+  assert.equal(page.echoTyping, false);
+  assert.deepEqual(page.messages.map(m => m.id), [4,5,6]);
+  emit('chat.sync', {messages});
+  assert.equal(page.echoTyping, false);
+  assert.equal(page.messages.length, 3);
 });

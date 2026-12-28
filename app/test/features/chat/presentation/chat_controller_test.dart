@@ -4,12 +4,28 @@ import 'package:echo_app/core/errors/app_exception.dart';
 import 'package:echo_app/features/chat/data/chat_providers.dart';
 import 'package:echo_app/features/chat/domain/chat_message.dart';
 import 'package:echo_app/features/chat/presentation/chat_controller.dart';
+import 'package:echo_app/features/chat/presentation/chat_reveal.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../fakes.dart';
 
 void main() {
+  test('fresh followups count Unicode, cap long text and skip old history', () {
+    final now = DateTime.now();
+    final item = ChatMessage(
+      id: 2,
+      sender: ChatMessageSender.assistant,
+      replyGroupId: 'r',
+      sequenceInGroup: 1,
+      createdAt: now,
+      content: '你 🙂',
+    );
+    expect(revealDelayMs(item, now), 580);
+    expect(revealDelayMs(item.copyWith(sequenceInGroup: 0), now), 0);
+    expect(revealDelayMs(item.copyWith(content: '长' * 100), now), 2500);
+    expect(revealDelayMs(item, now.add(const Duration(seconds: 11))), 0);
+  });
   test('creates one local preferred-name greeting on first entry', () {
     final repository = FakeChatRepository();
     final container = _container(repository, preferredName: '小叶');
@@ -132,6 +148,9 @@ void main() {
     );
     await _pumpAsync(container);
 
+    expect(container.read(chatControllerProvider).messages.last.id, 10);
+    expect(container.read(chatControllerProvider).echoTyping, isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 1700));
     final state = container.read(chatControllerProvider);
     expect(state.messages.map((message) => message.content), <String>[
       '我在呀。',
@@ -140,6 +159,93 @@ void main() {
     ]);
     expect(state.messages.last.sticker?.stickerId, 'wave');
     expect(state.echoTyping, isFalse);
+  });
+
+  test(
+    'recovery and SSE share one queue, user send flushes without replay',
+    () async {
+      late final List<ChatMessage> reply;
+      final repository = FakeChatRepository(
+        onLoadHistory: (_, after, _, _) async => ChatHistoryPage(
+          conversationId: 'conv-fake',
+          messages: after == null ? [] : reply,
+          hasMore: false,
+        ),
+      );
+      final container = _container(repository);
+      addTearDown(container.dispose);
+      final subscription = _keepAlive(container);
+      addTearDown(subscription.close);
+      await _initializeHistory(container);
+      final controller = container.read(chatControllerProvider.notifier);
+      await controller.sendMessage('开始');
+      reply = List.generate(
+        3,
+        (n) => ChatMessage(
+          id: 101 + n,
+          sender: ChatMessageSender.assistant,
+          content: '回复$n',
+          replyGroupId: 'group',
+          sequenceInGroup: n,
+          createdAt: DateTime.now(),
+        ),
+      );
+      repository.nextServerMessageId = 104;
+      await Future<void>.delayed(const Duration(milliseconds: 850));
+      expect(repository.historyAfterIds, contains(1));
+      expect(container.read(chatControllerProvider).messages.last.id, 101);
+      for (final type in [ChatEventType.delivery, ChatEventType.sync]) {
+        repository.emit(ChatEvent(type: type, messages: reply));
+      }
+      await _pumpAsync(container);
+      List<int> ids() => container
+          .read(chatControllerProvider)
+          .messages
+          .where((m) => m.id >= 101)
+          .map((m) => m.id)
+          .toList();
+      expect(ids(), [101]);
+      expect(container.read(chatControllerProvider).echoTyping, isTrue);
+      await controller.sendMessage('插话');
+      expect(ids(), [101, 102, 103, 104]);
+      expect(container.read(chatControllerProvider).messages.last.id, 104);
+      expect(container.read(chatControllerProvider).echoTyping, isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 750));
+      expect(ids(), [101, 102, 103, 104]);
+    },
+  );
+
+  test('clear cancels a pending followup and resets typing', () async {
+    final repository = FakeChatRepository();
+    final container = _container(repository);
+    addTearDown(container.dispose);
+    final subscription = _keepAlive(container);
+    addTearDown(subscription.close);
+    await _initializeHistory(container);
+    repository.emit(
+      ChatEvent(
+        type: ChatEventType.sync,
+        messages: [
+          ChatMessage(
+            id: 11,
+            sender: ChatMessageSender.assistant,
+            content: '嗯',
+            replyGroupId: 'old',
+            sequenceInGroup: 1,
+            createdAt: DateTime.now(),
+          ),
+        ],
+      ),
+    );
+    await _pumpAsync(container);
+    expect(container.read(chatControllerProvider).echoTyping, isTrue);
+    await container.read(chatControllerProvider.notifier).clearContext();
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    expect(container.read(chatControllerProvider).echoTyping, isFalse);
+    expect(
+      container.read(chatControllerProvider).messages.any((m) => m.id == 11),
+      isFalse,
+    );
   });
 
   test('keeps typing visible for the length-based reveal delay', () async {
@@ -158,6 +264,8 @@ void main() {
             id: 9,
             sender: ChatMessageSender.assistant,
             content: '稍长一点的回复',
+            replyGroupId: 'reply',
+            sequenceInGroup: 1,
             createdAt: DateTime.now(),
           ),
         ],
@@ -173,7 +281,7 @@ void main() {
       isNot(contains(predicate<ChatMessage>((item) => item.id == 9))),
     );
 
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
     await container.pump();
     expect(
       container.read(chatControllerProvider).messages.map((item) => item.id),

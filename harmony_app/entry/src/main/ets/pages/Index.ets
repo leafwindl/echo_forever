@@ -1,3 +1,4 @@
+import { ChatRevealQueue } from '../model/ChatReveal';
 import promptAction from '@ohos.promptAction';
 import common from '@ohos.app.ability.common';
 import photoAccessHelper from '@ohos.file.photoAccessHelper';
@@ -221,13 +222,11 @@ struct Index {
   @State private greetingOverride: string = '';
   private eventGeneration: number = 0;
   private chatScroller: Scroller = new Scroller();
-  // Reply groups arrive as one SSE event, but Android reveals their messages
-  // in sequence using the server-provided presentation delays.
-  private revealGeneration: number = 0;
-  private revealChain: Promise<void> = Promise.resolve();
-  private activeRevealGroups: number = 0;
+  // SSE and history recovery share a local reveal queue.
+  private revealQueue: ChatRevealQueue = new ChatRevealQueue();
+  private chatEpoch: number = 0;
   private serverTyping: boolean = false;
-  private pendingRevealIds: Set<number> = new Set<number>();
+
   private focusTimer: number | undefined = undefined;
   private pushRegistrationInFlight: boolean = false;
   private foregroundRecoveryInFlight: boolean = false;
@@ -264,6 +263,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.eventGeneration += 1;
+    this.cancelRevealQueue();
     this.focusStopTimer();
     this.focusVideoStop();
     void this.focusMedia.dispose();
@@ -453,7 +454,7 @@ struct Index {
     try {
       const context = getContext(this) as common.UIAbilityContext;
       await HarmonyPush.initialize(context);
-      await this.loadChat();
+      await this.loadChat(true);
       if (this.loggedIn && !this.onboarding && this.repository) {
         void this.registerHarmonyPushToken();
         // Invalidate callbacks and retry timers belonging to the suspended
@@ -496,12 +497,14 @@ struct Index {
     return result;
   }
 
-  private async loadChat(): Promise<void> {
+  private async loadChat(resuming: boolean = false): Promise<void> {
+    const epoch = this.chatEpoch;
     if (!this.repository) return;
     this.loading = true;
     this.chatLoadError = '';
     try {
       const result = await this.repository.getChatHistory();
+      if (epoch !== this.chatEpoch) return;
       const items: Record<string, Object>[] = [];
       if (Array.isArray(result.items)) {
         result.items.forEach((item: Object) => {
@@ -509,6 +512,10 @@ struct Index {
             items.push(item as Record<string, Object>);
           }
         });
+      }
+      if (resuming && this.messages.some((item: ChatMessage) => item.id > 0)) {
+        this.enqueueMessages(items.map(messageFromJson));
+        return;
       }
       this.messages = items.length > 0
         ? items.map(messageFromJson)
@@ -529,7 +536,10 @@ struct Index {
     const text = this.input.trim();
     if (!text || !this.repository) return;
     this.input = '';
+    const epoch = this.chatEpoch;
+    this.flushReplies();
     const clientMessageId = await this.createMessageId();
+    if (epoch !== this.chatEpoch) return;
     const localMessage: ChatMessage = {
       id: -Date.now(),
       messageType: 'text',
@@ -551,6 +561,7 @@ struct Index {
     this.sending = true;
     try {
       const accepted = await this.repository.sendMessage(text, clientMessageId);
+      if (epoch !== this.chatEpoch) return;
       const acceptedMessage = accepted.message;
       if (acceptedMessage instanceof Object) {
         this.mergeMessages([messageFromJson(acceptedMessage as Record<string, Object>)]);
@@ -562,6 +573,7 @@ struct Index {
         : 0;
       void this.recoverReplyAfterSend(acceptedId);
     } catch (error) {
+      if (epoch !== this.chatEpoch) return;
       this.messages = this.messages.map((message: ChatMessage) => {
         if (message.clientMessageId !== clientMessageId) return message;
         return {
@@ -576,7 +588,7 @@ struct Index {
           stickerUrl: message.stickerUrl
         } as ChatMessage;
       });
-      this.echoTyping = false;
+      this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
       this.statusText = `发送失败：${this.describeError(error)}`;
     } finally {
       this.sending = false;
@@ -585,7 +597,10 @@ struct Index {
 
   private async sendSticker(sticker: StickerItem): Promise<void> {
     if (!this.repository || sticker.stickerId.length === 0) return;
+    const epoch = this.chatEpoch;
+    this.flushReplies();
     const clientMessageId = await this.createMessageId();
+    if (epoch !== this.chatEpoch) return;
     const localMessage: ChatMessage = {
       id: -Date.now(),
       messageType: 'sticker',
@@ -605,6 +620,7 @@ struct Index {
     this.scrollChatToBottom();
     try {
       const accepted = await this.repository.sendSticker(sticker.stickerId, clientMessageId);
+      if (epoch !== this.chatEpoch) return;
       const acceptedMessage = accepted.message;
       if (acceptedMessage instanceof Object) {
         this.mergeMessages([messageFromJson(acceptedMessage as Record<string, Object>)]);
@@ -614,6 +630,7 @@ struct Index {
         : 0;
       void this.recoverReplyAfterSend(acceptedId);
     } catch (error) {
+      if (epoch !== this.chatEpoch) return;
       this.messages = this.messages.map((message: ChatMessage) => {
         if (message.clientMessageId !== clientMessageId) return message;
         return {
@@ -628,19 +645,21 @@ struct Index {
           stickerUrl: message.stickerUrl
         } as ChatMessage;
       });
-      this.echoTyping = false;
+      this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
       this.statusText = `发送失败：${this.describeError(error)}`;
     }
   }
 
   private async recoverReplyAfterSend(afterId: number): Promise<void> {
     if (!this.repository || afterId <= 0) return;
+    const epoch = this.chatEpoch;
     const delays = [700, 1800, 3500, 6000];
     for (const delay of delays) {
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
-      if (!this.repository) return;
+      if (!this.repository || epoch !== this.chatEpoch) return;
       try {
         const result = await this.repository.getChatHistory(undefined, afterId);
+        if (epoch !== this.chatEpoch) return;
         const incoming: ChatMessage[] = [];
         if (Array.isArray(result.items)) {
           result.items.forEach((item: Object) => {
@@ -648,21 +667,24 @@ struct Index {
           });
         }
         if (incoming.length > 0) {
-          this.enqueueMessages(incoming, []);
+          this.enqueueMessages(incoming);
+          if (!incoming.some((item: ChatMessage) => item.role === 'assistant')) continue;
           return;
         }
       } catch (_) {
         // The SSE connection or its next retry remains the primary path.
       }
     }
-    this.echoTyping = false;
+    this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
   }
 
   private async loadOlder(): Promise<void> {
+    const epoch = this.chatEpoch;
     if (!this.repository || !this.hasMoreHistory || this.nextBeforeId <= 0 || this.loading) return;
     this.loading = true;
     try {
       const result = await this.repository.getChatHistory(this.nextBeforeId);
+      if (epoch !== this.chatEpoch) return;
       const items: Record<string, Object>[] = [];
       if (Array.isArray(result.items)) {
         result.items.forEach((item: Object) => {
@@ -670,7 +692,7 @@ struct Index {
         });
       }
       const existing = new Set<number>(this.messages.map((item) => item.id));
-      const older = items.map(messageFromJson).filter((item) => !existing.has(item.id));
+      const older = items.map(messageFromJson).filter((item) => !existing.has(item.id) && !this.revealQueue.contains(item.id));
       this.messages = older.concat(this.messages);
       this.nextBeforeId = Number(result.next_before_id ?? (older.length > 0 ? older[0].id : 0)) || 0;
       this.hasMoreHistory = result.has_more === true || items.length >= 10;
@@ -691,7 +713,7 @@ struct Index {
         if (eventName !== 'chat.heartbeat') this.eventConnected = true;
         if (eventName === 'chat.ready') {
           this.serverTyping = data.echo_typing === true;
-          this.echoTyping = this.serverTyping || this.activeRevealGroups > 0;
+          this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
         }
         if (eventName === 'chat.typing.started') {
           this.serverTyping = true;
@@ -699,31 +721,30 @@ struct Index {
         }
         if (eventName === 'chat.typing.stopped') {
           this.serverTyping = false;
-          this.echoTyping = this.activeRevealGroups > 0;
+          this.echoTyping = this.revealQueue.hasPending();
         }
-        if (eventName === 'chat.sync') {
+        if (eventName === 'chat.conversation.reset') {
+          this.cancelRevealQueue();
+          this.messages = [];
+          void this.loadChat();
+        }
+        if (eventName === 'chat.sync' || eventName === 'chat.delivery.created') {
           const incoming: Object[] = Array.isArray(data.messages) ? data.messages as Object[] : [];
           const parsed: ChatMessage[] = [];
           incoming.forEach((item: Object) => {
             if (item instanceof Object) parsed.push(messageFromJson(item as Record<string, Object>));
           });
-          this.mergeMessages(parsed);
-        }
-        if (eventName === 'chat.delivery.created') {
-          const incoming: Object[] = Array.isArray(data.messages) ? data.messages as Object[] : [];
-          const parsed: ChatMessage[] = [];
-          incoming.forEach((item: Object) => {
-            if (item instanceof Object) parsed.push(messageFromJson(item as Record<string, Object>));
-          });
-          this.enqueueMessages(parsed, this.deliveryDelays(data));
+          this.enqueueMessages(parsed);
         }
         if (eventName === 'chat.turn.failed') {
           this.serverTyping = false;
-          this.echoTyping = false;
+          this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
           this.statusText = 'Echo 回复失败，请稍后重试';
         }
       });
       if (generation === this.eventGeneration) {
+        this.serverTyping = false;
+        this.echoTyping = this.revealQueue.hasPending();
         this.eventConnected = false;
         setTimeout(() => {
           if (generation === this.eventGeneration) void this.startEvents();
@@ -731,6 +752,8 @@ struct Index {
       }
     } catch (_) {
       if (generation !== this.eventGeneration) return;
+      this.serverTyping = false;
+      this.echoTyping = this.revealQueue.hasPending();
       this.eventConnected = false;
       setTimeout(() => {
         if (generation === this.eventGeneration) void this.startEvents();
@@ -743,67 +766,24 @@ struct Index {
   }
 
   private cancelRevealQueue(): void {
-    this.revealGeneration += 1;
-    this.pendingRevealIds.clear();
-    this.activeRevealGroups = 0;
+    this.chatEpoch += 1;
+    this.revealQueue.drain();
+    this.serverTyping = false;
+    this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+  }
+
+  private flushReplies(): void {
+    const pending = this.revealQueue.drain();
+    if (pending.length > 0) this.mergeMessages(pending);
     this.echoTyping = this.serverTyping;
   }
 
-  private deliveryDelays(data: Record<string, Object>): number[] {
-    const presentation = data.presentation;
-    if (!(presentation instanceof Object)) return [];
-    const values = (presentation as Record<string, Object>).message_delays_ms;
-    if (!Array.isArray(values)) return [];
-    return values.map((value: Object) => Math.max(0, Math.min(2500, Number(value) || 0)));
-  }
-
-  private enqueueMessages(incoming: ChatMessage[], delays: number[]): void {
-    if (incoming.length === 0) return;
-    const fresh: ChatMessage[] = [];
-    incoming.forEach((message: ChatMessage) => {
-      const duplicateInView = this.messages.some((existing: ChatMessage) =>
-        (message.clientMessageId !== undefined && message.clientMessageId.length > 0 &&
-          existing.clientMessageId === message.clientMessageId) ||
-        (message.id > 0 && existing.id === message.id)
-      );
-      const duplicateInQueue = message.id > 0 && this.pendingRevealIds.has(message.id);
-      if (!duplicateInView && !duplicateInQueue) {
-        fresh.push(message);
-        if (message.id > 0) this.pendingRevealIds.add(message.id);
-      }
+  private enqueueMessages(incoming: ChatMessage[]): void {
+    this.revealQueue.enqueue(incoming, this.messages, (item: ChatMessage) => {
+      this.mergeMessages([item]);
+      this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
     });
-    if (fresh.length === 0) return;
-
-    const generation = this.revealGeneration;
-    this.activeRevealGroups += 1;
-    this.echoTyping = true;
-    this.revealChain = this.revealChain
-      .catch(() => {})
-      .then(() => this.revealMessages(fresh, delays, generation));
-  }
-
-  private async revealMessages(
-    incoming: ChatMessage[],
-    delays: number[],
-    generation: number
-  ): Promise<void> {
-    try {
-      for (let index = 0; index < incoming.length; index += 1) {
-        if (generation !== this.revealGeneration) return;
-        const delay = delays.length > index
-          ? delays[index]
-          : (index === 0 ? 0 : 1000);
-        if (delay > 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, delay));
-        }
-        if (generation !== this.revealGeneration) return;
-        this.mergeMessages([incoming[index]]);
-        if (incoming[index].id > 0) this.pendingRevealIds.delete(incoming[index].id);
-      }
-    } finally {
-      this.activeRevealGroups = Math.max(0, this.activeRevealGroups - 1);
-      this.echoTyping = this.serverTyping || this.activeRevealGroups > 0;
-    }
+    this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
   }
 
   private greetingMessage(): ChatMessage {
@@ -831,7 +811,7 @@ struct Index {
   }
 
   private mergeMessages(incoming: ChatMessage[]): void {
-    const current = this.messages.slice();
+    const current = this.messages.filter((item: ChatMessage) => item.id !== 0);
     incoming.forEach((message: ChatMessage) => {
       const index = current.findIndex((existing: ChatMessage) =>
         (message.clientMessageId !== undefined && message.clientMessageId.length > 0 &&
@@ -847,8 +827,8 @@ struct Index {
       ) || message.id <= 0
       ).sort((left: ChatMessage, right: ChatMessage) => {
       if (left.createdAt && right.createdAt) {
-        const byTime = left.createdAt.localeCompare(right.createdAt);
-        if (byTime !== 0) return byTime;
+        const byTime = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+        if (Number.isFinite(byTime) && byTime !== 0) return byTime;
       }
       return left.id - right.id;
       });

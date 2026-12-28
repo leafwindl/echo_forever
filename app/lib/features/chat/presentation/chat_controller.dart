@@ -4,6 +4,7 @@ import 'package:echo_app/core/errors/app_exception.dart';
 import 'package:echo_app/features/chat/data/chat_providers.dart';
 import 'package:echo_app/features/chat/domain/chat_message.dart';
 import 'package:echo_app/features/chat/domain/chat_repository.dart';
+import 'package:echo_app/features/chat/presentation/chat_reveal.dart';
 import 'package:echo_app/features/persona/presentation/persona_controller.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
@@ -120,12 +121,15 @@ class ChatController extends Notifier<ChatState> {
   ChatCancellation? _eventCancellation;
   StreamSubscription<ChatEvent>? _eventSubscription;
   Timer? _reconnectTimer;
-  Future<void> _revealChain = Future<void>.value();
+  final _pending = <ChatMessage>[];
+  Timer? _revealTimer;
+  Timer? _recoveryTimer;
+  ChatCancellation? _recovery;
+  String _group = '';
+  int _spent = 0;
   bool _disposed = false;
   bool _serverTyping = false;
-  int _activeRevealGroups = 0;
   int _reconnectAttempt = 0;
-  int _revealGeneration = 0;
 
   @override
   ChatState build() {
@@ -207,6 +211,7 @@ class ChatController extends Notifier<ChatState> {
           );
       if (_disposed || cancellation.isCancelled) return false;
       final existingIds = state.messages
+          .followedBy(_pending)
           .where((message) => message.id > 0)
           .map((message) => message.id)
           .toSet();
@@ -285,14 +290,16 @@ class ChatController extends Notifier<ChatState> {
     if (index < 0 || !state.canCompose) return false;
     final message = state.messages[index];
     if (message.sendState != ChatSendState.failed) return false;
+    _flushReplies();
     final messages = List<ChatMessage>.of(state.messages);
     final retrying = message.copyWith(sendState: ChatSendState.sending);
-    messages[index] = retrying;
+    messages[messages.indexOf(message)] = retrying;
     state = state.copyWith(messages: messages, clearError: true);
     return _acceptLocalMessage(retrying);
   }
 
   void _appendLocalMessage(ChatMessage message) {
+    _flushReplies();
     final withoutGreeting =
         state.messages.length == 1 && state.messages.single.id == 0
         ? const <ChatMessage>[]
@@ -322,6 +329,7 @@ class ChatController extends Notifier<ChatState> {
             );
       if (_disposed || cancellation.isCancelled) return false;
       _mergeServerMessages(<ChatMessage>[acceptance.message]);
+      _recoverAfterSend(acceptance.message.id);
       if (acceptance.conversationId.isNotEmpty &&
           acceptance.conversationId != state.conversationId) {
         state = state.copyWith(conversationId: acceptance.conversationId);
@@ -369,12 +377,20 @@ class ChatController extends Notifier<ChatState> {
           _handleEvent,
           onError: (Object error, StackTrace stackTrace) {
             if (_disposed || cancellation.isCancelled) return;
-            state = state.copyWith(eventConnected: false);
+            _serverTyping = false;
+            state = state.copyWith(
+              eventConnected: false,
+              echoTyping: _pending.isNotEmpty,
+            );
             _scheduleReconnect();
           },
           onDone: () {
             if (_disposed || cancellation.isCancelled) return;
-            state = state.copyWith(eventConnected: false);
+            _serverTyping = false;
+            state = state.copyWith(
+              eventConnected: false,
+              echoTyping: _pending.isNotEmpty,
+            );
             _scheduleReconnect();
           },
         );
@@ -402,70 +418,110 @@ class ChatController extends Notifier<ChatState> {
           conversationId: event.conversationId.isEmpty
               ? state.conversationId
               : event.conversationId,
-          echoTyping: _serverTyping || _activeRevealGroups > 0,
+          echoTyping: _serverTyping || _pending.isNotEmpty,
         );
       case ChatEventType.sync:
-        _mergeServerMessages(event.messages);
+        _enqueueMessages(event.messages);
       case ChatEventType.typingStarted:
         _serverTyping = true;
         state = state.copyWith(echoTyping: true);
       case ChatEventType.typingStopped:
         _serverTyping = false;
-        state = state.copyWith(echoTyping: _activeRevealGroups > 0);
+        state = state.copyWith(echoTyping: _pending.isNotEmpty);
       case ChatEventType.delivery:
-        _enqueueDelivery(event);
+        _enqueueMessages(event.messages);
       case ChatEventType.turnFailed:
         _serverTyping = false;
         state = state.copyWith(
-          echoTyping: _activeRevealGroups > 0,
+          echoTyping: _pending.isNotEmpty,
           errorMessage: _turnFailedMessage,
         );
       case ChatEventType.conversationReset:
         _serverTyping = false;
         _cancelRevealQueue();
+        state = state.copyWith(echoTyping: false);
         unawaited(_loadInitialHistory());
       case ChatEventType.heartbeat:
         break;
     }
   }
 
-  void _enqueueDelivery(ChatEvent event) {
-    final generation = _revealGeneration;
-    _activeRevealGroups += 1;
-    state = state.copyWith(echoTyping: true);
-    _revealChain = _revealChain
-        .catchError((Object _) {})
-        .then((_) => _revealDelivery(event, generation));
+  void _recoverAfterSend(int id) {
+    if (id <= 0) return;
+    _recoveryTimer?.cancel();
+    _recovery?.cancel();
+    final token = ChatCancellation();
+    _recovery = token;
+    const delays = [700, 1800, 3500, 6000];
+    void schedule(int attempt) {
+      if (attempt == delays.length || token.isCancelled || _disposed) return;
+      _recoveryTimer = Timer(Duration(milliseconds: delays[attempt]), () async {
+        bool hasReply(ChatMessage m) =>
+            m.id > id && m.sender == ChatMessageSender.assistant;
+        if (_disposed ||
+            token.isCancelled ||
+            _pending.any(hasReply) ||
+            state.messages.any(hasReply)) {
+          return;
+        }
+        try {
+          final page = await ref
+              .read(chatRepositoryProvider)
+              .loadHistory(afterId: id, limit: 50, cancellation: token);
+          if (_disposed || token.isCancelled) return;
+          _enqueueMessages(page.messages);
+          if (page.messages.any(hasReply)) return;
+        } on AppException {
+          // SSE stays subscribed while the bounded history fallback retries.
+        }
+        schedule(attempt + 1);
+      });
+    }
+
+    schedule(0);
   }
 
-  Future<void> _revealDelivery(ChatEvent event, int generation) async {
-    try {
-      final skipDelay = event.messages.any(
-        (message) =>
-            message.createdAt != null &&
-            DateTime.now().difference(message.createdAt!).abs() >
-                const Duration(seconds: 10),
-      );
-      for (var index = 0; index < event.messages.length; index += 1) {
-        if (_disposed || generation != _revealGeneration) return;
-        final rawDelay = index < event.presentation.messageDelaysMs.length
-            ? event.presentation.messageDelaysMs[index]
-            : 0;
-        final delay = skipDelay ? 0 : rawDelay.clamp(0, 2500);
-        if (delay > 0) {
-          await Future<void>.delayed(Duration(milliseconds: delay));
-        }
-        if (_disposed || generation != _revealGeneration) return;
-        _mergeServerMessages(<ChatMessage>[event.messages[index]]);
+  void _enqueueMessages(List<ChatMessage> incoming) {
+    final seen = {
+      ...state.messages.map((m) => m.id),
+      ..._pending.map((m) => m.id),
+    };
+    final fresh = incoming.where((m) => m.id > 0 && seen.add(m.id)).toList()
+      ..sort((a, b) => a.id.compareTo(b.id));
+    if (fresh.isEmpty) return;
+    _pending.addAll(fresh);
+    if (_revealTimer == null) _advance();
+  }
+
+  void _advance() {
+    while (_pending.isNotEmpty) {
+      final item = _pending.first;
+      if (item.replyGroupId != _group) {
+        _group = item.replyGroupId;
+        _spent = 0;
       }
-    } finally {
-      _activeRevealGroups = (_activeRevealGroups - 1).clamp(0, 1 << 20);
-      if (!_disposed && generation == _revealGeneration) {
-        state = state.copyWith(
-          echoTyping: _serverTyping || _activeRevealGroups > 0,
-        );
+      final delay = revealDelayMs(item, DateTime.now()).clamp(0, 8000 - _spent);
+      if (delay > 0) {
+        _spent += delay;
+        state = state.copyWith(echoTyping: true);
+        _revealTimer = Timer(Duration(milliseconds: delay), () {
+          _revealTimer = null;
+          _mergeServerMessages([_pending.removeAt(0)]);
+          _advance();
+        });
+        return;
       }
+      _mergeServerMessages([_pending.removeAt(0)]);
     }
+    state = state.copyWith(echoTyping: _serverTyping);
+  }
+
+  void _flushReplies() {
+    _revealTimer?.cancel();
+    _revealTimer = null;
+    _mergeServerMessages(_pending);
+    _pending.clear();
+    state = state.copyWith(echoTyping: _serverTyping);
   }
 
   void _mergeServerMessages(List<ChatMessage> incoming) {
@@ -505,12 +561,17 @@ class ChatController extends Notifier<ChatState> {
 
   Future<bool> clearContext() async {
     if (state.isClearing) return false;
+    _flushReplies();
     _cancelRevealQueue();
     for (final cancellation in _sendCancellations.values) {
       cancellation.cancel();
     }
     _sendCancellations.clear();
-    state = state.copyWith(isClearing: true, clearError: true);
+    state = state.copyWith(
+      isClearing: true,
+      echoTyping: false,
+      clearError: true,
+    );
     final cancellation = ChatCancellation();
     try {
       await ref
@@ -552,9 +613,14 @@ class ChatController extends Notifier<ChatState> {
   }
 
   void _cancelRevealQueue() {
-    _revealGeneration += 1;
-    _activeRevealGroups = 0;
-    _revealChain = Future<void>.value();
+    _recovery?.cancel();
+    _recoveryTimer?.cancel();
+    _revealTimer?.cancel();
+    _revealTimer = null;
+    _pending.clear();
+    _serverTyping = false;
+    _group = '';
+    _spent = 0;
   }
 
   void _dispose() {
