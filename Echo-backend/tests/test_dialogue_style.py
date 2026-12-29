@@ -88,6 +88,17 @@ class DialogueStyleTests(unittest.TestCase):
             with self.subTest(user=user):
                 self.assertEqual((reply, ()), guard_dialogue_reply(reply, user))
 
+    def test_figurative_phrasing_survives_but_physical_actions_are_filtered(self):
+        reply = "你是想摸摸我的底，还是想找个能接你梗的？"
+        self.assertEqual((reply, ()), guard_dialogue_reply(reply, "你是什么性格啊"))
+        for action in ("摸摸头", "摸摸你的头", "摸摸你"):
+            self.assertIn("direct_physical_action", find_dialogue_style_violations(action, "嗯"))
+
+    def test_literal_receiving_is_not_silently_deleted(self):
+        for reply in ("守门员接住了球。", "她收下了那封信。", "收到快递了再拆吧。"):
+            with self.subTest(reply=reply):
+                self.assertEqual((reply, ()), guard_dialogue_reply(reply, "后来呢？"))
+
     def test_detects_common_stage_direction_formats(self):
         self.assertIn(
             "parenthesized_action",
@@ -144,6 +155,15 @@ class DialogueStyleTests(unittest.TestCase):
                 "你有没有想我？",
             ),
         )
+
+    def test_ai_perspective_is_not_itself_a_relational_disclaimer(self):
+        for reply in (
+            "作为AI，我对时间的感觉和你不一样。你一开口，话题就又续上了。",
+            "身为一个模型，我还挺好奇你听雨时会想到什么。",
+            "我没有想到你会这么问，听你说想我还挺开心的。",
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual((reply, ()), guard_dialogue_reply(reply, "你会想我吗？"))
 
     def test_detects_and_falls_back_from_dependency_reinforcement(self):
         violations = find_dialogue_style_violations(

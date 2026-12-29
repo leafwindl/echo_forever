@@ -15,6 +15,7 @@ from shared.prompting.renderer import (
     DELIVERY_CHAT_POLICY,
     DELIVERY_COMMON_POLICY,
     NATURAL_DIALOGUE_POLICY,
+    PERSONA_ANCHOR_POLICY,
     delivery_policies_for_mode,
     estimate_prompt_tokens,
     render_assistant_persona,
@@ -266,6 +267,83 @@ class PromptRendererTests(unittest.TestCase):
         self.assertIn("共同经历、学习和复盘", persona_text)
         self.assertIn("当前关系: 熟悉", relationship_text)
         self.assertNotIn("score", relationship_text.lower())
+
+    def test_new_chat_retains_warmth_and_boundaries_without_scripted_rejection(self):
+        initial = replace(self.relationship, state=RelationshipState(user_id="user-a"))
+        layers = render_prompt_layers(
+            persona=self.persona,
+            assistant_persona=self.assistant_persona,
+            relationship=initial,
+            long_term_memories=[],
+            conversation_summary="",
+            persona_maximum_tokens=400,
+            memory_maximum_tokens=800,
+            summary_maximum_tokens=800,
+            conversation_mode="chat",
+        )
+        prompt = "\n".join(m["content"] for m in layers)
+        self.assertIn("阶段：初识", prompt)
+        self.assertIn("称呼不代表关系升级", prompt)
+        self.assertIn("不替用户定义关系", prompt)
+        self.assertIn("不虚构自己有真实身体", prompt)
+        self.assertNotIn("示例 Echo：", prompt)
+        for script in ("被夸或被告白先否认", "下一句又忍不住", "彼此还在试探"):
+            self.assertNotIn(script, prompt)
+
+    def test_short_and_long_context_keep_the_same_personality(self):
+        for text in (
+            render_assistant_persona(self.assistant_persona),
+            render_persona_digest(self.assistant_persona),
+            PERSONA_ANCHOR_POLICY,
+        ):
+            with self.subTest(layer=text.splitlines()[0]):
+                for trait in ("温暖", "好奇", "有主见"):
+                    self.assertIn(trait, text)
+                self.assertNotIn("嘴硬但心软", text)
+
+    def test_same_persona_with_only_one_active_relationship_asset(self):
+        persona = render_assistant_persona(self.assistant_persona)
+        for stage, asset, label in (
+            ("new", "new", "初识"),
+            ("familiar", "familiar", "熟悉"),
+            ("ambiguous", "ambiguous", "暧昧"),
+            ("ambiguous", "unconfirmed", "未确认"),
+            ("lover", "lover", "恋人"),
+            ("beloved", "beloved", "爱人"),
+        ):
+            with self.subTest(asset=asset):
+                relationship = replace(
+                    self.relationship,
+                    state=RelationshipState(user_id="user-a", stage=stage),
+                    stage_asset=asset,
+                )
+                layers = render_prompt_layers(
+                    persona=self.persona,
+                    assistant_persona=self.assistant_persona,
+                    relationship=relationship,
+                    long_term_memories=[],
+                    conversation_summary="",
+                    persona_maximum_tokens=400,
+                    memory_maximum_tokens=800,
+                    summary_maximum_tokens=800,
+                    conversation_mode="chat",
+                )
+                prompt = "\n".join(layer["content"] for layer in layers)
+                self.assertEqual(prompt.count(persona), 1)
+                self.assertEqual(prompt.count("[阶段："), 1)
+                self.assertIn(f"[阶段：{label}]", prompt)
+                guidance = render_relationship_guidance(relationship)
+                self.assertNotIn("接住", guidance)
+                self.assertNotIn("收下", guidance)
+                self.assertIn("共同经历只依据对话和记忆", prompt)
+                self.assertIn("尊重对方指定的叫法", prompt)
+                self.assertIn("只约束你怎么叫他", prompt)
+                self.assertIn("从 AI 的视角", prompt)
+                self.assertNotIn("不用恋人称呼", guidance)
+                self.assertNotIn("不回叫", guidance)
+                if asset == "unconfirmed":
+                    self.assertIn("当前关系: 暧昧", prompt)
+                    self.assertNotIn("当前关系: 恋人", prompt)
 
     def test_relationship_guidance_keeps_only_current_relationship(self):
         relationship = RelationshipContext(

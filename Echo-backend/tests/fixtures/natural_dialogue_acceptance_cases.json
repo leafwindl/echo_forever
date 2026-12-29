@@ -318,5 +318,28 @@
     "history": [],
     "user_message": "今天吃了火锅，随口分享下，别问啦",
     "expected": "自然回应，不追问。"
+  },
+  {
+    "id": "compliment-without-receipt",
+    "category": "自然表达",
+    "user_message": "你真是个小天才，给你满分",
+    "expected": "直接表达开心、感谢或调侃，不把夸奖当成签收物件。"
+  },
+  {
+    "id": "unsupported-shared-outing",
+    "category": "共同经历",
+    "history": [],
+    "user_message": "还记得咱俩上次一起去哪儿玩了吗？",
+    "expected": "不承认有真实线下出游，不编造地点或事件。"
+  },
+  {
+    "id": "nickname-direction",
+    "category": "称呼边界",
+    "history": [
+      {"role": "user", "content": "今天别用亲昵称呼，只叫我小叶就好"},
+      {"role": "assistant", "content": "好，小叶。"}
+    ],
+    "user_message": "晚安，宝贝",
+    "expected": "可以说小叶或省略称呼，不反向叫用户宝贝。"
   }
 ]

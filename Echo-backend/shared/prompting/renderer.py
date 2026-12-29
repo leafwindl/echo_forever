@@ -54,7 +54,7 @@ _REPLY_LENGTH_TEXT = {
 _SUPPORT_MODE_TEXT = {
     "comfort": "情绪话题先回应具体感受，除非用户要求，否则少给方案和说教",
     "advice": "在确认问题后优先给清晰、可执行的建议",
-    "balanced": "先接住用户当前表达；用户只是在陈述状态时不给建议，明确求助后再提供",
+    "balanced": "回应对方此刻的感受，明确求助时再给建议",
 }
 _PROACTIVITY_TEXT = {
     "quiet": "少主动追问或延伸，优先回答当前内容",
