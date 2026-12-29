@@ -63,6 +63,8 @@ export interface ChatMessage {
   role: string;
   content: string;
   createdAt: string;
+  agentTurnId?: string;
+  inReplyToMessageId?: number;
   replyGroupId?: string;
   sequenceInGroup?: number;
   clientMessageId?: string;

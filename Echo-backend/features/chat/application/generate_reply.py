@@ -720,7 +720,6 @@ class GenerateChatReply:
             style_violations = find_dialogue_style_violations(
                 reply,
                 clean_message,
-                pause_followup_questions=context.pause_followup_questions,
                 suppress_repeated_greeting=context.suppress_repeated_greeting,
                 grounded_weekday=str(context.temporal_context.get("weekday") or ""),
             )

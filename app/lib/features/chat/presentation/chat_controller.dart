@@ -128,7 +128,35 @@ class ChatController extends Notifier<ChatState> {
   String _group = '';
   int _spent = 0;
   bool _disposed = false;
-  bool _serverTyping = false;
+  final _waiting = <String, int>{};
+  final _finished = <String>{};
+  final _generating = <String>{};
+  final _sending = <String>{};
+  int _attempt = 0;
+  final _expiry = <String, DateTime>{};
+
+  bool get _typing =>
+      _sending.isNotEmpty ||
+      _waiting.isNotEmpty ||
+      _generating.isNotEmpty ||
+      _pending.isNotEmpty;
+
+  void _refreshTyping() {
+    if (!_disposed && state.echoTyping != _typing) {
+      state = state.copyWith(echoTyping: _typing);
+    }
+  }
+
+  void _finish(String turn) {
+    if (turn.isEmpty) return;
+    _waiting.remove(turn);
+    if (_waiting.isEmpty) _recoveryTimer?.cancel();
+    _expiry.remove(turn);
+    _generating.remove(turn);
+    _finished.add(turn);
+    if (_finished.length > 100) _finished.remove(_finished.first);
+  }
+
   int _reconnectAttempt = 0;
 
   @override
@@ -314,6 +342,8 @@ class ChatController extends Notifier<ChatState> {
   Future<bool> _acceptLocalMessage(ChatMessage local) async {
     final cancellation = ChatCancellation();
     _sendCancellations[local.clientMessageId] = cancellation;
+    _sending.add(local.clientMessageId);
+    _refreshTyping();
     try {
       final repository = ref.read(chatRepositoryProvider);
       final acceptance = local.sticker == null
@@ -329,7 +359,14 @@ class ChatController extends Notifier<ChatState> {
             );
       if (_disposed || cancellation.isCancelled) return false;
       _mergeServerMessages(<ChatMessage>[acceptance.message]);
-      _recoverAfterSend(acceptance.message.id);
+      final turn = acceptance.turn.turnId;
+      final id = acceptance.message.id;
+      if (turn.isNotEmpty && id > 0 && !_finished.contains(turn)) {
+        if (id < (_waiting[turn] ?? id + 1)) _waiting[turn] = id;
+        _expiry[turn] = DateTime.now().add(const Duration(seconds: 195));
+        _attempt = 0;
+        _scheduleRecovery();
+      }
       if (acceptance.conversationId.isNotEmpty &&
           acceptance.conversationId != state.conversationId) {
         state = state.copyWith(conversationId: acceptance.conversationId);
@@ -344,6 +381,8 @@ class ChatController extends Notifier<ChatState> {
       return false;
     } finally {
       _sendCancellations.remove(local.clientMessageId);
+      _sending.remove(local.clientMessageId);
+      _refreshTyping();
     }
   }
 
@@ -377,20 +416,14 @@ class ChatController extends Notifier<ChatState> {
           _handleEvent,
           onError: (Object error, StackTrace stackTrace) {
             if (_disposed || cancellation.isCancelled) return;
-            _serverTyping = false;
-            state = state.copyWith(
-              eventConnected: false,
-              echoTyping: _pending.isNotEmpty,
-            );
+            _generating.clear();
+            state = state.copyWith(eventConnected: false, echoTyping: _typing);
             _scheduleReconnect();
           },
           onDone: () {
             if (_disposed || cancellation.isCancelled) return;
-            _serverTyping = false;
-            state = state.copyWith(
-              eventConnected: false,
-              echoTyping: _pending.isNotEmpty,
-            );
+            _generating.clear();
+            state = state.copyWith(eventConnected: false, echoTyping: _typing);
             _scheduleReconnect();
           },
         );
@@ -412,32 +445,37 @@ class ChatController extends Notifier<ChatState> {
     switch (event.type) {
       case ChatEventType.ready:
         _reconnectAttempt = 0;
-        _serverTyping = event.echoTyping;
+        _generating.clear();
+        if (event.echoTyping) _generating.add('');
         state = state.copyWith(
           eventConnected: true,
           conversationId: event.conversationId.isEmpty
               ? state.conversationId
               : event.conversationId,
-          echoTyping: _serverTyping || _pending.isNotEmpty,
+          echoTyping: _typing,
         );
       case ChatEventType.sync:
         _enqueueMessages(event.messages);
       case ChatEventType.typingStarted:
-        _serverTyping = true;
-        state = state.copyWith(echoTyping: true);
+        if (!_finished.contains(event.turnId)) _generating.add(event.turnId);
+        _refreshTyping();
       case ChatEventType.typingStopped:
-        _serverTyping = false;
-        state = state.copyWith(echoTyping: _pending.isNotEmpty);
+        _generating.remove(event.turnId);
+        _generating.remove('');
+        _refreshTyping();
       case ChatEventType.delivery:
+        _finish(event.turnId);
         _enqueueMessages(event.messages);
+        _refreshTyping();
       case ChatEventType.turnFailed:
-        _serverTyping = false;
+        _finish(event.turnId);
+        _generating.remove('');
         state = state.copyWith(
-          echoTyping: _pending.isNotEmpty,
+          echoTyping: _typing,
           errorMessage: _turnFailedMessage,
         );
       case ChatEventType.conversationReset:
-        _serverTyping = false;
+        _generating.clear();
         _cancelRevealQueue();
         state = state.copyWith(echoTyping: false);
         unawaited(_loadInitialHistory());
@@ -446,49 +484,72 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
-  void _recoverAfterSend(int id) {
-    if (id <= 0) return;
-    _recoveryTimer?.cancel();
-    _recovery?.cancel();
+  void _scheduleRecovery() {
+    if (_disposed ||
+        _waiting.isEmpty ||
+        _recovery != null ||
+        _recoveryTimer?.isActive == true) {
+      return;
+    }
+    const delays = [700, 1800, 3500, 6000, 12000];
+    final delay = delays[_attempt.clamp(0, delays.length - 1)];
+    _attempt++;
+    _recoveryTimer = Timer(Duration(milliseconds: delay), _recover);
+  }
+
+  Future<void> _recover() async {
+    if (_disposed || _waiting.isEmpty) return;
     final token = ChatCancellation();
     _recovery = token;
-    const delays = [700, 1800, 3500, 6000];
-    void schedule(int attempt) {
-      if (attempt == delays.length || token.isCancelled || _disposed) return;
-      _recoveryTimer = Timer(Duration(milliseconds: delays[attempt]), () async {
-        bool hasReply(ChatMessage m) =>
-            m.id > id && m.sender == ChatMessageSender.assistant;
-        if (_disposed ||
-            token.isCancelled ||
-            _pending.any(hasReply) ||
-            state.messages.any(hasReply)) {
-          return;
+    var cursor = _waiting.values.reduce((a, b) => a < b ? a : b);
+    try {
+      while (!token.isCancelled && _waiting.isNotEmpty) {
+        final page = await ref
+            .read(chatRepositoryProvider)
+            .loadHistory(afterId: cursor, limit: 50, cancellation: token);
+        if (_disposed || token.isCancelled) return;
+        _enqueueMessages(page.messages);
+        final next = page.nextAfterId;
+        if (!page.hasMore || next == null || next <= cursor) break;
+        cursor = next;
+      }
+    } on AppException {
+      // Keep the SSE subscription and retry only outstanding turns.
+    } finally {
+      if (identical(_recovery, token) && !_disposed) {
+        _recovery = null;
+        for (final turn in _waiting.keys.toList()) {
+          if (DateTime.now().isAfter(_expiry[turn]!)) {
+            _finish(turn);
+            state = state.copyWith(errorMessage: '暂未收到回复，请检查连接。');
+          }
         }
-        try {
-          final page = await ref
-              .read(chatRepositoryProvider)
-              .loadHistory(afterId: id, limit: 50, cancellation: token);
-          if (_disposed || token.isCancelled) return;
-          _enqueueMessages(page.messages);
-          if (page.messages.any(hasReply)) return;
-        } on AppException {
-          // SSE stays subscribed while the bounded history fallback retries.
-        }
-        schedule(attempt + 1);
-      });
+        _refreshTyping();
+        _scheduleRecovery();
+      }
     }
-
-    schedule(0);
   }
 
   void _enqueueMessages(List<ChatMessage> incoming) {
+    for (final item in incoming) {
+      if (item.sender != ChatMessageSender.assistant) continue;
+      _finish(item.agentTurnId);
+      if (item.agentTurnId.isEmpty && item.inReplyToMessageId != null) {
+        for (final turn in _waiting.keys.toList()) {
+          if (_waiting[turn] == item.inReplyToMessageId) _finish(turn);
+        }
+      }
+    }
     final seen = {
       ...state.messages.map((m) => m.id),
       ..._pending.map((m) => m.id),
     };
     final fresh = incoming.where((m) => m.id > 0 && seen.add(m.id)).toList()
       ..sort((a, b) => a.id.compareTo(b.id));
-    if (fresh.isEmpty) return;
+    if (fresh.isEmpty) {
+      _refreshTyping();
+      return;
+    }
     _pending.addAll(fresh);
     if (_revealTimer == null) _advance();
   }
@@ -503,7 +564,7 @@ class ChatController extends Notifier<ChatState> {
       final delay = revealDelayMs(item, DateTime.now()).clamp(0, 8000 - _spent);
       if (delay > 0) {
         _spent += delay;
-        state = state.copyWith(echoTyping: true);
+        _refreshTyping();
         _revealTimer = Timer(Duration(milliseconds: delay), () {
           _revealTimer = null;
           _mergeServerMessages([_pending.removeAt(0)]);
@@ -513,7 +574,7 @@ class ChatController extends Notifier<ChatState> {
       }
       _mergeServerMessages([_pending.removeAt(0)]);
     }
-    state = state.copyWith(echoTyping: _serverTyping);
+    _refreshTyping();
   }
 
   void _flushReplies() {
@@ -521,7 +582,7 @@ class ChatController extends Notifier<ChatState> {
     _revealTimer = null;
     _mergeServerMessages(_pending);
     _pending.clear();
-    state = state.copyWith(echoTyping: _serverTyping);
+    _refreshTyping();
   }
 
   void _mergeServerMessages(List<ChatMessage> incoming) {
@@ -578,7 +639,7 @@ class ChatController extends Notifier<ChatState> {
           .read(chatRepositoryProvider)
           .clearContext(cancellation: cancellation);
       if (_disposed || cancellation.isCancelled) return false;
-      _serverTyping = false;
+      _generating.clear();
       state = ChatState(
         messages: <ChatMessage>[_restartGreeting(state.preferredName)],
         nextLocalMessageId: -1,
@@ -613,12 +674,17 @@ class ChatController extends Notifier<ChatState> {
   }
 
   void _cancelRevealQueue() {
+    _waiting.clear();
+    _finished.clear();
+    _sending.clear();
+    _expiry.clear();
     _recovery?.cancel();
+    _recovery = null;
     _recoveryTimer?.cancel();
     _revealTimer?.cancel();
     _revealTimer = null;
     _pending.clear();
-    _serverTyping = false;
+    _generating.clear();
     _group = '';
     _spent = 0;
   }

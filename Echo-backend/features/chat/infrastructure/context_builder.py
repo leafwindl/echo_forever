@@ -19,7 +19,6 @@ from features.chat.domain.channels import (
     resolve_channel_capability,
 )
 from features.chat.domain.dialogue_style import (
-    should_pause_followup_questions,
     should_suppress_repeated_greeting,
 )
 from features.chat.domain.entities import ChatContext
@@ -481,7 +480,6 @@ async def build_chat_context(
                 {"role": str(message.get("role") or ""), "local_time": str(local_time)}
             )
     history = cleaned_history
-    pause_followup_questions = should_pause_followup_questions(history, user_message)
     conversation_timing = (
         None
         if unknown_speaker or not memory_enabled
@@ -696,7 +694,6 @@ async def build_chat_context(
         conversation_summary=summary_text,
         long_term_memories=long_term_memories,
         memory_retrieval_mode=memory_retrieval_mode,
-        pause_followup_questions=pause_followup_questions,
         suppress_repeated_greeting=suppress_repeated_greeting,
         temporal_context=temporal_context,
         proactive_writer_messages=proactive_writer_messages,

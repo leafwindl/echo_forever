@@ -7,7 +7,6 @@ NATURAL_DIALOGUE_RETRY_INSTRUCTION = """上一候选回复不符合自然对话�
 - 不虚构身体动作、现实接触、离线活动、个人经历或未经用户提供的时间信息；
 - 用户没有求建议或明确拒绝建议时，不安排用户该做什么；保留具体情绪反应与自己的态度，不机械复述原话；
 - 每轮最多一个问题；可以为澄清关键信息，或深入用户当前明确分享的具体内容而提问；
-  收到“暂停追问”约束时不得使用问句；
 - 遇到音色、语速或产品能力反馈时，只说明真实边界和需要调整的产品配置；
   不假装已经改变，也不猜测存在某个设置入口；
 - 用户询问有没有想念或等待时，不虚构离线状态；
@@ -114,38 +113,6 @@ _DEPENDENCY_REINFORCEMENT_PATTERN = re.compile(
     r"我(?:会)?(?:永远|一直|随时)都?在|不管.{0,16}我都在|"
     r"我(?:不会|不)(?:走|离开))"
 )
-_QUESTION_INVITATION_PATTERN = re.compile(
-    r"(?:你可以问|你问吧|想问什么|有什么想问|可以继续问|问我|你呢[？?]?)"
-)
-_QUESTION_REJECTION_PATTERN = re.compile(
-    r"(?:先别问|别问了|不要追问|不想回答|不想说了|暂时不想说|先不聊这个)"
-)
-_QUESTION_SENTENCE_PATTERN = re.compile(r"(?:^|(?<=[。！!\n]))[^。！!？?\n]*[？?]")
-
-
-def should_pause_followup_questions(
-    history_messages: list[dict[str, str]],
-    user_message: str,
-    consecutive_question_limit: int = 2,
-) -> bool:
-    """连续追问达到上限后暂停，除非用户明确邀请 Echo 提问。"""
-    clean_user_message = user_message.strip()
-    if _QUESTION_REJECTION_PATTERN.search(clean_user_message):
-        return True
-    if _QUESTION_INVITATION_PATTERN.search(clean_user_message):
-        return False
-
-    assistant_messages = [
-        str(message.get("content", ""))
-        for message in history_messages
-        if message.get("role") == "assistant"
-    ]
-    if len(assistant_messages) < consecutive_question_limit:
-        return False
-    recent = assistant_messages[-consecutive_question_limit:]
-    return all(_question_count(message) > 0 for message in recent)
-
-
 def starts_with_session_greeting(value: str) -> bool:
     visible = _MESSAGE_TIME_PREFIX_PATTERN.sub("", value.strip(), count=1)
     return bool(_LEADING_SESSION_GREETING_PATTERN.search(visible))
@@ -196,17 +163,9 @@ def _question_count(value: str) -> int:
     return without_faces.count("？") + without_faces.count("?")
 
 
-def remove_followup_questions(reply: str) -> str:
-    """重写仍违规时只删除问句，尽量保留已有的自然回应。"""
-    without_questions = _QUESTION_SENTENCE_PATTERN.sub("", reply)
-    cleaned = re.sub(r"\n{3,}", "\n\n", without_questions).strip()
-    return cleaned or "我先不追问了，按你想说的节奏来。"
-
-
 def find_dialogue_style_violations(
     reply: str,
     user_message: str = "",
-    pause_followup_questions: bool = False,
     suppress_repeated_greeting: bool = False,
     grounded_weekday: str = "",
 ) -> tuple[str, ...]:
@@ -223,8 +182,6 @@ def find_dialogue_style_violations(
     question_count = _question_count(reply)
     if question_count > 1:
         violations.append("multiple_questions")
-    if pause_followup_questions and question_count:
-        violations.append("followup_question_cooldown")
     if suppress_repeated_greeting and starts_with_session_greeting(reply):
         violations.append("repeated_session_greeting")
 
@@ -278,7 +235,6 @@ def guard_dialogue_reply(
     user_message: str,
     *,
     allow_empty: bool = False,
-    pause_followup_questions: bool = False,
     suppress_repeated_greeting: bool = False,
     grounded_weekday: str = "",
 ) -> tuple[str, tuple[str, ...]]:
@@ -286,7 +242,6 @@ def guard_dialogue_reply(
     violations = find_dialogue_style_violations(
         reply,
         user_message,
-        pause_followup_questions=pause_followup_questions,
         suppress_repeated_greeting=suppress_repeated_greeting,
         grounded_weekday=grounded_weekday,
     )
@@ -335,8 +290,5 @@ def apply_dialogue_fallback(
 
     if violation_set & {"voice_capability_promise", "unverified_settings"}:
         return "我明白，确实听着偏稚气。这个得改语音合成配置，光靠聊天内容改不了。"
-
-    if "followup_question_cooldown" in violation_set:
-        return remove_followup_questions(reply)
 
     return sanitize_dialogue_reply(reply, allow_empty=allow_empty)

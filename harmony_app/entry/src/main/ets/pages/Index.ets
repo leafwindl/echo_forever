@@ -225,7 +225,14 @@ struct Index {
   // SSE and history recovery share a local reveal queue.
   private revealQueue: ChatRevealQueue = new ChatRevealQueue();
   private chatEpoch: number = 0;
-  private serverTyping: boolean = false;
+  private sendingIds: Set<string> = new Set<string>();
+  private waiting: Map<string, number> = new Map<string, number>();
+  private expiry: Map<string, number> = new Map<string, number>();
+  private generating: Set<string> = new Set<string>();
+  private completedTurns: string[] = [];
+  private recoveryTimer: number = -1;
+  private recovering: boolean = false;
+  private recoveryAttempt: number = 0;
 
   private focusTimer: number | undefined = undefined;
   private pushRegistrationInFlight: boolean = false;
@@ -556,7 +563,8 @@ struct Index {
       : this.messages.concat([localMessage]);
     // The Android client shows the optimistic message immediately and keeps a
     // lightweight typing indicator while the accepted turn is being processed.
-    this.echoTyping = true;
+    this.sendingIds.add(clientMessageId);
+    this.refreshTyping();
     this.scrollChatToBottom();
     this.sending = true;
     try {
@@ -571,7 +579,8 @@ struct Index {
       const acceptedId = acceptedMessage instanceof Object
         ? Number((acceptedMessage as Record<string, Object>).message_id ?? 0)
         : 0;
-      void this.recoverReplyAfterSend(acceptedId);
+      this.sendingIds.delete(clientMessageId);
+      this.acceptTurn(accepted, acceptedId);
     } catch (error) {
       if (epoch !== this.chatEpoch) return;
       this.messages = this.messages.map((message: ChatMessage) => {
@@ -588,7 +597,8 @@ struct Index {
           stickerUrl: message.stickerUrl
         } as ChatMessage;
       });
-      this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+      this.sendingIds.delete(clientMessageId);
+      this.refreshTyping();
       this.statusText = `发送失败：${this.describeError(error)}`;
     } finally {
       this.sending = false;
@@ -616,7 +626,8 @@ struct Index {
       ? [localMessage]
       : this.messages.concat([localMessage]);
     this.stickerPickerOpen = false;
-    this.echoTyping = true;
+    this.sendingIds.add(clientMessageId);
+    this.refreshTyping();
     this.scrollChatToBottom();
     try {
       const accepted = await this.repository.sendSticker(sticker.stickerId, clientMessageId);
@@ -628,7 +639,8 @@ struct Index {
       const acceptedId = acceptedMessage instanceof Object
         ? Number((acceptedMessage as Record<string, Object>).message_id ?? 0)
         : 0;
-      void this.recoverReplyAfterSend(acceptedId);
+      this.sendingIds.delete(clientMessageId);
+      this.acceptTurn(accepted, acceptedId);
     } catch (error) {
       if (epoch !== this.chatEpoch) return;
       this.messages = this.messages.map((message: ChatMessage) => {
@@ -645,20 +657,61 @@ struct Index {
           stickerUrl: message.stickerUrl
         } as ChatMessage;
       });
-      this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+      this.sendingIds.delete(clientMessageId);
+      this.refreshTyping();
       this.statusText = `发送失败：${this.describeError(error)}`;
     }
   }
 
-  private async recoverReplyAfterSend(afterId: number): Promise<void> {
-    if (!this.repository || afterId <= 0) return;
+  private refreshTyping(): void {
+    this.echoTyping = this.sendingIds.size > 0 || this.waiting.size > 0 ||
+      this.generating.size > 0 || this.revealQueue.hasPending();
+  }
+
+  private acceptTurn(accepted: Record<string, Object>, id: number): void {
+    const turn = accepted.turn as Record<string, Object>;
+    const key = String(turn?.turn_id ?? '');
+    if (key && id > 0 && !this.completedTurns.includes(key)) {
+      this.waiting.set(key, Math.min(id, this.waiting.get(key) ?? id));
+      this.expiry.set(key, Date.now() + 195000);
+      this.recoveryAttempt = 0;
+      this.scheduleRecovery();
+    }
+    this.refreshTyping();
+  }
+
+  private finishTurn(key: string): void {
+    if (!key) return;
+    this.waiting.delete(key);
+    this.expiry.delete(key);
+    this.generating.delete(key);
+    if (!this.completedTurns.includes(key)) this.completedTurns.push(key);
+    if (this.completedTurns.length > 100) this.completedTurns.shift();
+    if (this.waiting.size === 0 && this.recoveryTimer !== -1) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = -1;
+    }
+  }
+
+  private scheduleRecovery(): void {
+    if (this.recoveryTimer !== -1 || this.recovering || this.waiting.size === 0) return;
+    const delays = [700, 1800, 3500, 6000, 12000];
+    const delay = delays[Math.min(this.recoveryAttempt++, delays.length - 1)];
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = -1;
+      void this.recoverReplies();
+    }, delay);
+  }
+
+  private async recoverReplies(): Promise<void> {
     const epoch = this.chatEpoch;
-    const delays = [700, 1800, 3500, 6000];
-    for (const delay of delays) {
-      await new Promise<void>((resolve) => setTimeout(resolve, delay));
-      if (!this.repository || epoch !== this.chatEpoch) return;
-      try {
-        const result = await this.repository.getChatHistory(undefined, afterId);
+    const repo = this.repository;
+    if (!repo || this.recovering || this.waiting.size === 0) return;
+    this.recovering = true;
+    let cursor = Math.min(...Array.from(this.waiting.values()));
+    try {
+      while (this.waiting.size > 0) {
+        const result = await repo.getChatHistory(undefined, cursor);
         if (epoch !== this.chatEpoch) return;
         const incoming: ChatMessage[] = [];
         if (Array.isArray(result.items)) {
@@ -666,16 +719,26 @@ struct Index {
             if (item instanceof Object) incoming.push(messageFromJson(item as Record<string, Object>));
           });
         }
-        if (incoming.length > 0) {
-          this.enqueueMessages(incoming);
-          if (!incoming.some((item: ChatMessage) => item.role === 'assistant')) continue;
-          return;
-        }
-      } catch (_) {
-        // The SSE connection or its next retry remains the primary path.
+        this.enqueueMessages(incoming);
+        const next = Number(result.next_after_id ?? 0);
+        if (result.has_more !== true || !(next > cursor)) break;
+        cursor = next;
+      }
+    } catch (_) {
+      // SSE remains active. Retry outstanding turns below.
+    } finally {
+      if (epoch === this.chatEpoch) {
+        this.recovering = false;
+        this.expiry.forEach((deadline: number, key: string) => {
+          if (Date.now() > deadline) {
+            this.finishTurn(key);
+            this.statusText = '暂未收到回复，请检查连接。';
+          }
+        });
+        this.refreshTyping();
+        this.scheduleRecovery();
       }
     }
-    this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
   }
 
   private async loadOlder(): Promise<void> {
@@ -711,17 +774,20 @@ struct Index {
       await this.repository.subscribeChat(this.latestMessageId(), (eventName, data) => {
         if (generation !== this.eventGeneration) return;
         if (eventName !== 'chat.heartbeat') this.eventConnected = true;
+        const turnId = String(data.turn_id ?? '');
         if (eventName === 'chat.ready') {
-          this.serverTyping = data.echo_typing === true;
-          this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+          this.generating.clear();
+          if (data.echo_typing === true) this.generating.add('');
+          this.refreshTyping();
         }
         if (eventName === 'chat.typing.started') {
-          this.serverTyping = true;
-          this.echoTyping = true;
+          if (!this.completedTurns.includes(turnId)) this.generating.add(turnId);
+          this.refreshTyping();
         }
         if (eventName === 'chat.typing.stopped') {
-          this.serverTyping = false;
-          this.echoTyping = this.revealQueue.hasPending();
+          this.generating.delete(turnId);
+          this.generating.delete('');
+          this.refreshTyping();
         }
         if (eventName === 'chat.conversation.reset') {
           this.cancelRevealQueue();
@@ -734,17 +800,19 @@ struct Index {
           incoming.forEach((item: Object) => {
             if (item instanceof Object) parsed.push(messageFromJson(item as Record<string, Object>));
           });
+          if (eventName === 'chat.delivery.created') this.finishTurn(turnId);
           this.enqueueMessages(parsed);
         }
         if (eventName === 'chat.turn.failed') {
-          this.serverTyping = false;
-          this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+          this.finishTurn(turnId);
+          this.generating.delete('');
+          this.refreshTyping();
           this.statusText = 'Echo 回复失败，请稍后重试';
         }
       });
       if (generation === this.eventGeneration) {
-        this.serverTyping = false;
-        this.echoTyping = this.revealQueue.hasPending();
+        this.generating.clear();
+        this.refreshTyping();
         this.eventConnected = false;
         setTimeout(() => {
           if (generation === this.eventGeneration) void this.startEvents();
@@ -752,8 +820,8 @@ struct Index {
       }
     } catch (_) {
       if (generation !== this.eventGeneration) return;
-      this.serverTyping = false;
-      this.echoTyping = this.revealQueue.hasPending();
+      this.generating.clear();
+      this.refreshTyping();
       this.eventConnected = false;
       setTimeout(() => {
         if (generation === this.eventGeneration) void this.startEvents();
@@ -767,23 +835,39 @@ struct Index {
 
   private cancelRevealQueue(): void {
     this.chatEpoch += 1;
+    this.sendingIds.clear();
+    this.waiting.clear();
+    this.expiry.clear();
+    this.completedTurns = [];
+    if (this.recoveryTimer !== -1) clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = -1;
+    this.recovering = false;
     this.revealQueue.drain();
-    this.serverTyping = false;
-    this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+    this.generating.clear();
+    this.refreshTyping();
   }
 
   private flushReplies(): void {
     const pending = this.revealQueue.drain();
     if (pending.length > 0) this.mergeMessages(pending);
-    this.echoTyping = this.serverTyping;
+    this.refreshTyping();
   }
 
   private enqueueMessages(incoming: ChatMessage[]): void {
+    incoming.forEach((item: ChatMessage) => {
+      if (item.role !== 'assistant') return;
+      if (item.agentTurnId) this.finishTurn(item.agentTurnId);
+      else if (item.inReplyToMessageId) {
+        this.waiting.forEach((id: number, key: string) => {
+          if (id === item.inReplyToMessageId) this.finishTurn(key);
+        });
+      }
+    });
     this.revealQueue.enqueue(incoming, this.messages, (item: ChatMessage) => {
       this.mergeMessages([item]);
-      this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+      this.refreshTyping();
     });
-    this.echoTyping = this.serverTyping || this.revealQueue.hasPending();
+    this.refreshTyping();
   }
 
   private greetingMessage(): ChatMessage {

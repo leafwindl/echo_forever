@@ -43,6 +43,7 @@ class FakeChatRepository implements ChatRepository {
   int historyCalls = 0;
   int watchEventCalls = 0;
   int nextServerMessageId = 1;
+  String acceptedTurnId = 'turn-fake';
   final List<int?> historyBeforeIds = <int?>[];
   final List<int?> historyAfterIds = <int?>[];
   final List<String> sentMessages = <String>[];
@@ -148,7 +149,7 @@ class FakeChatRepository implements ChatRepository {
     return ChatMessageAcceptance(
       conversationId: 'conv-fake',
       message: message,
-      turn: const ChatAcceptedTurn(turnId: 'turn-fake', status: 'collecting'),
+      turn: ChatAcceptedTurn(turnId: acceptedTurnId, status: 'collecting'),
     );
   }
 }

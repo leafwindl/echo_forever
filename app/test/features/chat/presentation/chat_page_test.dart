@@ -145,6 +145,7 @@ void main() {
     repository.emit(
       ChatEvent(
         type: ChatEventType.delivery,
+        turnId: 'turn-fake',
         presentation: const ChatDeliveryPresentation(
           messageDelaysMs: <int>[0, 0],
         ),
@@ -220,6 +221,7 @@ void main() {
     repository.emit(
       ChatEvent(
         type: ChatEventType.delivery,
+        turnId: 'turn-fake',
         presentation: const ChatDeliveryPresentation(
           messageDelaysMs: <int>[0, 0],
         ),

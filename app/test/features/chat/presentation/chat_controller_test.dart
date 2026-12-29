@@ -183,6 +183,7 @@ void main() {
         3,
         (n) => ChatMessage(
           id: 101 + n,
+          agentTurnId: 'turn-fake',
           sender: ChatMessageSender.assistant,
           content: '回复$n',
           replyGroupId: 'group',
@@ -191,6 +192,7 @@ void main() {
         ),
       );
       repository.nextServerMessageId = 104;
+      repository.acceptedTurnId = "turn-next";
       await Future<void>.delayed(const Duration(milliseconds: 850));
       expect(repository.historyAfterIds, contains(1));
       expect(container.read(chatControllerProvider).messages.last.id, 101);
@@ -209,9 +211,53 @@ void main() {
       await controller.sendMessage('插话');
       expect(ids(), [101, 102, 103, 104]);
       expect(container.read(chatControllerProvider).messages.last.id, 104);
+      expect(container.read(chatControllerProvider).echoTyping, isTrue);
+      repository.emit(
+        const ChatEvent(type: ChatEventType.turnFailed, turnId: 'turn-next'),
+      );
+      await _pumpAsync(container);
       expect(container.read(chatControllerProvider).echoTyping, isFalse);
       await Future<void>.delayed(const Duration(milliseconds: 750));
       expect(ids(), [101, 102, 103, 104]);
+    },
+  );
+
+  test(
+    'merged inputs, partial sync and late stop preserve newer waiting turn',
+    () async {
+      final repo = FakeChatRepository();
+      final container = _container(repo);
+      addTearDown(container.dispose);
+      final sub = _keepAlive(container);
+      addTearDown(sub.close);
+      await _initializeHistory(container);
+      final controller = container.read(chatControllerProvider.notifier);
+      for (var i = 0; i < 10; i++) {
+        await controller.sendMessage('消息$i');
+        expect(container.read(chatControllerProvider).echoTyping, isTrue);
+      }
+      repo.emit(
+        ChatEvent(
+          type: ChatEventType.sync,
+          messages: [container.read(chatControllerProvider).messages.last],
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 850));
+      expect(repo.historyAfterIds.whereType<int>(), [1]);
+      expect(container.read(chatControllerProvider).echoTyping, isTrue);
+      repo.acceptedTurnId = 'next';
+      await controller.sendMessage('新一轮');
+      repo.emit(
+        const ChatEvent(type: ChatEventType.delivery, turnId: 'turn-fake'),
+      );
+      repo.emit(
+        const ChatEvent(type: ChatEventType.typingStopped, turnId: 'turn-fake'),
+      );
+      await _pumpAsync(container);
+      expect(container.read(chatControllerProvider).echoTyping, isTrue);
+      repo.emit(const ChatEvent(type: ChatEventType.delivery, turnId: 'next'));
+      await _pumpAsync(container);
+      expect(container.read(chatControllerProvider).echoTyping, isFalse);
     },
   );
 

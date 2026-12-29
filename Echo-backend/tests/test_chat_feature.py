@@ -975,7 +975,7 @@ class ChatFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("正文必须与上面的事实和内心想法一致", writer_content)
         self.assertEqual("刚才想到你上次说的事。", prepared.reply)
 
-    async def test_generate_chat_reply_pauses_questions_after_two_question_turns(self):
+    async def test_generate_chat_reply_keeps_game_question_after_two_questions(self):
         repository = FakeConversationRepository()
         context_provider = FakeContextProvider()
 
@@ -983,12 +983,15 @@ class ChatFeatureTests(unittest.IsolatedAsyncioTestCase):
             del user_id, conversation_id, conversation_mode
             return ChatContext(
                 messages=[{"role": "user", "content": user_message}],
-                history_messages=[],
-                pause_followup_questions=True,
+                history_messages=[
+                    {"role": "assistant", "content": "是东西还是人？"},
+                    {"role": "user", "content": "东西"},
+                    {"role": "assistant", "content": "能吃吗？"},
+                ],
             )
 
         context_provider.build_context = build_context
-        candidate = "这听起来挺有意思的。你还想说哪一部分？"
+        candidate = "它需要用电吗？"
         agent = SequenceAgentOrchestrator([candidate])
         use_case = GenerateChatReply(
             conversation_repository=repository,
@@ -998,17 +1001,9 @@ class ChatFeatureTests(unittest.IsolatedAsyncioTestCase):
             agent_orchestrator=agent,
         )
 
-        result = await use_case.execute(user_id="user_a", message="我们平时会聊一点")
+        result = await use_case.execute(user_id="user_a", message="不能哦")
 
-        violations = find_dialogue_style_violations(
-            candidate,
-            "我们平时会聊一点",
-            pause_followup_questions=True,
-        )
-        self.assertEqual(
-            apply_dialogue_fallback(candidate, "我们平时会聊一点", violations),
-            result.reply,
-        )
+        self.assertEqual(candidate, result.reply)
         self.assertEqual(1, len(agent.calls))
 
     async def test_generate_chat_reply_preserves_one_grounded_exploration_question(self):

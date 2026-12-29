@@ -254,16 +254,17 @@ test('Harmony app and ability icons use the cropped 1024px PNG', () => {
   assert.equal(module.module.abilities[0].startWindowIcon, app.app.icon);
 });
 
-test('typing follows both stream and pending replies; interruption flushes before send', () => {
+function makeChatHarness() {
   const { ChatRevealQueue } = compile(fs.readFileSync(path.join(ets, 'model/ChatReveal.ets'), 'utf8'));
   const { ChatHarness } = compile(`
     export class ChatHarness {
       messages = [];
       eventGeneration = 0;
-      serverTyping = false;
+      ${method('  private chatEpoch:', '  private focusTimer:')}
       echoTyping = false;
       constructor(queue, repo) { this.revealQueue = queue; this.repository = repo; }
       scrollChatToBottom() {}
+      ${method('  private refreshTyping()', '  private async loadOlder(')}
       ${method('  private async startEvents()', '  private greetingMessage()')}
       ${method('  private mergeMessages(', '  private scrollChatToBottom()')}
     }
@@ -274,6 +275,11 @@ test('typing follows both stream and pending replies; interruption flushes befor
     subscribeChat: (_, cb) => { emit = cb; return new Promise(() => {}); }
   });
   void page.startEvents();
+  return {page, emit};
+}
+
+test('typing follows both stream and pending replies; interruption flushes before send', () => {
+  const {page, emit} = makeChatHarness();
   const messages = [0,1,2].map(n => ({
     id: 4+n, role: 'assistant', messageType: 'text', content: '气泡',
     createdAt: new Date().toISOString(), replyGroupId:'a', sequenceInGroup:n
@@ -290,4 +296,41 @@ test('typing follows both stream and pending replies; interruption flushes befor
   emit('chat.sync', {messages});
   assert.equal(page.echoTyping, false);
   assert.equal(page.messages.length, 3);
+});
+
+test('merged messages share a poll and user-only recovery cannot stop typing', async () => {
+  const {page,emit} = makeChatHarness();
+  const calls = [];
+  page.repository.getChatHistory = async (_,cursor) => {
+    calls.push(cursor);
+    return {items: [{id:36,role:'user',content:'我们玩'}]};
+  };
+  try {
+    for (let id=35; id<45; ++id) page.acceptTurn({turn:{turn_id:'game'}},id);
+    await new Promise(resolve => setTimeout(resolve,850));
+    assert.deepEqual(calls,[35]);
+    assert.equal(page.echoTyping,true);
+    page.acceptTurn({turn:{turn_id:'new'}},45);
+    emit('chat.typing.started',{turn_id:'game'});
+    emit('chat.typing.stopped',{turn_id:'game'});
+    emit('chat.delivery.created',{turn_id:'game', messages:[]});
+    assert.equal(page.echoTyping,true);
+    emit('chat.sync',{messages:[{id:46,role:'assistant',agentTurnId:'new'}]});
+    assert.equal(page.echoTyping,false);
+    page.acceptTurn({turn:{turn_id:'new'}},45);
+    assert.equal(page.echoTyping,false);
+  } finally { page.cancelRevealQueue(); }
+});
+
+test('reset invalidates an in-flight history request', async () => {
+  const {page} = makeChatHarness();
+  let finish;
+  page.repository.getChatHistory = () => new Promise(resolve => {finish = resolve;});
+  page.acceptTurn({turn:{turn_id:'old'}},1);
+  const loading = page.recoverReplies();
+  page.cancelRevealQueue();
+  finish({items:[{id:2,role:'assistant',agentTurnId:'old'}]});
+  await loading;
+  assert.equal(page.messages.length,0);
+  assert.equal(page.echoTyping,false);
 });

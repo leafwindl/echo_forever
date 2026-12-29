@@ -620,6 +620,8 @@ export function messageFromJson(item: Record<string, Object>): ChatMessage {
     role: String(item.role ?? ''),
     content: String(item.content ?? item.text ?? ''),
     createdAt: String(item.created_at ?? ''),
+    agentTurnId: String(item.agent_turn_id ?? ''),
+    inReplyToMessageId: Number(item.in_reply_to_message_id ?? 0),
     replyGroupId: String(item.reply_group_id ?? ''),
     sequenceInGroup: Number(item.sequence_in_group ?? 0),
     clientMessageId: String(item.client_message_id ?? ''),

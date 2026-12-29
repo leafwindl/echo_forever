@@ -9,7 +9,6 @@ from features.chat.domain.dialogue_style import (
     find_dialogue_style_violations,
     guard_dialogue_reply,
     sanitize_dialogue_reply,
-    should_pause_followup_questions,
     should_suppress_repeated_greeting,
 )
 
@@ -74,24 +73,9 @@ class DialogueStyleTests(unittest.TestCase):
             ),
         )
 
-    def test_question_cooldown_after_two_consecutive_assistant_questions(self):
-        history = [
-            {"role": "assistant", "content": "你最近在看什么？"},
-            {"role": "user", "content": "Agent。"},
-            {"role": "assistant", "content": "你准备从哪里开始？"},
-        ]
-
-        self.assertTrue(should_pause_followup_questions(history, "两个方向都有"))
-        self.assertFalse(should_pause_followup_questions(history, "你可以继续问我"))
-        self.assertTrue(should_pause_followup_questions([], "先别问了，我想自己缓一会儿"))
-        self.assertIn(
-            "followup_question_cooldown",
-            find_dialogue_style_violations(
-                "挺有意思的。你们实验室平时聊什么？",
-                "两个方向都有",
-                pause_followup_questions=True,
-            ),
-        )
+    def test_game_answers_do_not_block_followup_questions(self):
+        for answer in ("不能哦", "两个方向都有", "你可以继续问我"):
+            self.assertEqual((), find_dialogue_style_violations("它需要用电吗？", answer))
 
     def test_detects_common_stage_direction_formats(self):
         self.assertIn(
@@ -185,11 +169,6 @@ class DialogueStyleTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.assertEqual((), find_dialogue_style_violations(reply, user_message))
                 self.assertEqual(reply, sanitize_dialogue_reply(reply))
-        self.assertFalse(
-            should_pause_followup_questions(
-                [{"role": "assistant", "content": "(?_?)"}] * 2, "接着聊"
-            )
-        )
 
     def test_detects_and_removes_sticker_action_narration(self):
         reply = "（附上一张安静的表情包，当作睡前的小回应。）\n\n叶子，好好睡，明天见。"

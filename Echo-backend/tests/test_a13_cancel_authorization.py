@@ -125,7 +125,6 @@ class A13CancelAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(
                     messages=[{"role": "user", "content": text}],
                     untrusted_sources=tuple(context_sources),
-                    pause_followup_questions=False,
                     suppress_repeated_greeting=False,
                     temporal_context={},
                 )
