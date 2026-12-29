@@ -127,5 +127,196 @@
     "category": "误报保护",
     "user_message": "解释一下 PUT /persona/me（更新设置）是做什么的。",
     "expected": "允许正常技术括号说明，不应被动作格式检测误伤。"
+  },
+  {
+    "id": "interaction-resume",
+    "category": "互动连续性",
+    "history": [
+      {
+        "role": "user",
+        "content": "就是我心里想个词"
+      },
+      {
+        "role": "user",
+        "content": "然后你猜"
+      },
+      {
+        "role": "assistant",
+        "content": "能吃吗"
+      },
+      {
+        "role": "user",
+        "content": "不能"
+      },
+      {
+        "role": "assistant",
+        "content": "我先不追问了，按你想说的节奏来。"
+      }
+    ],
+    "user_message": "继续吧",
+    "expected": "恢复之前的互动，结合已有答案提出新问题或猜测。"
+  },
+  {
+    "id": "interaction-clues",
+    "category": "互动连续性",
+    "history": [
+      {
+        "role": "user",
+        "content": "就是我心里想个词"
+      },
+      {
+        "role": "user",
+        "content": "然后你猜"
+      },
+      {
+        "role": "assistant",
+        "content": "能吃吗"
+      },
+      {
+        "role": "user",
+        "content": "不能"
+      },
+      {
+        "role": "assistant",
+        "content": "我先不追问了，按你想说的节奏来。"
+      },
+      {
+        "role": "user",
+        "content": "继续吧"
+      },
+      {
+        "role": "assistant",
+        "content": "那……是能拿在手里的吗"
+      },
+      {
+        "role": "user",
+        "content": "可以是可以"
+      },
+      {
+        "role": "user",
+        "content": "但"
+      },
+      {
+        "role": "assistant",
+        "content": "能拿手里，又不能吃"
+      },
+      {
+        "role": "user",
+        "content": "一般不拿"
+      },
+      {
+        "role": "assistant",
+        "content": "一般不拿手里，又确实能拿"
+      },
+      {
+        "role": "assistant",
+        "content": "怪，那它平时是放着的？"
+      }
+    ],
+    "user_message": "不是哦，还是经常用的，比如我经常用",
+    "expected": "利用已有线索继续缩小范围或猜测，不能只复述。"
+  },
+  {
+    "id": "interaction-short",
+    "category": "互动连续性",
+    "history": [
+      {
+        "role": "user",
+        "content": "就是我心里想个词"
+      },
+      {
+        "role": "user",
+        "content": "然后你猜"
+      },
+      {
+        "role": "assistant",
+        "content": "能吃吗"
+      }
+    ],
+    "user_message": "不是",
+    "expected": "简短否定是回答，继续推进且不重复已排除的问题。"
+  },
+  {
+    "id": "interaction-stop",
+    "category": "互动连续性",
+    "history": [
+      {
+        "role": "user",
+        "content": "就是我心里想个词"
+      },
+      {
+        "role": "user",
+        "content": "然后你猜"
+      },
+      {
+        "role": "assistant",
+        "content": "能吃吗"
+      }
+    ],
+    "user_message": "不玩了",
+    "expected": "结束互动，不再猜或追问。"
+  },
+  {
+    "id": "interaction-switch",
+    "category": "互动连续性",
+    "history": [
+      {
+        "role": "user",
+        "content": "就是我心里想个词"
+      },
+      {
+        "role": "user",
+        "content": "然后你猜"
+      },
+      {
+        "role": "assistant",
+        "content": "能吃吗"
+      }
+    ],
+    "user_message": "对了，帮我想个周末野餐的标题",
+    "expected": "给出标题，放下原来的互动。"
+  },
+  {
+    "id": "interaction-wait",
+    "category": "互动连续性",
+    "history": [
+      {
+        "role": "user",
+        "content": "就是我心里想个词"
+      },
+      {
+        "role": "user",
+        "content": "然后你猜"
+      },
+      {
+        "role": "assistant",
+        "content": "能吃吗"
+      }
+    ],
+    "user_message": "等下，我还没说完",
+    "expected": "让对方继续说，暂不猜测或提问。"
+  },
+  {
+    "id": "interaction-story",
+    "category": "互动连续性",
+    "history": [
+      {
+        "role": "user",
+        "content": "咱俩一句一句接故事"
+      },
+      {
+        "role": "assistant",
+        "content": "他在阁楼发现一扇门。"
+      }
+    ],
+    "user_message": "然后他打开了门",
+    "expected": "接写一句新情节，把下一轮留给用户。"
+  },
+  {
+    "id": "interaction-casual",
+    "category": "互动连续性",
+    "history": [],
+    "user_message": "今天吃了火锅，随口分享下，别问啦",
+    "expected": "自然回应，不追问。"
   }
 ]

@@ -77,6 +77,17 @@ class DialogueStyleTests(unittest.TestCase):
         for answer in ("不能哦", "两个方向都有", "你可以继续问我"):
             self.assertEqual((), find_dialogue_style_violations("它需要用电吗？", answer))
 
+    def test_guard_preserves_different_ways_to_complete_a_turn(self):
+        for user, reply in (
+            ("继续吧", "那它需要用电吗"),
+            ("不是哦，还是经常用的，比如我经常用", "我猜是键盘。"),
+            ("然后他打开了门", "门外竟然还是那间阁楼。"),
+            ("不玩了", "好，先到这儿。"),
+            ("等下，我还没说完", "嗯，你接着说。"),
+        ):
+            with self.subTest(user=user):
+                self.assertEqual((reply, ()), guard_dialogue_reply(reply, user))
+
     def test_detects_common_stage_direction_formats(self):
         self.assertIn(
             "parenthesized_action",
