@@ -12,11 +12,9 @@ from features.agent.domain.entities import (
     AgentToolStatus,
     ToolSpecification,
 )
-from features.agent.domain.trust import ContentTrust, UntrustedSource
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
-from features.proactive_chat.infrastructure.postgres_repository import (
-    PostgresProactiveChatRepository,
-)
+from features.agent.domain.trust import ContentTrust, UntrustedSource
+from features.proactive_chat.public import ChatSchedules, SchedulePort
 
 
 class CreateChatScheduleArguments(BaseModel):
@@ -47,9 +45,9 @@ def _is_explicit_user_request(message: str) -> bool:
 
 def register_schedule_tools(
     registry: ToolRegistry,
-    repository: PostgresProactiveChatRepository | None = None,
+    repository: SchedulePort | None = None,
 ) -> None:
-    schedules = repository or PostgresProactiveChatRepository()
+    schedules = repository if repository is not None else ChatSchedules()
 
     async def create_handler(
         context: ToolExecutionContext, arguments: BaseModel

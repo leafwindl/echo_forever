@@ -1,8 +1,9 @@
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 
 from shared.config import settings
 
+from features.agent.infrastructure.tools.bound_long_task import run_bound_start_long_task
 from features.agent.application.tool_availability import load_tool_availability
 from features.agent.application.confirmations import (
     ConfirmationError,
@@ -20,6 +21,7 @@ from features.agent.domain.action_registry import (
 from features.agent.domain.call_routing import route_call_tools
 from features.agent.domain.chat_action_routing import ChatActionMode, route_chat_action
 from features.agent.domain.entities import AgentTurnResult, ProactiveDecision
+from features.agent.domain.long_tasks import LongTask, LongTaskConflict, LongTasksDisabled
 from features.agent.domain.tool_selection import (
     ToolSelectionContext,
     select_chat_tool_names,
@@ -30,6 +32,7 @@ from features.agent.infrastructure.container import (
     get_chat_agent,
     get_confirmation_executor,
     get_daily_letter_agent,
+    get_long_task_service,
     get_proactive_planner,
 )
 
@@ -53,6 +56,7 @@ async def run_chat_agent(
     claim_attempt: int | None = None,
     owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
     untrusted_sources: tuple = (),
+    untrusted_user_message: bool = False,
 ) -> AgentTurnResult:
     agent = get_call_agent() if conversation_mode == "call" else get_chat_agent()
     allowed_tool_names: tuple[str, ...] | None = None
@@ -86,9 +90,10 @@ async def run_chat_agent(
     elif conversation_mode in {"chat", "proactive"} and effective_tools_enabled:
         # 设备离线时不宣布对应操作能力，避免模型调用注定失败的设备工具。
         availability = await load_tool_availability(user_id)
+        # 外部输入可供理解，不得靠关键词开启用户偏好写入工具。
         selection_context = ToolSelectionContext(
             conversation_mode=conversation_mode,
-            trigger_message=message,
+            trigger_message="" if untrusted_user_message else message,
             desktop_online=availability.desktop_online,
             phone_online=availability.phone_online,
             echo_computer_online=availability.echo_computer_online,
@@ -225,10 +230,67 @@ async def plan_proactive_message(
     )
 
 
+def long_tasks_available() -> bool:
+    return settings.agent_enabled and settings.long_tasks_enabled
+
+
+def _long_task_service():
+    if not long_tasks_available():
+        raise LongTasksDisabled("Long tasks are disabled")
+    return get_long_task_service()
+
+
+async def create_long_task(
+    *,
+    user_id: str,
+    goal: str,
+    materials: Sequence[tuple[str, str]],
+    conversation_id: str | None = None,
+    notify_on_completion: bool = True,
+    request_id: str | None = None,
+) -> LongTask:
+    """Create an explicitly authorized, read-only comparison of supplied paper text."""
+    return await _long_task_service().create(
+        user_id=user_id,
+        goal=goal,
+        materials=materials,
+        conversation_id=conversation_id,
+        notify_on_completion=notify_on_completion,
+        request_id=request_id,
+    )
+
+
+async def list_long_tasks(
+    *, user_id: str, conversation_id: str | None = None
+) -> tuple[LongTask, ...]:
+    return await _long_task_service().list(user_id, conversation_id)
+
+
+async def get_long_task(*, user_id: str, task_id: str) -> LongTask | None:
+    return await _long_task_service().get(user_id, task_id)
+
+
+async def control_long_task(
+    *,
+    user_id: str,
+    task_id: str,
+    action: str,
+    material_id: str | None = None,
+    request_id: str | None = None,
+) -> LongTask | None:
+    return await _long_task_service().control(
+        user_id=user_id, task_id=task_id, action=action, material_id=material_id,
+        request_id=request_id,
+    )
+
+
 __all__ = [
     "ACTION_SPECS",
     "ActionSpec",
     "AgentTurnResult",
+    "LongTask",
+    "LongTaskConflict",
+    "LongTasksDisabled",
     "ProactiveDecision",
     "actions_for_tier",
     "get_action_spec",
@@ -237,4 +299,10 @@ __all__ = [
     "plan_proactive_message",
     "run_chat_agent",
     "run_daily_letter_agent",
+    "run_bound_start_long_task",
+    "create_long_task",
+    "list_long_tasks",
+    "get_long_task",
+    "control_long_task",
+    "long_tasks_available",
 ]

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from features.mobile_agent.application.skills import AppSkillError, run_app_skill
 from features.mobile_agent.domain.entities import (
     MobileAgentCommandResult,
     MobileAgentDevice,
@@ -50,6 +51,8 @@ async def execute_mobile_agent_action(
 
 
 __all__ = [
+    "AppSkillError",
+    "run_app_skill",
     "MobileAgentDeviceStatus",
     "MobileAgentError",
     "MobileAgentOfflineError",

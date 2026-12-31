@@ -2,8 +2,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
+from shared.security.content_provenance import UntrustedSource
+
 from features.agent.domain.entities import ContentPart, ContextNote, SourceReference
-from features.agent.domain.trust import UntrustedSource
 
 CONVERSATION_MODES = ("chat", "call")
 CHAT_CHANNEL_APP = "app_chat"

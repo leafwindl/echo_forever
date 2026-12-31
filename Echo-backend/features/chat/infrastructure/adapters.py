@@ -2,10 +2,10 @@ import threading
 from collections.abc import Awaitable, Callable
 
 from shared.config import settings
+from shared.security.content_provenance import UntrustedSource
 
 from features.agent.domain.entities import ContentPart, SourceReference
 from features.agent.domain.services import ProactiveDecisionPlanner
-from features.agent.domain.trust import UntrustedSource
 from features.agent.public import plan_proactive_message, run_chat_agent
 from features.chat.domain.entities import (
     CHAT_CHANNEL_APP,
@@ -58,6 +58,7 @@ class ChatAgentOrchestratorAdapter(ChatAgentOrchestrator):
         claim_attempt: int | None = None,
         owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
         untrusted_sources: tuple[UntrustedSource, ...] = (),
+        untrusted_user_message: bool = False,
     ):
         return await run_chat_agent(
             user_id,
@@ -75,6 +76,7 @@ class ChatAgentOrchestratorAdapter(ChatAgentOrchestrator):
             claim_attempt=claim_attempt,
             owner_check=owner_check,
             untrusted_sources=untrusted_sources,
+            untrusted_user_message=untrusted_user_message,
         )
 
 

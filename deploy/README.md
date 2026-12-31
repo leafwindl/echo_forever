@@ -65,6 +65,14 @@ sudo certbot --nginx -d api.echoaiforever.cn
 curl https://api.echoaiforever.cn/health/ready
 ```
 
+## Experience 3
+
+For an Experience 3 rollout, enable `LONG_TASKS_ENABLED=true` with
+`AGENT_ENABLED=true` and `CHAT_ASYNC_ENABLED=true` after the local trial has
+passed. The new task tables are additive and initialized on backend startup.
+Set `LONG_TASKS_ENABLED=false` and recreate the backend to pause new and
+background task processing. The task records stay in PostgreSQL.
+
 ## Android release
 
 Create `app/android/key.properties` outside Git with these keys:

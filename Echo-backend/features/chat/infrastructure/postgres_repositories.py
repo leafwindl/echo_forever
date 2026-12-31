@@ -101,6 +101,24 @@ def get_or_create_active_conversation(user_id: str, conn=None) -> str:
     return conversation_id
 
 
+def resolve_owned_active_conversation(
+    user_id: str, conversation_id: str | None = None, conn=None
+) -> str | None:
+    if conn is None:
+        with transaction() as tx:
+            return resolve_owned_active_conversation(user_id, conversation_id, conn=tx)
+    if conversation_id is None:
+        return get_or_create_active_conversation(user_id, conn=conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT conversation_id FROM conversations "
+            "WHERE user_id = %s AND conversation_id = %s AND status = 'active'",
+            (user_id, conversation_id),
+        )
+        row = cursor.fetchone()
+    return str(row["conversation_id"]) if row else None
+
+
 def get_conversation_summary(user_id: str, conversation_id: str) -> dict[str, object]:
     with get_connection() as conn, conn.cursor() as cursor:
         cursor.execute(
@@ -229,9 +247,15 @@ def add_external_assistant_message(
     producer: str,
     content_parts: tuple[ContentPart, ...] = (),
     context_notes: tuple[ContextNote, ...] = (),
+    origin_conversation_id: str | None = None,
 ) -> ExternalAssistantDelivery:
     with transaction() as conn:
         with conn.cursor() as cursor:
+            if origin_conversation_id:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (json.dumps((user_id, idempotency_key), ensure_ascii=False),),
+                )
             cursor.execute(
                 """
                 SELECT id, message_id, client_message_id, role, content,
@@ -277,7 +301,9 @@ def add_external_assistant_message(
                 replayed=True,
             )
 
-        conversation_id = get_or_create_active_conversation(user_id, conn=conn)
+        conversation_id = resolve_owned_active_conversation(user_id, origin_conversation_id, conn=conn)
+        if conversation_id is None:
+            conversation_id = get_or_create_active_conversation(user_id, conn=conn)
         reply_group_id = f"external_{uuid.uuid4().hex}"
         internal_id, stable_id = _add_message_record(
             user_id=user_id,
@@ -289,7 +315,7 @@ def add_external_assistant_message(
             client_message_id=idempotency_key,
             reply_group_id=reply_group_id,
             producer=producer,
-            conversation_channel=None,
+            conversation_channel=CHAT_CHANNEL_APP if origin_conversation_id else None,
         )
         _add_message_attachments(conn, user_id, stable_id, content_parts, 0)
         _add_context_notes(conn, user_id, stable_id, context_notes, position_offset=100)
@@ -310,7 +336,7 @@ def add_external_assistant_message(
             sources=(),
             reply_group_id=reply_group_id,
             created_at=created_at,
-            conversation_channel=None,
+            conversation_channel=CHAT_CHANNEL_APP if origin_conversation_id else None,
             producer=producer,
         )
         return ExternalAssistantDelivery(
@@ -822,7 +848,7 @@ def get_history(
                 params.append(limit)
                 cursor.execute(
                     f"""
-                    SELECT message_id, role, content, created_at,
+                    SELECT message_id, role, content, created_at, message_type,
                            conversation_channel, producer
                     FROM chat_messages
                     WHERE user_id = %s
@@ -852,7 +878,7 @@ def get_history(
                 params.append(limit)
                 cursor.execute(
                     f"""
-                    SELECT message_id, role, content, created_at,
+                    SELECT message_id, role, content, created_at, message_type,
                            conversation_channel, producer
                     FROM chat_messages
                     WHERE user_id = %s
@@ -1084,6 +1110,7 @@ def _render_timestamped_history(
                 # builder turns it into untrusted-source metadata.
                 "conversation_channel": str(row.get("conversation_channel") or ""),
                 "producer": str(row.get("producer") or ""),
+                "message_type": str(row.get("message_type") or "text"),
                 "has_attachments": bool(
                     (attachments or {}).get(str(row.get("message_id") or ""), ())
                 ),
@@ -1143,6 +1170,7 @@ def filter_owned_message_ids(
             WHERE user_id = %s
               AND conversation_id = %s
               AND message_id = ANY(%s)
+              AND status = 'active'
               AND visibility <> 'internal'
             """,
             (user_id, conversation_id, clean_ids),

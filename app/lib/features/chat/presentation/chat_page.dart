@@ -28,6 +28,7 @@ enum _ChatMenuAction {
   notificationSettings,
   proactiveChatSettings,
   scheduledTasks,
+  longTasks,
   confirmations,
   appUpdate,
   clearContext,
@@ -139,6 +140,10 @@ class _ChatPageState extends ConsumerState<ChatPage> {
               PopupMenuItem<_ChatMenuAction>(
                 value: _ChatMenuAction.scheduledTasks,
                 child: Text('定时任务'),
+              ),
+              PopupMenuItem<_ChatMenuAction>(
+                value: _ChatMenuAction.longTasks,
+                child: Text('长期任务'),
               ),
               PopupMenuItem<_ChatMenuAction>(
                 value: _ChatMenuAction.confirmations,
@@ -273,6 +278,13 @@ class _ChatPageState extends ConsumerState<ChatPage> {
         unawaited(context.pushNamed(RouteNames.proactiveChatSettings));
       case _ChatMenuAction.scheduledTasks:
         unawaited(context.pushNamed(RouteNames.scheduledTasks));
+      case _ChatMenuAction.longTasks:
+        unawaited(
+          context.pushNamed(
+            RouteNames.longTasks,
+            extra: ref.read(chatControllerProvider).conversationId,
+          ),
+        );
       case _ChatMenuAction.confirmations:
         unawaited(context.pushNamed(RouteNames.confirmations));
       case _ChatMenuAction.appUpdate:

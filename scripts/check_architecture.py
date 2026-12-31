@@ -1,4 +1,6 @@
 import ast
+from functools import cache
+from importlib.util import resolve_name
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -136,17 +138,92 @@ def check_removed_compat_paths() -> list[str]:
     return errors
 
 
+@cache
+def _agent_tool_public_names(feature: str) -> frozenset[str]:
+    path = FEATURES_ROOT / feature / "public.py"
+    if not path.is_file():
+        return frozenset()
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    exports = set()
+    infrastructure_names = set()
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, (ast.List, ast.Tuple))
+            and any(
+                isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
+            )
+        ):
+            exports.update(
+                item.value for item in node.value.elts
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            )
+        elif isinstance(node, ast.ImportFrom) and _is_blocked(
+            node.module or "", (f"features.{feature}.infrastructure",)
+        ):
+            infrastructure_names.update(alias.asname or alias.name for alias in node.names)
+    return frozenset(exports - infrastructure_names)
+
+
+def check_agent_tool_imports(
+    tree: ast.AST,
+    source: str,
+    package: str = "features.agent.infrastructure.tools",
+) -> list[str]:
+    """Check that cross-feature imports name a declared public API."""
+    storage_terms = ("repository", "repositories", "container", "connection", "postgres")
+    errors = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [name.name for name in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                try:
+                    module = resolve_name("." * node.level + module, package)
+                except ImportError:
+                    errors.append(f"{source}:{node.lineno}: invalid relative import")
+                    continue
+            modules = [module]
+        else:
+            continue
+        for module in modules:
+            parts = module.split(".")
+            if parts[0] != "features" or parts[1:2] == ["agent"]:
+                continue
+            if (
+                parts[2:] == ["public"]
+                and isinstance(node, ast.ImportFrom)
+                and all(
+                    name.name in _agent_tool_public_names(parts[1])
+                    and not any(term in name.name.lower() for term in storage_terms)
+                    for name in node.names
+                )
+            ):
+                continue
+            errors.append(
+                f"{source}:{node.lineno}: agent tools require named public contracts: "
+                f"{ast.unparse(node)}"
+            )
+            break
+    return errors
+
+
 def check_file(path: Path) -> list[str]:
+    is_agent_tool = path.is_relative_to(FEATURES_ROOT / "agent" / "infrastructure" / "tools")
     layer = _layer_for_path(path)
     if not layer:
         return []
 
     blocked_prefixes = _blocked_prefixes_for_layer(layer)
-    if not blocked_prefixes:
+    if not blocked_prefixes and not is_agent_tool:
         return []
 
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     errors = []
+    if is_agent_tool:
+        package = ".".join(path.relative_to(BACKEND_ROOT).parts[:-1])
+        errors.extend(check_agent_tool_imports(tree, str(path.relative_to(PROJECT_ROOT)), package))
     for lineno, module_name in _imported_modules(tree):
         if _is_blocked(module_name, blocked_prefixes):
             relative_path = path.relative_to(PROJECT_ROOT)

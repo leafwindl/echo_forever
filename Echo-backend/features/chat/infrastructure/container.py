@@ -38,6 +38,7 @@ from features.chat.infrastructure.async_postgres_repository import (
 )
 from features.chat.infrastructure.blocking import ThreadPoolBlockingRunner
 from features.chat.infrastructure.events import get_chat_event_broker
+from features.chat.infrastructure.task_commands import LongTaskConversationCommandsAdapter
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
 )
@@ -111,6 +112,7 @@ def get_generate_chat_reply_use_case() -> GenerateChatReply:
             call_reply_max_chars=settings.call_reply_max_chars,
             presence_cue_provider=_presence_cue,
             offload=get_chat_blocking_runner(),
+            long_task_commands=LongTaskConversationCommandsAdapter(),
         )
     return _generate_chat_reply_use_case
 

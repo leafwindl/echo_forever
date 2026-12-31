@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from shared.security.content_provenance import UntrustedSource as UntrustedSource
+
 
 class ContentTrust(StrEnum):
     TRUSTED = "trusted"
@@ -22,22 +24,6 @@ class EffectClass(StrEnum):
     OBSERVE = "observe"
     SELF_STATE = "self_state"
     HIGH_RISK = "high_risk"
-
-
-@dataclass(frozen=True)
-class UntrustedSource:
-    """Provenance of untrusted content participating in the current turn."""
-
-    source_type: str
-    source_ref: str = ""
-    tool_call_id: str = ""
-
-    def to_payload(self) -> dict[str, str]:
-        return {
-            "source_type": self.source_type,
-            "source_ref": self.source_ref,
-            "tool_call_id": self.tool_call_id,
-        }
 
 
 # Effects whose only consequence is reading data into the model context. They

@@ -41,6 +41,9 @@ DELIVERY_DAILY_LETTER_POLICY = _load_rule("delivery-daily_letter.md")
 
 PERSONA_ANCHOR_POLICY = _load_rule("persona-anchor.md")
 
+LONG_TASK_PAPER_EVIDENCE_POLICY = _load_rule("long-task-paper-evidence.md")
+LONG_TASK_PAPER_COMPARISON_POLICY = _load_rule("long-task-paper-comparison.md")
+
 _REPLY_STYLE_TEXT = {
     "natural": "口语自然，保留 Echo 自己的情绪反应和态度，贴近当前交流",
     "concise": "简洁直白，减少铺垫和重复，仍保留情绪与温度",

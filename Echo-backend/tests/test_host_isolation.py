@@ -5,13 +5,16 @@ import base64
 import concurrent.futures
 import json
 import os
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -172,16 +175,13 @@ class AuthorizationBrokerUnitTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt", "AppContainer file worker requires Windows")
 class AppContainerFileWorkerIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
-        try:
-            from features.host_isolation.infrastructure.appcontainer import AppContainerFileWorker
-        except Exception as exc:  # pragma: no cover
-            self.skipTest(f"worker infrastructure unavailable: {exc}")
+        from features.host_isolation.infrastructure.appcontainer import AppContainerFileWorker
+
         self.tmp = Path(tempfile.mkdtemp(prefix="echo_iso_test_"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = self.tmp / "allowed"
         self.root.mkdir()
         self.worker = AppContainerFileWorker(timeout_seconds=30.0)
-        self.addCleanup(self.worker.close)
         self.principal = Principal(user_id="u1", session_id="s1")
 
     def test_broker_reads_file_through_real_appcontainer(self) -> None:
@@ -223,9 +223,178 @@ class AppContainerFileWorkerIntegrationTests(unittest.TestCase):
                 "signature": base64.b64encode(b"forged-signature").decode("ascii"),
             }
         )
-        result = self.worker.run_raw(envelope, str(staging))
+        result = self.worker.run_raw(envelope)
         self.assertFalse(result.get("ok"))
         self.assertEqual(result.get("error"), "invalid_signature")
+
+    def test_real_worker_rejects_signed_request_outside_its_staging_scope(self) -> None:
+        staging = self.tmp / "staging"
+        staging.mkdir()
+        payload = {
+            "nonce": "scope-test",
+            "user_id": "u1",
+            "parameters_digest": "a" * 64,
+            "expires_at": time.time() + 60,
+            "operation": "read_file",
+            "root": str(staging),
+            "relative_path": "input/unapproved.bin",
+            "max_bytes": 1024,
+        }
+        result = self.worker._execute_envelope(payload, str(staging), read_staging=True)
+        self.assertEqual(result, {"ok": False, "error": "invalid_scope"})
+
+    def test_appcontainer_and_descendants_enforce_file_access_in_the_os(self) -> None:
+        import msvcrt
+
+        outside = self.root / "private.txt"
+        outside.write_bytes(b"private")
+        staging = self.enterContext(self.worker._staging_directory())
+        staged = staging / "authorized.txt"
+        staged.write_bytes(b"authorized")
+        marker_size = 21337
+        marker = self.root / "broker-handle.bin"
+        marker.write_bytes(b"M" * marker_size)
+        stream = self.enterContext(marker.open("rb"))
+        marker_handle = msvcrt.get_osfhandle(stream.fileno())
+        os.set_handle_inheritable(marker_handle, True)
+        listener = self.enterContext(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=3):
+            connection, _ = listener.accept()
+            connection.close()
+        # The probe runs through the production launcher and checks OS access directly.
+        # It requests access to test files and closes any handle without changing bytes.
+        probe = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class IsolationProbe {
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool member);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileSizeEx(IntPtr handle, out long size);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(IntPtr token, int kind, out uint value,
+                                           uint size, out uint used);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFile(string path, uint access, uint share, IntPtr security,
+                                    uint disposition, uint flags, IntPtr template);
+    public static bool Restricted() {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), 8, out token)) {
+            throw new System.ComponentModel.Win32Exception();
+        }
+        try {
+            uint value;
+            uint used;
+            if (!GetTokenInformation(token, 29, out value, 4, out used)) {
+                throw new System.ComponentModel.Win32Exception();
+            }
+            return value == 1;
+        } finally { CloseHandle(token); }
+    }
+    public static bool InJob() {
+        bool member;
+        if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out member)) {
+            throw new System.ComponentModel.Win32Exception();
+        }
+        return member;
+    }
+    public static int Access(string path, uint requested) {
+        IntPtr handle = CreateFile(path, requested, 7, IntPtr.Zero, 3, 128, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) return Marshal.GetLastWin32Error();
+        CloseHandle(handle);
+        return 0;
+    }
+    public static bool HasBrokerHandle(long handle, long expectedSize) {
+        long size;
+        return GetFileSizeEx(new IntPtr(handle), out size) && size == expectedSize;
+    }
+}
+'@
+$client = [Net.Sockets.TcpClient]::new()
+$loopbackConnected = $false
+try {
+    $pending = $client.BeginConnect('127.0.0.1', __PORT__, $null, $null)
+    try {
+        if ($pending.AsyncWaitHandle.WaitOne(1000)) {
+            $client.EndConnect($pending)
+            $loopbackConnected = $true
+        }
+    } finally {
+        $pending.AsyncWaitHandle.Close()
+    }
+} catch {
+    if ($_.Exception.GetBaseException() -isnot [Net.Sockets.SocketException]) { throw }
+} finally {
+    $client.Dispose()
+}
+$result = @{
+    restricted = [IsolationProbe]::Restricted()
+    in_job = [IsolationProbe]::InJob()
+    staged_read = [IsolationProbe]::Access('__STAGED__', 2147483648)
+    staged_write = [IsolationProbe]::Access('__STAGED__', 1073741824)
+    staged_delete = [IsolationProbe]::Access('__STAGED__', 65536)
+    outside_read = [IsolationProbe]::Access('__OUTSIDE__', 2147483648)
+    outside_write = [IsolationProbe]::Access('__OUTSIDE__', 1073741824)
+    outside_delete = [IsolationProbe]::Access('__OUTSIDE__', 65536)
+    host_env_inherited = [bool]$env:ECHO_TEST_HOST_ONLY
+    broker_handle_inherited = [IsolationProbe]::HasBrokerHandle(__HANDLE__, __SIZE__)
+    loopback_connected = $loopbackConnected
+}
+$depth = [int]$env:ECHO_TEST_PROBE_DEPTH
+if ($depth -lt 2) {
+    $env:ECHO_TEST_PROBE_DEPTH = [string]($depth + 1)
+    $encoded = [Environment]::GetCommandLineArgs()[-1]
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo.FileName = [IO.Path]::Combine($PSHOME, 'powershell.exe')
+    $process.StartInfo.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + $encoded
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.RedirectStandardOutput = $true
+    [void]$process.Start()
+    $child = $process.StandardOutput.ReadToEnd()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) { throw 'child probe failed' }
+    $result.child = $child | ConvertFrom-Json
+}
+[Console]::Write(($result | ConvertTo-Json -Compress -Depth 6))
+"""
+        for field, value in {
+            "STAGED": str(staged).replace("'", "''"),
+            "OUTSIDE": str(outside).replace("'", "''"),
+            "PORT": str(port),
+            "HANDLE": str(marker_handle),
+            "SIZE": str(marker_size),
+        }.items():
+            probe = probe.replace(f"__{field}__", value)
+        self.worker._script = probe
+        with patch.dict(os.environ, {"ECHO_TEST_HOST_ONLY": "sentinel"}):
+            exit_code, stdout, stderr = self.worker._run_process(
+                "", str(staging), read_staging=True,
+            )
+        self.assertEqual(exit_code, 0, stderr)
+        expected = {
+            "restricted": True, "in_job": True,
+            "staged_read": 0, "staged_write": 5, "staged_delete": 5,
+            "outside_read": 5, "outside_write": 5, "outside_delete": 5,
+            "host_env_inherited": False,
+            "broker_handle_inherited": False,
+            "loopback_connected": False,
+        }
+        child = {**expected, "child": expected}
+        self.assertEqual(json.loads(stdout), {**expected, "child": child})
+        self.assertEqual(select.select([listener], [], [], 0.1)[0], [])
+        self.assertEqual(staged.read_bytes(), b"authorized")
+        self.assertEqual(outside.read_bytes(), b"private")
 
     def test_direct_worker_script_refuses_non_appcontainer_token(self) -> None:
         script = Path(__file__).resolve().parents[1] / "features" / "host_isolation" / "infrastructure" / "file_worker.ps1"

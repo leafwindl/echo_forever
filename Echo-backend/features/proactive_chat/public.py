@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from typing import Protocol
+
 from features.proactive_chat.application.worker import ProcessProactiveChatJobs
-from features.proactive_chat.domain.entities import ProactiveChatPreferences
+from features.proactive_chat.domain.entities import ChatSchedule, ProactiveChatPreferences
 from features.proactive_chat.infrastructure.postgres_repository import (
     PostgresProactiveChatRepository,
 )
@@ -18,6 +21,76 @@ def get_proactive_repository() -> PostgresProactiveChatRepository:
 
 def get_proactive_preferences(user_id: str) -> ProactiveChatPreferences:
     return get_proactive_repository().get_preferences(user_id)
+
+
+def pause_spontaneous(
+    user_id: str,
+    *,
+    until: datetime | None,
+    indefinite: bool,
+) -> ProactiveChatPreferences:
+    return get_proactive_repository().pause_spontaneous(user_id, until=until, indefinite=indefinite)
+
+
+def resume_spontaneous(user_id: str) -> ProactiveChatPreferences:
+    return get_proactive_repository().resume_spontaneous(user_id)
+
+
+class SchedulePort(Protocol):
+    def get_preferences(self, user_id: str) -> ProactiveChatPreferences: ...
+
+    def create_schedule(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str | None,
+        created_by: str,
+        schedule_type: str,
+        intent: str,
+        user_visible_label: str,
+        local_datetime: datetime,
+        timezone: str,
+    ) -> ChatSchedule: ...
+
+    def list_schedules(self, user_id: str) -> tuple[ChatSchedule, ...]: ...
+
+    def delete_schedule(self, user_id: str, schedule_id: str) -> bool: ...
+
+
+class ChatSchedules:
+    """Only the user-scoped reminder operations exposed to agent tools."""
+
+    def get_preferences(self, user_id: str) -> ProactiveChatPreferences:
+        return get_proactive_preferences(user_id)
+
+    def create_schedule(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str | None,
+        created_by: str,
+        schedule_type: str,
+        intent: str,
+        user_visible_label: str,
+        local_datetime: datetime,
+        timezone: str,
+    ) -> ChatSchedule:
+        return get_proactive_repository().create_schedule(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            created_by=created_by,
+            schedule_type=schedule_type,
+            intent=intent,
+            user_visible_label=user_visible_label,
+            local_datetime=local_datetime,
+            timezone=timezone,
+        )
+
+    def list_schedules(self, user_id: str) -> tuple[ChatSchedule, ...]:
+        return get_proactive_repository().list_schedules(user_id)
+
+    def delete_schedule(self, user_id: str, schedule_id: str) -> bool:
+        return get_proactive_repository().delete_schedule(user_id, schedule_id)
 
 
 def get_proactive_worker() -> ProcessProactiveChatJobs:
@@ -63,8 +136,6 @@ def create_proactive_goal(
         ContactKind,
         decide_contact,
     )
-
-    from datetime import UTC, datetime
 
     preference = get_proactive_repository().get_preferences(user_id)
     decision = decide_contact(
@@ -113,6 +184,10 @@ def reset_user_proactive_state(user_id: str) -> None:
 
 
 __all__ = [
+    "SchedulePort",
+    "ChatSchedules",
+    "pause_spontaneous",
+    "resume_spontaneous",
     "create_proactive_goal",
     "get_proactive_preferences",
     "get_proactive_repository",

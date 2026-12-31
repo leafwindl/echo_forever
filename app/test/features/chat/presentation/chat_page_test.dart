@@ -15,6 +15,18 @@ import '../../stickers/fakes.dart' as sticker_fakes;
 import '../fakes.dart';
 
 void main() {
+  testWidgets('offers separate entries for reminders and long tasks', (
+    tester,
+  ) async {
+    await _pumpChat(tester, FakeChatRepository());
+
+    await tester.tap(find.byTooltip('聊天菜单'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('定时任务'), findsOneWidget);
+    expect(find.text('长期任务'), findsOneWidget);
+  });
+
   testWidgets('shows the local greeting and idle character artwork', (
     tester,
   ) async {
@@ -266,6 +278,7 @@ void main() {
 
       await tester.tap(find.byTooltip('聊天菜单'));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('清除聊天上下文'));
       await tester.tap(find.text('清除聊天上下文'));
       await tester.pumpAndSettle();
 

@@ -11,9 +11,9 @@ from shared.prompting.renderer import (
     render_proactive_context,
     render_prompt_layers,
 )
+from shared.security.content_provenance import UntrustedSource
 
 from features.assistant_persona.public import get_assistant_persona
-from features.agent.domain.trust import UntrustedSource
 from features.chat.domain.channels import (
     render_channel_capability_context,
     resolve_channel_capability,
@@ -22,6 +22,7 @@ from features.chat.domain.dialogue_style import (
     should_suppress_repeated_greeting,
 )
 from features.chat.domain.entities import ChatContext
+from features.chat.domain.input_sources import media_sources
 from features.chat.domain.temporal_context import build_temporal_context, format_gap_seconds
 from features.chat.infrastructure import conversation_summary, postgres_repositories
 from features.memory.public import (
@@ -452,6 +453,10 @@ async def build_chat_context(
     history_sources: list[str] = []
     cleaned_history: list[dict[str, str]] = []
     untrusted_sources: list[UntrustedSource] = []
+    for memory in long_term_memories:
+        untrusted_sources.append(
+            UntrustedSource("long_term_memory", str(memory.get("memory_id") or "unknown"))
+        )
     if summary_text:
         # 摘要来源无法逐条证明时按不可信处理（fail-closed）。
         untrusted_sources.append(
@@ -464,6 +469,9 @@ async def build_chat_context(
         channel = str(message.pop("conversation_channel", "") or "").strip()
         producer = str(message.pop("producer", "") or "").strip().lower()
         has_attachments = bool(message.pop("has_attachments", False))
+        message_type = message.pop("message_type", "text")
+        if message.get("role") == "user":
+            untrusted_sources.extend(media_sources(message_type))
         untrusted_sources.extend(
             _history_untrusted_sources(channel, producer, has_attachments)
         )
@@ -699,5 +707,5 @@ async def build_chat_context(
         proactive_writer_messages=proactive_writer_messages,
         proactive_safe_facts=proactive_safe_facts,
         proactive_planner_input=proactive_planner_input,
-        untrusted_sources=tuple(untrusted_sources),
+        untrusted_sources=tuple(dict.fromkeys(untrusted_sources)),
     )

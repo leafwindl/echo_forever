@@ -27,7 +27,9 @@ import {
 import { HarmonyNotifications } from '../platform/HarmonyNotifications';
 import { HarmonyPush } from '../platform/HarmonyPush';
 import { NotificationsPage } from './NotificationsPage';
+import { ConfirmationsPage } from './ConfirmationsPage';
 import { DevicesPage } from './DevicesPage';
+import { LongTasksPage } from './LongTasksPage';
 import { UpdatePanel } from './UpdatePanel';
 import {
   relationshipStageLabel
@@ -212,6 +214,7 @@ struct Index {
   @State private updateOpen: boolean = false;
   @State private updateLocked: boolean = false;
   private deviceBackHandler?: () => void;
+  private longTasksBackHandler?: () => void;
   @State private clearingContext: boolean = false;
   @State private eventConnected: boolean = false;
   @State private echoTyping: boolean = false;
@@ -284,6 +287,7 @@ struct Index {
     }
     if (this.menuOpen) { this.menuOpen = false; return true; }
     if (this.page === 'devices' && this.deviceBackHandler) { this.deviceBackHandler(); return true; }
+    if (this.page === 'longTasks' && this.longTasksBackHandler) { this.longTasksBackHandler(); return true; }
     if (this.page !== 'chat') { this.navigate('chat'); return true; }
     return false;
   }
@@ -2649,10 +2653,11 @@ struct Index {
           .backgroundColor('#00000000')
           .zIndex(9)
           .onClick(() => this.menuOpen = false)
-        Column() {
+        Scroll() {
           this.chatMenu()
         }
         .width('76%')
+        .constraintSize({ maxHeight: '80%' })
         .margin({ top: 62, right: 10 })
         .zIndex(10)
       }
@@ -2943,7 +2948,9 @@ struct Index {
       this.menuItem('长期记忆', 'memory')
       this.menuItem('表情包库', 'stickers')
       this.menuItem('通知设置', 'notifications')
+      this.menuItem('待确认操作', 'confirmations')
       this.menuItem('主动聊天设置', 'proactive')
+      this.menuItem('长期任务', 'longTasks')
       this.menuItem('定时任务', 'tasks')
       this.menuItem('检查更新', 'update')
       this.menuItem('清除聊天上下文', 'clear')
@@ -4720,6 +4727,11 @@ struct Index {
       this.stickersPage();
     } else if (this.page === 'tasks') {
       this.tasksPage();
+    } else if (this.page === 'longTasks') {
+      LongTasksPage({
+        repository: this.repository, onBack: () => this.navigate('chat'),
+        onBackHandler: (handler?: () => void) => this.longTasksBackHandler = handler
+      })
     } else if (this.page === 'presence') {
       this.presencePage();
     } else if (this.page === 'persona') {
@@ -4730,6 +4742,8 @@ struct Index {
       this.proactivePage();
     } else if (this.page === 'notifications') {
       NotificationsPage({ onBack: () => this.navigate('chat') })
+    } else if (this.page === 'confirmations') {
+      ConfirmationsPage({ repository: this.repository, onBack: () => this.navigate('chat') })
     } else if (this.page === 'more' || this.page === 'update') {
       this.listPage('功能', ['通知设置', '一起学习', '检查更新', '设备蓝牙配网', 'Wi-Fi 热点配网', '声纹录入']);
     }

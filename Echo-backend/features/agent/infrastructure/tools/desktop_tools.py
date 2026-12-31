@@ -11,8 +11,7 @@ from features.agent.domain.entities import (
     ToolSpecification,
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
-from features.desktop.domain.entities import DesktopError
-from features.desktop.public import execute_desktop_action, list_desktop_nodes
+from features.desktop.public import DesktopError, execute_desktop_action, list_desktop_nodes
 
 
 class DesktopOpenAppArguments(BaseModel):

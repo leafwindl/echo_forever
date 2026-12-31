@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import secrets
 
-from features.desktop.domain.entities import ALLOWED_APPS, MEDIA_ACTIONS
+from features.desktop.domain.entities import ALLOWED_APPS, MEDIA_ACTIONS, DesktopActionError
 
 
 def normalize_pairing_code(code: str) -> str:
@@ -37,6 +37,7 @@ def generate_node_token() -> str:
 
 def normalize_capabilities(capabilities: tuple[str, ...] | list[str]) -> tuple[str, ...]:
     allowed = {
+        "local_confirmation_v1",
         "open_app",
         "media_control",
         "screen_capture",
@@ -128,3 +129,16 @@ def validate_action_arguments(action: str, arguments: dict) -> dict:
             raise ValueError("path is required")
         return {"path": path[:500]}
     raise ValueError("unsupported desktop action")
+
+
+def authorize_interaction(action: str, arguments: dict) -> dict:
+    """Only actions with fixed, independently checkable local targets."""
+    if action == "open_app" and set(arguments) == {"app"} and arguments["app"] in (
+        "notepad", "calculator"
+    ):
+        return {"app": arguments["app"]}
+    if action == "speak" and set(arguments) == {"text"}:
+        text = arguments["text"]
+        if isinstance(text, str) and text.strip() and len(text) <= 500 and text.isprintable():
+            return {"text": text}
+    raise DesktopActionError("host_execution_requires_broker", "无法安全校验此桌面操作或目标。")

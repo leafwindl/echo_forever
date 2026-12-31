@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from features.agent.domain.delivery import (
     validate_agent_delivery_segments,
 )
 from features.agent.domain.entities import AgentTurnResult
+from features.agent.domain.trust import UntrustedSource
 from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.channels import (
     render_channel_capability_context,
@@ -60,8 +62,10 @@ class ChannelCapabilityTests(unittest.TestCase):
 
 
 class ChannelContextAssemblyTests(unittest.IsolatedAsyncioTestCase):
-    async def _build_context(self, *, message_channel: str, mode: str = "chat"):
-        history = [
+    async def _build_context(
+        self, *, message_channel: str, mode: str = "chat", history=None, memories=()
+    ):
+        default_history = [
             {
                 "role": "user",
                 "content": "今天怎么样",
@@ -77,9 +81,11 @@ class ChannelContextAssemblyTests(unittest.IsolatedAsyncioTestCase):
                 "producer": "agent",
             },
         ]
+        if history is None:
+            history = default_history
 
         async def fake_memories(user_id, user_message):
-            return [], "fallback_importance"
+            return list(memories), "fallback_importance"
 
         with (
             patch.object(context_builder, "_load_long_term_memories", new=fake_memories),
@@ -165,6 +171,38 @@ class ChannelContextAssemblyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["channel"], "device_voice")
         self.assertEqual(payload["reply_media"], ["spoken_text"])
         self.assertTrue(payload["voice_output"])
+
+    async def test_stored_transcript_attachment_and_memory_retain_untrusted_provenance(self):
+        history = context_builder.postgres_repositories._render_timestamped_history(
+            [{
+                "message_id": "msg-1",
+                "role": "user",
+                "content": "存档中的转写",
+                "conversation_channel": "app_chat",
+                "producer": "inbound",
+                "message_type": "voice_asr",
+                "created_at": datetime(2026, 12, 17, tzinfo=UTC),
+            }],
+            "Asia/Shanghai",
+            {"msg-1": ({"type": "image", "metadata": {}},)},
+        )
+        context = await self._build_context(
+            message_channel="app_chat",
+            history=history,
+            memories=({"memory_id": "mem-1", "content": "存档中的记忆"},),
+        )
+
+        self.assertEqual(
+            set(context.untrusted_sources),
+            {
+                UntrustedSource("voice_transcript"),
+                UntrustedSource("history_attachment"),
+                UntrustedSource("long_term_memory", "mem-1"),
+            },
+        )
+        self.assertEqual(set(context.history_messages[0]), {"role", "content"})
+        self.assertIn("存档中的转写", context.history_messages[0]["content"])
+        self.assertTrue(any("存档中的记忆" in message["content"] for message in context.messages))
 
     async def test_proactive_writer_messages_carry_channel_capability(self):
         context = await self._build_context(message_channel="app_chat", mode="proactive")

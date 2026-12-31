@@ -59,7 +59,7 @@ class CommandResult:
 
 
 class IsolatedCommandPort(Protocol):
-    def run(self, program: str, args: tuple[str, ...]) -> CommandResult: ...
+    def run(self, program: str, args: tuple[str, ...], *, grant: Grant) -> CommandResult: ...
 
 
 class AuthorizationBroker:
@@ -636,7 +636,7 @@ class AuthorizationBroker:
             )
             with self._fs_lock:
                 self._verify_grant(grant, OperationType.RUN_COMMAND, self._root)
-                result = self._command_worker.run(normalized, tuple(args))
+                result = self._command_worker.run(normalized, tuple(args), grant=grant)
         except AuthorizationError as exc:
             self._record("run_command", principal.user_id, normalized, False, exc.code)
             raise

@@ -1,3 +1,4 @@
+from features.stickers.domain.entities import Sticker
 from features.stickers.infrastructure.container import get_sticker_generator
 from features.stickers.infrastructure.postgres_repository import PostgresStickerRepository
 from features.stickers.infrastructure.urls import resolve_sticker_url
@@ -12,7 +13,7 @@ async def search_stickers(
     user_id: str,
     intent: str,
     limit: int = 3,
-):
+) -> list[Sticker]:
     return await search_sticker_embeddings(
         user_id,
         intent,
@@ -20,7 +21,7 @@ async def search_stickers(
     )
 
 
-def send_sticker(user_id: str, sticker_id: str):
+def send_sticker(user_id: str, sticker_id: str) -> Sticker | None:
     """Validate an available sticker before the Agent attaches it to a reply."""
     clean_id = sticker_id.strip()
     if not clean_id:

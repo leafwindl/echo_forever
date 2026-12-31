@@ -9,6 +9,7 @@ from features.chat.application.blocking import BlockingRunner, run_in_thread
 from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.delivery_timing import DeliveryTimingPolicy
 from features.chat.domain.entities import CHAT_CHANNEL_APP
+from features.chat.domain.input_sources import input_sources
 from features.chat.domain.repositories import ChatTurnRepository
 from features.chat.domain.services import ChatRequestGuard
 from features.chat.infrastructure.events import ChatEvent, ChatEventBroker
@@ -82,12 +83,27 @@ class ProcessPendingChatTurns:
                     )
                 )
 
+            # A batch may include more than one attachment or channel. Never
+            # infer provenance from the first message or the rendered text.
+            messages = getattr(batch, "messages", ())
+            sources = tuple(
+                source
+                for item in messages
+                for source in input_sources(
+                    item.conversation_channel or "",
+                    item.message_type,
+                    tuple(part.type for part in item.content_parts),
+                )
+            )
+            if not messages:
+                sources = input_sources("", "text")
             prepared = await self.reply_generator.prepare(
                 user_id=turn.user_id,
                 message=batch.combined_content,
                 conversation_id=turn.conversation_id,
                 conversation_mode="chat",
                 message_channel=turn.channel,
+                inbound_sources=sources,
                 sticker_intent=batch.sticker_intent,
                 history_before_message_id=turn.input_first_message_id,
                 owner_ref=turn.turn_id,
@@ -96,6 +112,7 @@ class ProcessPendingChatTurns:
                 claim_attempt=turn.lease_generation,
                 # 启动确认与运行期归属检查：队列行是唯一事实源。
                 owner_check=_owner_check,
+                allow_task_commands=len(messages) == 1,
             )
             elapsed_ms = int((time.perf_counter() - started_at) * 1000)
             delivery_types = [

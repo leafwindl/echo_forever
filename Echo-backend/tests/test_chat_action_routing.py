@@ -14,6 +14,7 @@ from features.agent.domain.chat_action_routing import (
     route_chat_action,
 )
 from features.agent.domain.entities import AgentTurnResult
+from features.agent.domain.trust import UntrustedSource
 from features.agent.public import run_chat_agent
 from shared.config import settings
 
@@ -124,6 +125,25 @@ class ChatActionRoutingIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(fake.kwargs["require_tool"])
         self.assertIn("computer_click", fake.kwargs["allowed_tool_names"])
+
+    async def test_trusted_current_message_can_select_preference_tools_with_untrusted_history(self):
+        fake = _FakeAgent()
+        with (
+            patch("features.agent.public.get_chat_agent", return_value=fake),
+            patch(
+                "features.agent.public.load_tool_availability", return_value=self._availability()
+            ),
+            patch.object(settings, "chat_action_routing_enabled", False),
+        ):
+            await run_chat_agent(
+                "u1",
+                "请暂停主动联系",
+                [],
+                tools_enabled=True,
+                untrusted_sources=(UntrustedSource("history_attachment"),),
+            )
+
+        self.assertIn("pause_proactive_contact", fake.kwargs["allowed_tool_names"])
 
     async def test_negative_message_does_not_route(self):
         fake = _FakeAgent()

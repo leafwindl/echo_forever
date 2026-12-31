@@ -5,6 +5,11 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 
 
+class SharedScreenshotRequest(BaseModel):
+    image_base64: str = Field(min_length=1, max_length=6990508)
+    question: str = Field(min_length=1, max_length=220)
+
+
 class PairDesktopNodeRequest(BaseModel):
     code: str = Field(min_length=6, max_length=12)
     name: str = Field(min_length=1, max_length=80)

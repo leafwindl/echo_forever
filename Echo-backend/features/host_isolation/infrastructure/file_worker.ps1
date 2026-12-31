@@ -18,6 +18,15 @@ public static class EchoAcToken {
     static extern bool GetTokenInformation(IntPtr token, int infoClass, out uint info, uint length, out uint returned);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr GetStdHandle(int kind);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+    public static bool RestrictBrokerPipes() {
+        return SetHandleInformation(GetStdHandle(-10), 1, 0)
+            && SetHandleInformation(GetStdHandle(-11), 1, 0)
+            && SetHandleInformation(GetStdHandle(-12), 1, 0);
+    }
     public static bool IsAppContainer() {
         IntPtr token;
         if (!OpenProcessToken(GetCurrentProcess(), 8, out token)) return false;
@@ -33,6 +42,7 @@ public static class EchoAcToken {
 }
 "@
     if (-not [EchoAcToken]::IsAppContainer()) { Fail 'not_appcontainer' 3 }
+    if (-not [EchoAcToken]::RestrictBrokerPipes()) { Fail 'invalid_worker_pipes' 16 }
     $raw = [Console]::In.ReadToEnd()
     $envelope = $raw | ConvertFrom-Json
     $payloadBytes = [Convert]::FromBase64String([string]$envelope.payload)
@@ -49,7 +59,40 @@ public static class EchoAcToken {
         [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
     if (-not $verified) { Fail 'invalid_signature' 4 }
     $payload = [Text.Encoding]::UTF8.GetString($payloadBytes) | ConvertFrom-Json
-    if ([double]$payload.expires_at -lt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { Fail 'grant_expired' 5 }
+    if ($payload.dispatch -cne '__DISPATCH__') { Fail 'wrong_dispatch' 11 }
+    if ([string]::IsNullOrWhiteSpace($payload.nonce) -or [string]::IsNullOrWhiteSpace($payload.user_id) -or
+        $payload.parameters_digest -cnotmatch '^[a-f0-9]{64}$') { Fail 'invalid_grant' 12 }
+    if ([double]$payload.expires_at -le ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0)) { Fail 'grant_expired' 5 }
+    if ($payload.operation -ceq 'run_command') {
+        if ($payload.args.Count -ne 0) { Fail 'command_arguments_not_allowed' 13 }
+        # Both program and arguments are fixed here. No input is evaluated as shell text.
+        switch -CaseSensitive ($payload.program) {
+            'whoami.exe' { $exe = [IO.Path]::Combine([Environment]::SystemDirectory, 'whoami.exe') }
+            'hostname.exe' { $exe = [IO.Path]::Combine([Environment]::SystemDirectory, 'hostname.exe') }
+            default { Fail 'command_not_allowed' 14 }
+        }
+        $process = New-Object Diagnostics.Process
+        $process.StartInfo.FileName = $exe
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.RedirectStandardInput = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        $process.StartInfo.CreateNoWindow = $true
+        try {
+            [void]$process.Start()
+            $process.StandardInput.Close()
+            $out = $process.StandardOutput.ReadToEndAsync()
+            $err = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit()
+            $reply = @{ok=$true; appcontainer=$true; exit_code=$process.ExitCode; stdout=$out.Result; stderr=$err.Result}
+            [Console]::Out.Write(($reply | ConvertTo-Json -Compress))
+        } finally {
+            $process.Dispose()
+        }
+        exit 0
+    }
+    if ($payload.operation -cne 'read_file' -or $payload.relative_path -cne 'input/target.bin' -or
+        $payload.root -ine [Environment]::CurrentDirectory) { Fail 'invalid_scope' 15 }
     $relative = [string]$payload.relative_path
     if ([string]::IsNullOrWhiteSpace($relative) -or [IO.Path]::IsPathRooted($relative) -or $relative -match '(^|[\\/])\.\.([\\/]|$)') {
         Fail 'invalid_relative_path' 6
@@ -71,7 +114,10 @@ public static class EchoAcToken {
     [Console]::Out.Write('{"ok":true,"appcontainer":true,"content":"' + $content + '"}')
     exit 0
 } catch {
-    $message = $_.Exception.Message -replace '\\', '\\\\' -replace '"', '\"'
-    [Console]::Out.Write('{"ok":false,"error":"worker_error: ' + $message + '"}')
+    $errorCode = 'worker_error'
+    if ($_.Exception.InnerException -is [System.UnauthorizedAccessException] -or $_.Exception -is [System.UnauthorizedAccessException]) {
+        $errorCode = 'worker_access_denied'
+    }
+    [Console]::Out.Write('{"ok":false,"error":"' + $errorCode + '"}')
     exit 1
 }

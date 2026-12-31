@@ -8,8 +8,7 @@ from pydantic import BaseModel, Field
 from features.agent.domain.entities import AgentToolResult, AgentToolStatus, ToolSpecification
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
 from features.agent.domain.trust import ContentTrust, UntrustedSource
-from features.desktop.domain.entities import DesktopError
-from features.desktop.public import execute_desktop_action, run_desktop_command
+from features.desktop.public import DesktopError, execute_desktop_action, run_desktop_command
 
 # Echo 自有计算机（虚拟机）的工具面：完全自由，不需要用户授权。
 # 与 desktop_* 的区别只在于目标节点是 owner_type="echo"，不是用户的电脑。

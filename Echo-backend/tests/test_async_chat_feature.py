@@ -1,5 +1,6 @@
 # ruff: noqa: ARG002, ARG005
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +11,7 @@ from features.agent.domain.delivery import (
     validate_agent_delivery_segments,
 )
 from features.agent.domain.entities import ContentPart
+from features.agent.domain.trust import UntrustedSource
 from features.chat.application.accept_message import AcceptChatMessage, ChatIntakePolicy
 from features.chat.application.deliver_replies import ProcessPendingChatDeliveries
 from features.chat.application.process_turns import ProcessPendingChatTurns
@@ -501,6 +503,37 @@ class ProcessPendingChatTurnsTests(unittest.IsolatedAsyncioTestCase):
         )
         await worker.run_once()
         self.assertEqual(generator.prepared_calls[0]["message_channel"], "wechat")
+
+    async def test_every_message_contributes_provenance_in_a_mixed_batch(self):
+        worker, repository, generator, _guard, _broker = self._build()
+        batch = repository.batch
+        repository.batch = replace(
+            batch,
+            messages=(
+                replace(batch.messages[0], conversation_channel="app_chat"),
+                replace(
+                    _message(2, "user", "收到的外部消息"),
+                    conversation_channel="wechat",
+                ),
+                replace(
+                    _message(3, "user", "转写结果"),
+                    conversation_channel="app_chat",
+                    message_type="voice_asr",
+                    content_parts=(ContentPart(type="sticker", sticker_id="stk-one"),),
+                ),
+            ),
+        )
+
+        self.assertTrue(await worker.run_once())
+
+        self.assertEqual(
+            generator.prepared_calls[0]["inbound_sources"],
+            (
+                UntrustedSource("external_message", "wechat"),
+                UntrustedSource("voice_transcript"),
+                UntrustedSource("attachment", "sticker"),
+            ),
+        )
 
     def _build(
         self,

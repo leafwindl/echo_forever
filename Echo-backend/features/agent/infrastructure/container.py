@@ -4,8 +4,10 @@ from providers.web_search_provider import TavilyWebSearchProvider
 from shared.config import settings
 
 from features.agent.application.execute_tool import ToolExecutor
+from features.agent.application.long_tasks import LongTaskService
 from features.agent.application.orchestrate_chat import OrchestrateChatWithAgent
 from features.agent.domain.tools import ToolRegistry
+from features.agent.infrastructure.long_task_repository import PostgresLongTaskRepository
 from features.agent.infrastructure.model import ProviderAgentConversationModel
 from features.agent.infrastructure.postgres_repository import PostgresAgentRunRepository
 from features.agent.infrastructure.proactive_planner import ProviderProactiveDecisionPlanner
@@ -103,6 +105,11 @@ def get_proactive_planner() -> ProviderProactiveDecisionPlanner:
         ),
         format_retries=settings.proactive_planner_format_retries,
     )
+
+
+@lru_cache(maxsize=1)
+def get_long_task_service() -> LongTaskService:
+    return LongTaskService(PostgresLongTaskRepository())
 
 
 @lru_cache(maxsize=1)

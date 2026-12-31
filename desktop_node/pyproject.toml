@@ -7,6 +7,7 @@ dependencies = [
     "httpx>=0.27,<1",
     "websockets>=15,<16",
     "Pillow>=10,<13",
+    "pystray>=0.19,<1",
     "opencv-python-headless>=4.10,<5",
 ]
 

@@ -9,6 +9,7 @@ import 'package:echo_app/features/chat/presentation/chat_page.dart';
 import 'package:echo_app/features/chat/presentation/confirmations_page.dart';
 import 'package:echo_app/features/devices/presentation/devices_page.dart';
 import 'package:echo_app/features/letters/presentation/letters_page.dart';
+import 'package:echo_app/features/long_tasks/presentation/long_tasks_page.dart';
 import 'package:echo_app/features/memory/presentation/memory_page.dart';
 import 'package:echo_app/features/onboarding/presentation/onboarding_page.dart';
 import 'package:echo_app/features/persona/presentation/persona_controller.dart';
@@ -143,6 +144,12 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         path: '/scheduled-tasks',
         name: RouteNames.scheduledTasks,
         builder: (context, state) => const ScheduledTasksPage(),
+      ),
+      GoRoute(
+        path: '/long-tasks',
+        name: RouteNames.longTasks,
+        builder: (context, state) =>
+            LongTasksPage(conversationId: state.extra as String?),
       ),
       GoRoute(
         path: '/confirmations',

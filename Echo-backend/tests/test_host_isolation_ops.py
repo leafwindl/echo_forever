@@ -4,11 +4,13 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,7 +32,8 @@ class _FakeCommandWorker:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[str, ...]]] = []
 
-    def run(self, program: str, args: tuple[str, ...]) -> CommandResult:
+    def run(self, program: str, args: tuple[str, ...], *, grant) -> CommandResult:
+        assert grant.consumed_at is not None and grant.canonical_target == program
         self.calls.append((program, args))
         return CommandResult(exit_code=0, stdout="ok", stderr="")
 
@@ -1082,6 +1085,98 @@ class HostIsolationHttpTests(_HttpBrokerFixture):
 
 @unittest.skipUnless(os.name == "nt", "AppContainer command worker requires Windows")
 class AppContainerCommandIntegrationTests(unittest.TestCase):
+    def test_signed_bearer_routes_to_real_appcontainer(self) -> None:
+        from fastapi.testclient import TestClient
+        from features.host_isolation.infrastructure.container import get_host_isolation_broker
+        from main import create_app
+        from shared.config import settings
+        from shared.interface.dependencies import _token_service
+
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="echo_bearer_iso_")))
+        root = temp / "host"
+        work = root / "work"
+        work.mkdir(parents=True)
+        file = work / "input.txt"
+        sample = "Echo 隔离读取验收\n".encode()
+        file.write_bytes(sample)
+        outside = temp / "outside.txt"
+        outside.write_bytes(b"outside test scope")
+        scopes = json.dumps({"trial-owner": ["work"], "trial-peer": ["work"]})
+        self.enterContext(patch.multiple(
+            settings,
+            auth_token_secret=secrets.token_urlsafe(48),
+            auth_token_expires_seconds=300,
+            auth_jwt_previous_keys_json="",
+            host_isolation_allowed_root=str(root),
+            host_isolation_account_scopes_json=scopes,
+            host_isolation_write_scopes_json=scopes,
+        ))
+        # The production middleware and routes run in-process. No application lifespan
+        # is needed for this path because token verification and the broker are local.
+        client = TestClient(create_app())
+        self.addCleanup(client.close)
+        self.addCleanup(get_host_isolation_broker.cache_clear)
+        tokens = _token_service()
+        owner = {"Authorization": f"Bearer {tokens.issue_token('trial-owner')}"}
+        peer = {"Authorization": f"Bearer {tokens.issue_token('trial-peer')}"}
+        outsider = {"Authorization": f"Bearer {tokens.issue_token('trial-outsider')}"}
+        other_signer = replace(tokens, secret=secrets.token_urlsafe(48))
+        wrong_key = {"Authorization": f"Bearer {other_signer.issue_token('trial-owner')}"}
+        base = "/api/host-isolation"
+        read_body = {"path": str(file), "user_id": "trial-owner"}
+
+        missing = client.post(f"{base}/read", json=read_body)
+        self.assertEqual(missing.status_code, 401)
+        invalid = client.post(f"{base}/read", json=read_body, headers=wrong_key)
+        self.assertEqual(invalid.status_code, 401)
+        denied = client.post(f"{base}/read", json=read_body, headers=outsider)
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["detail"]["code"], "account_not_authorized")
+        denied = client.post(f"{base}/read", json={"path": str(outside)}, headers=owner)
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["detail"]["code"], "outside_allowed_root")
+        read = client.post(f"{base}/read", json=read_body, headers=owner)
+        self.assertEqual(read.status_code, 200, read.text)
+        self.assertEqual(base64.b64decode(read.json()["content_base64"]), sample)
+
+        denied = client.post(
+            f"{base}/commands/approvals", json={"program": "whoami.exe", "args": ["/all"]},
+            headers=owner,
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["detail"]["code"], "command_arguments_not_allowed")
+        request = {"program": "whoami.exe", "args": []}
+        denied = client.post(
+            f"{base}/commands", json={**request, "approval_id": "not-issued"}, headers=owner,
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["detail"]["code"], "unknown_or_replayed")
+        approved = client.post(f"{base}/commands/approvals", json=request, headers=owner)
+        self.assertEqual(approved.status_code, 200, approved.text)
+        request["approval_id"] = approved.json()["approval_id"]
+        denied = client.post(f"{base}/commands", json=request, headers=peer)
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["detail"]["code"], "principal_mismatch")
+        executed = client.post(f"{base}/commands", json=request, headers=owner)
+        self.assertEqual(executed.status_code, 200, executed.text)
+        self.assertEqual(executed.json()["exit_code"], 0)
+        self.assertTrue(executed.json()["stdout"].strip())
+        denied = client.post(f"{base}/commands", json=request, headers=owner)
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["detail"]["code"], "replayed")
+
+        broker = get_host_isolation_broker(str(root), scopes, scopes)
+        successful_runs = [
+            (event.action, event.user_id, event.reason) for event in broker.audit_events
+            if event.allowed and event.action in {"read_file", "run_command"}
+        ]
+        self.assertEqual(successful_runs, [
+            ("read_file", "trial-owner", "executed"),
+            ("run_command", "trial-owner", "exit=0"),
+        ])
+        self.assertEqual(file.read_bytes(), sample)
+        self.assertEqual(outside.read_bytes(), b"outside test scope")
+
     def test_broker_runs_allowlisted_program_inside_real_appcontainer(self) -> None:
         from features.host_isolation.infrastructure.appcontainer import AppContainerFileWorker
 
@@ -1089,7 +1184,6 @@ class AppContainerCommandIntegrationTests(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
         (Path(tmp) / "work").mkdir()
         worker = AppContainerFileWorker(timeout_seconds=30.0)
-        self.addCleanup(worker.close)
         broker = AuthorizationBroker(
             tmp,
             worker,
@@ -1099,9 +1193,21 @@ class AppContainerCommandIntegrationTests(unittest.TestCase):
         )
         principal = Principal("u1", "s1")
         grant = broker.approve_command(principal, "whoami.exe")
-        result = broker.run_command(principal, "whoami.exe", approval_id=grant.grant_id)
+        sign = worker._sign
+        captured_envelopes = []
+
+        def capture_envelope(payload):
+            envelope = sign(payload)
+            captured_envelopes.append(json.dumps(envelope))
+            return envelope
+
+        with patch.object(worker, "_sign", side_effect=capture_envelope):
+            result = broker.run_command(principal, "whoami.exe", approval_id=grant.grant_id)
         self.assertEqual(result.exit_code, 0)
         self.assertTrue(result.stdout.strip())
+        self.assertEqual(
+            worker.run_raw(captured_envelopes[0]), {"ok": False, "error": "wrong_dispatch"},
+        )
         executed = [e for e in broker.audit_events if e.allowed and e.action == "run_command"]
         self.assertEqual(len(executed), 1)
 

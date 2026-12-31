@@ -7,13 +7,15 @@ import queue
 import threading
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox, ttk
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import urlsplit
 
 from echo_desktop import autostart
 from echo_desktop.client import CAPABILITIES, NodeRuntime, RuntimeCallbacks, pair_node
 from echo_desktop.config import DesktopConfig, load_config, save_config
 from echo_desktop.logging import log_path
+from echo_desktop.screenshot import ask_screenshot
 from echo_desktop.tray import TrayController
 
 _STATUS_TEXT = {
@@ -151,6 +153,8 @@ class DesktopClientApp:
             side=tk.LEFT, padx=8
         )
         ttk.Button(controls, text="设置", command=self._show_settings).pack(side=tk.LEFT)
+        self.share_button = ttk.Button(controls, text="分享截图", command=self._share_screenshot)
+        self.share_button.pack(side=tk.LEFT, padx=8)
         ttk.Button(controls, text="退出", command=self._on_close_button).pack(side=tk.RIGHT)
 
         log_frame = ttk.LabelFrame(parent, text="运行日志", padding=8)
@@ -199,18 +203,9 @@ class DesktopClientApp:
 
         privacy = ttk.LabelFrame(parent, text="权限与隐私", padding=12)
         privacy.pack(fill=tk.X, pady=(12, 0))
-        self.auto_approve_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            privacy,
-            text="总是允许（不弹本机批准窗口）",
-            variable=self.auto_approve_var,
-        ).pack(anchor=tk.W)
         ttk.Label(
             privacy,
-            text=(
-                "开启后 Echo 可以在不询问的情况下打开应用、截图或看摄像头；"
-                "每次操作仍会写入运行日志和本地日志文件。"
-            ),
+            text="打开记事本、计算器或本机朗读均需逐次确认。截图只能由你手动分享。",
             style="Warning.TLabel",
             wraplength=780,
         ).pack(anchor=tk.W, pady=(6, 0))
@@ -263,7 +258,6 @@ class DesktopClientApp:
         self.server_var.set(config.server_url if config else _DEFAULT_SERVER)
         self.name_var.set(config.node_name if config else "我的电脑")
         self.tts_var.set(config.tts_url if config else _DEFAULT_TTS)
-        self.auto_approve_var.set(bool(config.auto_approve) if config else True)
         self.autostart_var.set(autostart.is_autostart_enabled())
         self._refresh_node_label()
         self._refresh_connection_badge()
@@ -293,7 +287,7 @@ class DesktopClientApp:
             server_url=server,
             node_name=name,
             tts_url=tts,
-            auto_approve=bool(self.auto_approve_var.get()),
+            auto_approve=False,
         )
         save_config(updated)
         self.config_value = updated
@@ -302,8 +296,6 @@ class DesktopClientApp:
         self._set_settings_hint("已保存")
         self._append_log("INFO", "设置已保存")
 
-        if self.runtime is not None:
-            self.runtime.auto_approve = updated.auto_approve
         if previous.server_url != server or previous.node_name != name:
             self._append_log("INFO", "服务器或电脑名已变化，正在重新连接")
             self._start_runtime()
@@ -390,6 +382,36 @@ class DesktopClientApp:
             daemon=True,
         ).start()
 
+    def _share_screenshot(self) -> None:
+        config = self.config_value
+        if config is None:
+            messagebox.showinfo("分享截图", "请先配对个人电脑。")
+            return
+        filename = filedialog.askopenfilename(
+            parent=self.root, title="选择一张截图", filetypes=[("截图", "*.png *.jpg *.jpeg *.webp")]
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        question = simpledialog.askstring(
+            "分享截图",
+            f"仅发送 {path.name} 至 {config.server_url} 进行一次视觉分析。\n"
+            "不会读取其他窗口。确定即发送，取消则不发送。\n你想问什么？",
+            parent=self.root, initialvalue="请解释截图中的图例和对应曲线。",
+        )
+        if not question or not question.strip():
+            return
+        self.share_button.configure(state=tk.DISABLED, text="分析中…")
+
+        def worker():
+            try:
+                result = ask_screenshot(config, path, question.strip())
+            except Exception as exc:
+                result = str(exc) if isinstance(exc, ValueError) else "分析失败，请检查配对和网络。"
+            self.events.put(("screenshot", config, result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _pair_worker(self, server: str, code: str, name: str) -> None:
         try:
             config = pair_node(server_url=server, code=code, node_name=name)
@@ -441,13 +463,16 @@ class DesktopClientApp:
                     self.last_action_label.configure(
                         text=f"最近操作：{action} · {state}{suffix}"
                     )
+                elif kind == "screenshot":
+                    self.share_button.configure(state=tk.NORMAL, text="分享截图")
+                    if event[1] == self.config_value:
+                        messagebox.showinfo("仅基于已分享的截图", event[2], parent=self.root)
                 elif kind == "paired":
                     config = event[1]
                     self.config_value = config
                     save_config(config)
                     self.server_var.set(config.server_url)
                     self.name_var.set(config.node_name)
-                    self.auto_approve_var.set(config.auto_approve)
                     self._refresh_node_label()
                     self._refresh_connection_badge()
                     self.code_var.set("")

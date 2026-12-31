@@ -13,11 +13,12 @@ from features.agent.domain.entities import (
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
 from features.agent.domain.trust import ContentTrust, UntrustedSource
-from features.mobile_agent.application.skills import AppSkillError, run_app_skill
-from features.mobile_agent.domain.entities import MobileAgentError
 from features.mobile_agent.public import (
+    AppSkillError,
+    MobileAgentError,
     execute_mobile_agent_action,
     list_mobile_agent_devices,
+    run_app_skill,
 )
 
 

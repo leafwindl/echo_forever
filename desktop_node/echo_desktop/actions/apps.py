@@ -92,10 +92,17 @@ def resolve_app(app: str) -> str:
                 "没有找到网易云音乐，请确认已安装，或把安装路径告诉开发同学。",
             )
         return str(path)
-    if app == "notepad":
-        return "notepad.exe"
-    if app == "calculator":
-        return "calc.exe"
+    if app in ("notepad", "calculator"):
+        import ctypes
+
+        directory = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
+        if not 0 < size < len(directory):
+            raise ActionError("app_not_found", "无法定位系统应用。")
+        executable = Path(directory.value) / ("notepad.exe" if app == "notepad" else "calc.exe")
+        if not executable.is_file() or executable.resolve() != executable:
+            raise ActionError("app_not_found", "无法验证系统应用路径。")
+        return str(executable)
     raise ActionError("unsupported_app", "这个应用不在允许列表里。")
 
 

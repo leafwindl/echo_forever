@@ -74,6 +74,120 @@ function response(code, body) {
   return { responseCode: code, result: JSON.stringify(body) };
 }
 
+test('Harmony reviews server-bound confirmations with the signed-in session', async () => {
+  const pending = {
+    confirmation_id: 'pending/1',
+    effect_type: 'schedule_create',
+    status: 'pending',
+    arguments: { intent: '喝水' },
+  };
+  const { client, calls } = clientHarness(async (url) => {
+    if (url.endsWith('/chat/confirmations')) return response(200, [pending]);
+    return response(200, { ...pending, status: url.endsWith('/confirm') ? 'confirmed' : 'rejected' });
+  });
+  const { EchoRepository } = compile(fs.readFileSync(path.join(ets, 'data/EchoRepository.ets'), 'utf8'), {
+    '../common/ApiClient': {},
+    '../common/AppConfig': config,
+    '../model/ApiModels': models,
+    '../model/AppRelease': {},
+  });
+  const repository = new EchoRepository(client);
+  assert.deepEqual(await repository.listConfirmations(), [pending]);
+  assert.equal((await repository.reviewConfirmation(pending.confirmation_id, true)).status, 'confirmed');
+  assert.equal((await repository.reviewConfirmation(pending.confirmation_id, false)).status, 'rejected');
+  assert.deepEqual(calls.map(({ url, options }) => [new URL(url).pathname, options.method]), [
+    ['/chat/confirmations', 'GET'],
+    ['/chat/confirmations/pending%2F1/confirm', 'POST'],
+    ['/chat/confirmations/pending%2F1/reject', 'POST'],
+  ]);
+  for (const { options } of calls) {
+    assert.equal(options.header.Authorization, 'Bearer expired-access');
+    assert.equal(options.extraData, undefined);
+  }
+});
+
+test('Harmony reads and controls long tasks through the authenticated task API', async () => {
+  const task = {
+    task_id: 'task/1', goal: '比较研究动机', status: 'paused',
+    materials: [{ material_id: 'b', title: '论文 B', included: true }],
+    progress: { completed: 1, total: 3 }, result: null, notify_on_completion: false,
+    created_at: '2026-12-21T04:00:00Z', updated_at: '2026-12-21T04:01:00Z'
+  };
+  const { client, calls } = clientHarness(async (url, options) => {
+    if (url.endsWith('/agent/tasks')) {
+      return options.method === 'GET' ? response(200, { items: [task] }) : response(201, task);
+    }
+    return response(200, task);
+  });
+  const { EchoRepository } = compile(fs.readFileSync(path.join(ets, 'data/EchoRepository.ets'), 'utf8'), {
+    '../common/ApiClient': {},
+    '../common/AppConfig': config,
+    '../model/ApiModels': models,
+    '../model/AppRelease': {},
+  });
+  const repository = new EchoRepository(client);
+  const materials = ['A', 'B', 'C'].map((label) => ({ title: `论文 ${label}`, text: `正文 ${label}` }));
+  assert.deepEqual(await repository.listLongTasks(), [task]);
+  assert.deepEqual(await repository.createLongTask(task.goal, materials, false), task);
+  assert.deepEqual(await repository.getLongTask(task.task_id), task);
+  assert.deepEqual(await repository.controlLongTask(task.task_id, 'exclude', 'b'), task);
+  assert.deepEqual(await repository.controlLongTask(task.task_id, 'resume'), task);
+  assert.deepEqual(calls.map(({ url, options }) => [new URL(url).pathname, options.method]), [
+    ['/agent/tasks', 'GET'],
+    ['/agent/tasks', 'POST'],
+    ['/agent/tasks/task%2F1', 'GET'],
+    ['/agent/tasks/task%2F1/control', 'POST'],
+    ['/agent/tasks/task%2F1/control', 'POST'],
+  ]);
+  assert.deepEqual(JSON.parse(calls[1].options.extraData), { goal: task.goal, materials, notify_on_completion: false });
+  assert.deepEqual(JSON.parse(calls[3].options.extraData), { action: 'exclude', material_id: 'b' });
+  assert.deepEqual(JSON.parse(calls[4].options.extraData), { action: 'resume' });
+  for (const { options } of calls) {
+    assert.equal(options.header.Authorization, 'Bearer expired-access');
+  }
+});
+
+test('an older task poll cannot replace a pause result or restore an excluded material', async () => {
+  const source = fs.readFileSync(path.join(ets, 'pages/LongTasksPage.ets'), 'utf8');
+  const pageLogic = source.slice(0, source.indexOf('  @Builder'))
+    .replace('@Component\nexport struct', 'export class')
+    .replaceAll('@State ', '') + '}';
+  const { LongTasksPage } = compile(pageLogic, { '../model/ApiModels': models });
+  const running = {
+    task_id: 'task-1', status: 'running', materials: [
+      { material_id: 'a', title: '论文 A', included: true },
+      { material_id: 'b', title: '论文 B', included: true },
+    ],
+  };
+  const paused = { ...running, status: 'paused' };
+  const scoped = { ...paused, materials: [running.materials[0], { ...running.materials[1], included: false }] };
+  const page = new LongTasksPage();
+  let finishPoll;
+  let reads = 0;
+  const actions = [];
+  page.repository = {
+    getLongTask: async () => {
+      if (reads++ === 0) return running;
+      return new Promise((resolve) => { finishPoll = resolve; });
+    },
+    controlLongTask: async (id, action, materialId) => {
+      actions.push([id, action, materialId]);
+      return action === 'pause' ? paused : scoped;
+    },
+  };
+  page.showDetail(running);
+  await new Promise(setImmediate);
+  const oldPoll = page.refresh();
+  await page.control('pause');
+  assert.equal(page.selected.status, 'paused');
+  await page.control('exclude', 'b');
+  finishPoll(running);
+  await oldPoll;
+  assert.deepEqual(page.selected, scoped);
+  await page.control('exclude', 'a');
+  assert.deepEqual(actions, [['task-1', 'pause', undefined], ['task-1', 'exclude', 'b']]);
+});
+
 function refreshResponse() {
   return response(200, { access_token: 'fresh-access', refresh_token: 'rotated-refresh' });
 }

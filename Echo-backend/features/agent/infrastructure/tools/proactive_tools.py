@@ -11,7 +11,7 @@ from features.agent.domain.entities import (
     ToolSpecification,
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
-from features.proactive_chat.public import get_proactive_repository
+from features.proactive_chat.public import pause_spontaneous, resume_spontaneous
 
 
 class PauseProactiveArguments(BaseModel):
@@ -24,8 +24,6 @@ class ResumeProactiveArguments(BaseModel):
 
 
 def register_proactive_tools(registry: ToolRegistry) -> None:
-    repository = get_proactive_repository()
-
     async def pause_handler(
         context: ToolExecutionContext,
         arguments: BaseModel,
@@ -35,7 +33,7 @@ def register_proactive_tools(registry: ToolRegistry) -> None:
         if not parsed.indefinite:
             days = parsed.days if parsed.days is not None else 2
             until = datetime.now(UTC) + timedelta(days=days)
-        preference = repository.pause_spontaneous(
+        preference = pause_spontaneous(
             context.user_id,
             until=until,
             indefinite=parsed.indefinite,
@@ -60,7 +58,7 @@ def register_proactive_tools(registry: ToolRegistry) -> None:
         arguments: BaseModel,
     ) -> AgentToolResult:
         ResumeProactiveArguments.model_validate(arguments)
-        preference = repository.resume_spontaneous(context.user_id)
+        preference = resume_spontaneous(context.user_id)
         payload = {
             "resumed": True,
             "pause_indefinite": preference.pause_indefinite,

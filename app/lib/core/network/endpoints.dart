@@ -11,6 +11,7 @@ class Endpoints {
   static const proactivePause = '/proactive/pause';
   static const proactiveResume = '/proactive/resume';
   static const proactiveSchedules = '/proactive/schedules';
+  static const agentTasks = '/agent/tasks';
   static const studyFocusSessions = '/study-focus/sessions';
   static const devices = '/devices';
   static const deviceProvisioningSessions = '/devices/provisioning/sessions';
@@ -18,6 +19,12 @@ class Endpoints {
 
   static String proactiveSchedule(String scheduleId) =>
       '/proactive/schedules/${Uri.encodeComponent(scheduleId)}';
+
+  static String agentTask(String taskId) =>
+      '$agentTasks/${Uri.encodeComponent(taskId)}';
+
+  static String agentTaskControl(String taskId) =>
+      '${agentTask(taskId)}/control';
 
   static String studyFocusSession(String sessionId) =>
       '$studyFocusSessions/${Uri.encodeComponent(sessionId)}';

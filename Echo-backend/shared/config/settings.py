@@ -1021,6 +1021,7 @@ class Settings(BaseSettings):
     )
 
     agent_enabled: bool = Field(default=True, validation_alias="AGENT_ENABLED")
+    long_tasks_enabled: bool = Field(default=False, validation_alias="LONG_TASKS_ENABLED")
     chat_action_routing_enabled: bool = Field(
         default=True,
         validation_alias="CHAT_ACTION_ROUTING_ENABLED",

@@ -28,6 +28,7 @@ from features.desktop.interface.schemas import (
     DesktopNodeResponse,
     PairDesktopNodeRequest,
     PairDesktopNodeResponse,
+    SharedScreenshotRequest,
 )
 from features.desktop.public import (
     authenticate_desktop_node,
@@ -124,9 +125,14 @@ class _WebSocketChannel:
         self.node = node
         self.node_id = node.node_id
         self.user_id = node.user_id
-        self.capabilities = node.capabilities
+        self.capabilities = ()  # Require this connection to negotiate local confirmation.
 
     async def send(self, payload: dict) -> None:
+        if payload.get("type") == "command" and (
+            "local_confirmation_v1" not in self.capabilities
+            or payload["action"] not in self.capabilities
+        ):
+            raise PermissionError("desktop client requires local confirmation support")
         await self.websocket.send_json(payload)
 
     async def close(self) -> None:
@@ -171,7 +177,7 @@ async def desktop_node_ws(websocket: WebSocket):
                 # 应用层保活：节点空闲时靠它确认连接仍然可用
                 await websocket.send_json({"type": "pong"})
                 continue
-            hub.handle_message(node, payload)
+            hub.handle_message(node, payload, channel)
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -184,6 +190,38 @@ async def desktop_node_ws(websocket: WebSocket):
                 service.mark_offline(node)
             except Exception:
                 logger.warning("Failed to mark desktop node offline node_id=%s", node.node_id)
+
+
+@router.post("/shared-screenshot")
+async def shared_screenshot(
+    body: SharedScreenshotRequest,
+    authorization: Annotated[str, Header()] = "",
+) -> dict[str, str]:
+    """一次性看图，不连接桌面控制、对话记忆或工具执行。"""
+    from features.chat.public import InvalidInboundImageError, normalize_inbound_images
+    from features.desktop.infrastructure.screenshot import explain_screenshot
+
+    node = authenticate_desktop_node(authorization.removeprefix("Bearer ").strip())
+    if not node or node.owner_type != "user":
+        raise HTTPException(403, "需要已配对的个人电脑")
+    try:
+        request_limiter.consume([
+            RateLimitRule(key=f"desktop-image:{node.user_id}", requests=8, window_seconds=60)
+        ])
+    except RateLimitExceeded as exc:
+        raise HTTPException(429, "请稍后再试") from exc
+    try:
+        image, = normalize_inbound_images((body.image_base64,))
+    except InvalidInboundImageError as exc:
+        raise HTTPException(422, "无效的截图") from exc
+    if image.mime_type not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(422, "不支持的图片格式")
+    try:
+        reply = await explain_screenshot(image.data_url, body.question)
+    except Exception as exc:
+        logger.warning("shared screenshot unavailable: %s", type(exc).__name__)
+        raise HTTPException(503, "暂时无法分析截图") from exc
+    return {"reply": reply}
 
 
 @router.post("/wechat/events", status_code=status.HTTP_202_ACCEPTED)

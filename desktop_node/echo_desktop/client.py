@@ -20,16 +20,7 @@ from echo_desktop.executor import default_approval, execute_command
 from echo_desktop.logging import append_log
 from echo_desktop.protocol import ActionError, Command, parse_command, result_payload
 
-CAPABILITIES = [
-    "open_app",
-    "media_control",
-    "screen_capture",
-    "camera_capture",
-    "dsh_task",
-    "music_search_play",
-    "notepad_write",
-    "speak",
-]
+CAPABILITIES = ["local_confirmation_v1", "open_app", "speak"]
 
 
 class DesktopAuthenticationError(RuntimeError):
@@ -82,12 +73,8 @@ def pair_node(
         node_id=str(payload["node_id"]),
         node_name=str(payload["name"]),
         token=str(payload["token"]),
-        auto_approve=True,
+        auto_approve=False,
     )
-
-
-async def _always_allow(*_args, **_kwargs) -> bool:
-    return True
 
 
 class NodeRuntime:
@@ -98,7 +85,7 @@ class NodeRuntime:
         callbacks: RuntimeCallbacks | None = None,
     ):
         self.config = config
-        self.auto_approve = config.auto_approve
+        self._seen_commands: set[str] = set()
         self.callbacks = callbacks or RuntimeCallbacks()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -249,6 +236,11 @@ class NodeRuntime:
             _emit(self.callbacks, "INFO", f"操作完成：{command.action}")
 
     async def _execute(self, command: Command) -> dict:
+        if not command.command_id.startswith(self.config.node_id + ":"):
+            raise ActionError("wrong_node", "操作目标不是本机。")
+        if command.command_id in self._seen_commands or len(self._seen_commands) >= 10000:
+            raise ActionError("duplicate_command", "操作已处理或本机审批已达上限。")
+        self._seen_commands.add(command.command_id)
         if command.action == "dsh_task":
             raise ActionError(
                 "host_execution_requires_broker",
@@ -262,10 +254,6 @@ class NodeRuntime:
                     "tts_url": self.config.tts_url,
                 },
             )
-        if self.auto_approve:
-            self.callbacks.on_action(command.action, "auto_approved", "")
-            _emit(self.callbacks, "INFO", f"总是允许：{command.action}")
-            return await execute_command(command, approval=_always_allow)
         return await execute_command(command, approval=default_approval)
 
 

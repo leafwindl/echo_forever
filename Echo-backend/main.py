@@ -8,16 +8,23 @@ from db.postgres_schema import SchemaStartupError, init_db
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
+from features.agent.application.long_tasks import LongTaskWorker, ReadOnlyPaperComparison
 from features.agent.application.reap_runs import reap_abandoned_runs
+from features.agent.infrastructure.long_task_repository import PostgresLongTaskRepository
+from features.agent.infrastructure.model import ProviderAgentConversationModel
 from features.agent.infrastructure.postgres_repository import PostgresAgentRunRepository
+from features.agent.interface.long_task_router import create_long_task_router
+from features.agent.public import long_tasks_available
 from features.assistant_persona.public import get_assistant_persona
 from features.auth.interface.router import router as auth_router
 from features.chat.interface.router import router as chat_router
 from features.chat.public import (
+    deliver_external_assistant_message,
     get_turn_owner_state,
     process_pending_chat_delivery_once,
     process_pending_chat_turn_once,
     reap_expired_chat_deliveries_once,
+    resolve_long_task_conversation,
     run_chat_reaper_db_call,
 )
 from features.desktop.infrastructure.bili_scan_worker import run_bili_scan_loop
@@ -232,6 +239,8 @@ def _agent_run_owner_state(owner_kind: str, owner_ref: str):
         return get_turn_owner_state(owner_ref)
     if owner_kind == "proactive_job":
         return get_job_owner_state(owner_ref)
+    if owner_kind == "task":
+        return PostgresLongTaskRepository().owner_state(owner_ref)
     return None
 
 
@@ -246,7 +255,7 @@ def _make_agent_run_owner_probe():
     """
 
     def probe(owner_kind: str, owner_ref: str, run_id: str) -> bool | None:
-        if owner_kind not in ("chat_turn", "proactive_job"):
+        if owner_kind not in ("chat_turn", "proactive_job", "task"):
             return None
         state = _agent_run_owner_state(owner_kind, owner_ref)
         if state is None:
@@ -260,6 +269,30 @@ def _make_agent_run_owner_probe():
         return bound_run == run_id
 
     return probe
+
+
+async def _deliver_long_task_completion(
+    user_id: str, conversation_id: str | None, idempotency_key: str
+) -> None:
+    await deliver_external_assistant_message(
+        user_id=user_id,
+        content="论文比较已完成。你可以在任务工作台查看结果。",
+        idempotency_key=idempotency_key,
+        producer="system",
+        event_source="agent_long_task",
+        origin_conversation_id=conversation_id,
+    )
+
+
+async def _run_long_tasks() -> None:
+    worker = LongTaskWorker(
+        PostgresLongTaskRepository(),
+        ReadOnlyPaperComparison(
+            ProviderAgentConversationModel(max_tokens=1800, disable_thinking=True)
+        ),
+        _deliver_long_task_completion,
+    )
+    await worker.run()
 
 
 @asynccontextmanager
@@ -306,6 +339,7 @@ async def lifespan(_app: FastAPI):
     bili_scan_task: asyncio.Task[None] | None = None
     push_notification_task: asyncio.Task[None] | None = None
     agent_run_reaper_task: asyncio.Task[None] | None = None
+    long_task_worker: asyncio.Task[None] | None = None
     sticker_embedding_backfill_task = asyncio.create_task(
         run_sticker_embedding_backfill_once()
     )
@@ -330,6 +364,8 @@ async def lifespan(_app: FastAPI):
         push_notification_task = asyncio.create_task(run_push_notification_loop())
     if settings.agent_enabled:
         agent_run_reaper_task = asyncio.create_task(run_agent_run_reaper_loop())
+    if long_tasks_available():
+        long_task_worker = asyncio.create_task(_run_long_tasks())
 
     try:
         yield
@@ -382,6 +418,10 @@ async def lifespan(_app: FastAPI):
             agent_run_reaper_task.cancel()
             with suppress(asyncio.CancelledError):
                 await agent_run_reaper_task
+        if long_task_worker:
+            long_task_worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await long_task_worker
         if not sticker_embedding_backfill_task.done():
             sticker_embedding_backfill_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -429,6 +469,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(chat_router)
+    app.include_router(create_long_task_router(resolve_long_task_conversation))
     app.include_router(desktop_router)
     app.include_router(host_isolation_router)
     app.include_router(mobile_agent_router)

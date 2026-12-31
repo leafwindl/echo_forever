@@ -5,6 +5,8 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
+from shared.security.content_provenance import UntrustedSource
+
 from features.agent.domain.delivery import (
     build_natural_delivery_plan,
     strip_echoed_history_labels,
@@ -20,10 +22,9 @@ from features.agent.domain.services import ProactiveDecisionPlanner, ProactivePl
 from features.agent.domain.tools import ToolExecutionContext
 from features.agent.domain.trust import (
     UNTRUSTED_CONFIRMATION_REQUIRED,
-    UntrustedSource,
 )
-from features.chat.application.call_reply_limiter import CallReplyStreamLimiter
 from features.chat.application.blocking import BlockingRunner, run_in_thread
+from features.chat.application.call_reply_limiter import CallReplyStreamLimiter
 from features.chat.domain.dialogue_style import (
     apply_dialogue_fallback,
     find_dialogue_style_violations,
@@ -38,11 +39,13 @@ from features.chat.domain.entities import (
     PreparedChatReply,
 )
 from features.chat.domain.inbound_images import normalize_inbound_images
+from features.chat.domain.input_sources import input_sources
 from features.chat.domain.repositories import ChatConversationRepository
 from features.chat.domain.services import (
     ChatAgentOrchestrator,
     ChatContextProvider,
     ConversationSummaryUpdater,
+    LongTaskConversationCommands,
     MemoryExtractionScheduler,
     RelationshipTurnRecorder,
 )
@@ -155,6 +158,7 @@ class GenerateChatReply:
         presence_cue_provider: Callable[[str], str] | None = None,
         offload: BlockingRunner | None = None,
         confirmation_service=None,
+        long_task_commands: LongTaskConversationCommands | None = None,
     ):
         self.conversation_repository = conversation_repository
         self.context_provider = context_provider
@@ -169,6 +173,7 @@ class GenerateChatReply:
         self.presence_cue_provider = presence_cue_provider
         self._offload = offload or run_in_thread
         self.confirmation_service = confirmation_service
+        self.long_task_commands = long_task_commands
         self._summary_tasks: set[asyncio.Task[bool]] = set()
 
     async def _update_summary(self, user_id: str, conversation_id: str) -> bool:
@@ -417,11 +422,13 @@ class GenerateChatReply:
         memory_enabled: bool = True,
         message_channel: str = CHAT_CHANNEL_APP,
         user_images: tuple[str, ...] = (),
+        inbound_sources: tuple[UntrustedSource, ...] = (),
         owner_ref: str | None = None,
         owner_kind: str | None = None,
         run_id: str | None = None,
         claim_attempt: int | None = None,
         owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
+        allow_task_commands: bool = True,
     ) -> PreparedChatReply:
         clean_user_id = user_id.strip()
         clean_message = message.strip()
@@ -430,14 +437,37 @@ class GenerateChatReply:
         if not clean_message:
             raise ChatValidationError("Empty message")
         normalized_images = normalize_inbound_images(user_images)
-        untrusted_sources: tuple[UntrustedSource, ...] = ()
-        if message_channel != CHAT_CHANNEL_APP:
-            untrusted_sources = (
-                UntrustedSource(
-                    source_type="external_message",
-                    source_ref=message_channel or "unknown",
-                ),
+        direct_sources = input_sources(
+            message_channel,
+            "voice_asr" if conversation_mode == "call" else "text",
+            ("image",) if normalized_images else (),
+        )
+        untrusted_sources = tuple(dict.fromkeys(inbound_sources + direct_sources))
+
+        if (
+            self.long_task_commands is not None
+            and allow_task_commands
+            and conversation_mode == "chat"
+            and message_channel == CHAT_CHANNEL_APP
+            and not untrusted_sources
+            and owner_kind == "chat_turn"
+            and owner_ref
+            and owner_check is not None
+        ):
+            async def verify_task_command_owner() -> None:
+                owner_reason = await _reminder_owner_lost(owner_check, clean_user_id)
+                if owner_reason is not None:
+                    raise RuntimeError("Task command turn lease lost")
+
+            task_reply = await self.long_task_commands.respond(
+                user_id=clean_user_id,
+                conversation_id=conversation_id,
+                message=clean_message,
+                turn_id=owner_ref,
+                verify_owner=verify_task_command_owner,
             )
+            if task_reply is not None:
+                return PreparedChatReply(reply=task_reply, reply_segments=(task_reply,), run_id=run_id or "")
 
         if conversation_mode == "chat" and self.schedule_repository is not None:
             reminder = parse_explicit_relative_reminder(
@@ -675,6 +705,8 @@ class GenerateChatReply:
             agent_kwargs["untrusted_sources"] = untrusted_sources + tuple(
                 getattr(context, "untrusted_sources", ())
             )
+        if "untrusted_user_message" in parameters:
+            agent_kwargs["untrusted_user_message"] = bool(untrusted_sources)
         if "run_id" in parameters:
             agent_kwargs["run_id"] = run_id
             agent_kwargs["claim_attempt"] = claim_attempt
@@ -860,6 +892,11 @@ class GenerateChatReply:
             conversation_mode=conversation_mode,
             sticker_intent=sticker_intent,
             user_images=canonical_images,
+            inbound_sources=input_sources(
+                message_channel,
+                user_message_type,
+                tuple(part.type for part in user_content_parts),
+            ),
             on_text_delta=on_text_delta,
             on_progress_text=on_progress_text,
             tools_enabled=tools_enabled,

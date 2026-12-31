@@ -11,9 +11,9 @@ from features.agent.domain.entities import (
     ToolSpecification,
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
-from features.relationship.domain.entities import RelationshipValidationError
 from features.relationship.public import (
     STAGE_LABELS,
+    RelationshipValidationError,
     adjust_affection,
     decline_stage_request,
     defer_stage_request,

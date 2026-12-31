@@ -20,6 +20,18 @@ class ChatContextProvider(Protocol):
     ) -> ChatContext: ...
 
 
+class LongTaskConversationCommands(Protocol):
+    async def respond(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message: str,
+        turn_id: str,
+        verify_owner: Callable[[], Awaitable[None]],
+    ) -> str | None: ...
+
+
 class ChatAgentOrchestrator(Protocol):
     async def run(
         self,
@@ -38,6 +50,7 @@ class ChatAgentOrchestrator(Protocol):
         claim_attempt: int | None = None,
         owner_check: Callable[[], str | None | Awaitable[str | None]] | None = None,
         untrusted_sources: tuple = (),
+        untrusted_user_message: bool = False,
     ) -> AgentTurnResult: ...
 
 

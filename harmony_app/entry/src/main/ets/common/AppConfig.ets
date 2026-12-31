@@ -1,6 +1,6 @@
 export class AppConfig {
   static readonly baseUrl: string = 'https://api.echoaiforever.cn';
-  static readonly appVersion: string = '1.1.12';
+  static readonly appVersion: string = '1.1.13';
   static readonly appPlatform: string = 'harmonyos';
   static readonly pushRegistrationPlatform: string = 'harmonyos';
   static readonly channel: string = 'internal';

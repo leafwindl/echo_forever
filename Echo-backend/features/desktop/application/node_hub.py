@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from features.desktop.domain.rules import authorize_interaction
 from features.desktop.domain.entities import (
     DesktopActionError,
     DesktopCommandResult,
@@ -40,9 +41,10 @@ class _Connection:
 class DesktopNodeHub:
     def __init__(self):
         self._connections: dict[str, _Connection] = {}
-        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending: dict[str, tuple[_Connection, asyncio.Future[dict[str, Any]]]] = {}
 
     def register(self, node: DesktopNode, channel: DesktopNodeChannel) -> None:
+        self.unregister(node)
         self._connections[node.user_id + ":" + node.node_id] = _Connection(
             node=node,
             channel=channel,
@@ -61,8 +63,8 @@ class DesktopNodeHub:
         if channel is not None and current.channel is not channel:
             return
         self._connections.pop(key, None)
-        for command_id, future in list(self._pending.items()):
-            if command_id.startswith(node.node_id + ":"):
+        for command_id, (owner, future) in list(self._pending.items()):
+            if owner is current:
                 self._pending.pop(command_id, None)
                 if not future.done():
                     # 命令可能已经通过 channel.send 发出；只能说明回执丢了，不能当作离线未提交。
@@ -107,7 +109,7 @@ class DesktopNodeHub:
         candidates = [
             connection
             for key, connection in self._connections.items()
-            if key.startswith(user_id + ":")
+            if connection.node.user_id == user_id
             and (node_id is None or connection.node.node_id == node_id)
             and (owner_type is None or connection.node.owner_type == owner_type)
         ]
@@ -134,11 +136,12 @@ class DesktopNodeHub:
         timeout_seconds: int,
         node_id: str | None = None,
     ) -> DesktopCommandResult:
+        arguments = authorize_interaction(action, arguments)
         connection = self._select(user_id, node_id)
         command_id = f"{connection.node.node_id}:{uuid.uuid4().hex}"
         loop = asyncio.get_running_loop()
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending[command_id] = future
+        self._pending[command_id] = (connection, future)
         payload = {
             "type": "command",
             "command_id": command_id,
@@ -172,12 +175,21 @@ class DesktopNodeHub:
             data=data if isinstance(data, dict) else {},
         )
 
-    def handle_message(self, node: DesktopNode, payload: dict[str, Any]) -> None:
+    def handle_message(
+        self, node: DesktopNode, payload: dict[str, Any], channel: DesktopNodeChannel | None = None
+    ) -> None:
         message_type = str(payload.get("type") or "")
         if message_type == "result":
             command_id = str(payload.get("command_id") or "")
-            future = self._pending.get(command_id)
-            if future is not None and not future.done():
+            pending = self._pending.get(command_id)
+            if pending is None:
+                return
+            owner, future = pending
+            if owner.node.user_id != node.user_id or owner.node.node_id != node.node_id:
+                return
+            if channel is not None and channel is not owner.channel:
+                return
+            if not future.done():
                 future.set_result(payload)
             return
         if message_type == "ping":

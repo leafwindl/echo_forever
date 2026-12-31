@@ -13,6 +13,7 @@ from fastapi import BackgroundTasks, HTTPException
 from starlette.datastructures import State  # noqa: F401  (keep Starlette import stable)
 
 from features.agent.domain.entities import AgentTurnResult, ContentPart
+from features.agent.domain.trust import UntrustedSource
 from features.chat.application import generate_reply as generate_reply_module
 from features.chat.application.generate_reply import GenerateChatReply
 from features.chat.domain.entities import ChatContext
@@ -224,7 +225,11 @@ class _CaptureContextProvider:
 
 
 class _StaticAgentOrchestrator:
-    async def run(self, user_id, message, messages, **kwargs):
+    def __init__(self):
+        self.sources = ()
+
+    async def run(self, user_id, message, messages, *, untrusted_sources=(), **kwargs):
+        self.sources = untrusted_sources
         return AgentTurnResult(reply_text="看到了", reply_segments=("看到了",))
 
 
@@ -232,12 +237,13 @@ class WeChatImageTurnTests(unittest.IsolatedAsyncioTestCase):
     async def test_execute_persists_wechat_image_to_user_turn(self):
         repository = _CaptureConversationRepository()
         provider = _CaptureContextProvider()
+        agent = _StaticAgentOrchestrator()
         use_case = GenerateChatReply(
             conversation_repository=repository,
             context_provider=provider,
             summary_updater=None,
             memory_scheduler=None,
-            agent_orchestrator=_StaticAgentOrchestrator(),
+            agent_orchestrator=agent,
         )
         expected = normalize_inbound_image(PNG_BASE64)
         with patch.object(generate_reply_module, "record_conversation_event"):
@@ -250,6 +256,10 @@ class WeChatImageTurnTests(unittest.IsolatedAsyncioTestCase):
                 memory_enabled=False,
             )
         self.assertEqual(provider.calls[0]["images"], (expected.data_url,))
+        self.assertEqual(
+            agent.sources,
+            (UntrustedSource("external_message", "wechat"), UntrustedSource("attachment", "image")),
+        )
         self.assertEqual(len(repository.turns), 1)
         turn = repository.turns[0]
         self.assertEqual(turn["conversation_channel"], "wechat")
@@ -258,6 +268,29 @@ class WeChatImageTurnTests(unittest.IsolatedAsyncioTestCase):
             (ContentPart(type="image", url=expected.data_url),),
         )
         self.assertEqual(result.reply, "看到了")
+
+    async def test_current_app_transcript_and_attachment_reach_agent(self):
+        agent = _StaticAgentOrchestrator()
+        use_case = GenerateChatReply(
+            conversation_repository=_CaptureConversationRepository(),
+            context_provider=_CaptureContextProvider(),
+            summary_updater=None,
+            memory_scheduler=None,
+            agent_orchestrator=agent,
+        )
+        with patch.object(generate_reply_module, "record_conversation_event"):
+            await use_case.execute(
+                user_id="user-1",
+                message="看一下这条消息",
+                conversation_id="conv-1",
+                user_message_type="voice_asr",
+                user_content_parts=(ContentPart(type="sticker", sticker_id="stk-one"),),
+                memory_enabled=False,
+            )
+        self.assertEqual(
+            agent.sources,
+            (UntrustedSource("voice_transcript"), UntrustedSource("attachment", "sticker")),
+        )
 
     async def test_invalid_image_is_rejected_before_any_repository_write(self):
         repository = _CaptureConversationRepository()

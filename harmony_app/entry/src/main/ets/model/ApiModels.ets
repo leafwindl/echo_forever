@@ -9,6 +9,51 @@ export interface AuthSession {
   isNewUser: boolean;
 }
 
+export interface ChatConfirmation {
+  confirmation_id: string;
+  status: string;
+  tool_name: string;
+  arguments: Record<string, Object>;
+  effect_type: string;
+  expires_at: string;
+  result_status?: string | null;
+}
+
+export type LongTaskStatus = 'queued' | 'running' | 'pausing' | 'paused' | 'completed' | 'cancelled' | 'blocked' | 'expired';
+export type LongTaskAction = 'pause' | 'exclude' | 'resume' | 'cancel';
+
+export interface LongTaskMaterialInput {
+  title: string;
+  text: string;
+}
+
+export interface LongTaskMaterial {
+  material_id: string;
+  title: string;
+  included: boolean;
+}
+
+export interface LongTaskProgress {
+  completed: number;
+  total: number;
+}
+
+export interface LongTask {
+  task_id: string;
+  goal: string;
+  status: LongTaskStatus;
+  materials: LongTaskMaterial[];
+  progress: LongTaskProgress;
+  result: string | null;
+  notify_on_completion: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LongTaskList {
+  items: LongTask[];
+}
+
 export interface ApiErrorInfo {
   status: number;
   code: string;

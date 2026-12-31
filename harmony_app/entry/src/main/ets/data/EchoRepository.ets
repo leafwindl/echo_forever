@@ -3,10 +3,15 @@ import { AppConfig, encodePath } from '../common/AppConfig';
 import { validateDownloadUrl } from '../model/AppRelease';
 import {
   AuthSession,
+  ChatConfirmation,
   ChatMessage,
   ChatSchedule,
   DailyLetter,
   EchoDevice,
+  LongTask,
+  LongTaskAction,
+  LongTaskList,
+  LongTaskMaterialInput,
   MemoryListResult,
   MemoryRecord,
   PersonaProfile,
@@ -50,6 +55,39 @@ export class EchoRepository {
 
   constructor(api: ApiClient) {
     this.api = api;
+  }
+
+  listConfirmations(): Promise<ChatConfirmation[]> {
+    return this.api.get<ChatConfirmation[]>('/chat/confirmations');
+  }
+
+  reviewConfirmation(confirmationId: string, confirm: boolean): Promise<ChatConfirmation> {
+    const decision = confirm ? 'confirm' : 'reject';
+    return this.api.post<ChatConfirmation>(`/chat/confirmations/${encodePath(confirmationId)}/${decision}`);
+  }
+
+  async listLongTasks(): Promise<LongTask[]> {
+    const response = await this.api.get<LongTaskList>('/agent/tasks');
+    return response.items;
+  }
+
+  createLongTask(goal: string, materials: LongTaskMaterialInput[], notify: boolean): Promise<LongTask> {
+    const request: Record<string, Object> = {};
+    request.goal = goal;
+    request.materials = materials;
+    request.notify_on_completion = notify;
+    return this.api.post<LongTask>('/agent/tasks', request);
+  }
+
+  getLongTask(taskId: string): Promise<LongTask> {
+    return this.api.get<LongTask>(`/agent/tasks/${encodePath(taskId)}`);
+  }
+
+  controlLongTask(taskId: string, action: LongTaskAction, materialId?: string): Promise<LongTask> {
+    const request: Record<string, Object> = {};
+    request.action = action;
+    if (materialId !== undefined) request.material_id = materialId;
+    return this.api.post<LongTask>(`/agent/tasks/${encodePath(taskId)}/control`, request);
   }
 
   async requestPhoneCode(phone: string, deviceId: string): Promise<Record<string, Object>> {

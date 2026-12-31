@@ -670,6 +670,73 @@ def build_postgres_schema_sql(vector_dimension: int | None = None) -> list[str]:
         """,
         "ALTER TABLE agent_runs VALIDATE CONSTRAINT agent_runs_status_check",
         """
+        CREATE TABLE IF NOT EXISTS agent_tasks (
+            task_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            conversation_id TEXT,
+            origin TEXT NOT NULL DEFAULT 'user' CHECK (origin = 'user'),
+            request_id TEXT,
+            request_fingerprint TEXT,
+            control_requests JSONB NOT NULL DEFAULT '{}'::jsonb,
+            goal TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                'queued', 'running', 'pausing', 'paused', 'completed', 'cancelled',
+                'blocked', 'expired'
+            )),
+            result TEXT,
+            plan_version INTEGER NOT NULL DEFAULT 1,
+            error_code TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            recovery_count INTEGER NOT NULL DEFAULT 0,
+            max_recoveries INTEGER NOT NULL DEFAULT 10,
+            lease_generation BIGINT NOT NULL DEFAULT 0,
+            lease_expires_at TIMESTAMPTZ,
+            active_run_id TEXT,
+            available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '7 days',
+            notify_on_completion BOOLEAN NOT NULL,
+            notification_key TEXT,
+            notification_attempts INTEGER NOT NULL DEFAULT 0,
+            notified_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (user_id, request_id),
+            CHECK (notify_on_completion = (notification_key IS NOT NULL))
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS agent_task_steps (
+            logical_step_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES agent_tasks(task_id) ON DELETE CASCADE,
+            step_no INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('paper', 'comparison')),
+            title TEXT,
+            source_text TEXT,
+            included BOOLEAN NOT NULL DEFAULT TRUE,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed')),
+            failure_count INTEGER NOT NULL DEFAULT 0,
+            observation JSONB,
+            UNIQUE (task_id, step_no),
+            CHECK ((title IS NOT NULL AND source_text IS NOT NULL) = (kind = 'paper'))
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_user_updated
+        ON agent_tasks(user_id, updated_at DESC, task_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_ready
+        ON agent_tasks(available_at, created_at)
+        WHERE status IN ('queued', 'running')
+           OR (status = 'completed' AND notify_on_completion AND notified_at IS NULL)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_expiry
+        ON agent_tasks(expires_at)
+        WHERE status IN ('queued', 'running', 'pausing', 'paused', 'blocked')
+        """,
+        """
         CREATE TABLE IF NOT EXISTS agent_tool_calls (
             id BIGSERIAL PRIMARY KEY,
             tool_call_id TEXT NOT NULL UNIQUE,

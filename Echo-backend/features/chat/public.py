@@ -53,6 +53,7 @@ from features.chat.infrastructure.postgres_repositories import (
     add_external_assistant_message,
     get_chat_message_detail_for_channel,
     list_recent_assistant_contents,
+    resolve_owned_active_conversation,
 )
 from features.chat.infrastructure.postgres_repositories import (
     # 显式 re-export：供 agent 收敛读取归属状态，不在 public 内写 SQL。
@@ -490,6 +491,10 @@ async def generate_proactive_action(
     )
 
 
+def resolve_long_task_conversation(*, user_id: str, conversation_id: str | None = None) -> str | None:
+    return resolve_owned_active_conversation(user_id, conversation_id)
+
+
 async def deliver_external_assistant_message(
     *,
     user_id: str,
@@ -499,6 +504,7 @@ async def deliver_external_assistant_message(
     event_source: str = "",
     content_parts: tuple[ContentPart, ...] = (),
     context_notes: tuple[ContextNote, ...] = (),
+    origin_conversation_id: str | None = None,
 ) -> ExternalAssistantDelivery:
     delivery = add_external_assistant_message(
         user_id=user_id,
@@ -507,6 +513,7 @@ async def deliver_external_assistant_message(
         producer=producer,
         content_parts=content_parts,
         context_notes=context_notes,
+        origin_conversation_id=origin_conversation_id,
     )
     if delivery.replayed:
         return delivery
@@ -586,6 +593,7 @@ __all__ = [
     "clear_chat_context",
     "confirm_chat_delivery_receipt",
     "deliver_external_assistant_message",
+    "resolve_long_task_conversation",
     "accept_chat_message",
     "build_proactive_writer_messages",
     "generate_chat_reply",

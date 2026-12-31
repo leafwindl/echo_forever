@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Awaitable, Callable
-from typing import Literal
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -14,7 +14,6 @@ from features.agent.domain.entities import (
     ToolSpecification,
 )
 from features.agent.domain.tools import ToolDefinition, ToolExecutionContext, ToolRegistry
-from features.stickers.domain.entities import Sticker
 from features.stickers.public import search_stickers, send_sticker
 
 _STICKER_FALLBACK_KEYWORDS = (
@@ -62,8 +61,24 @@ class SendStickerArguments(BaseModel):
     after_text_index: int | None = Field(default=None, ge=0, le=9)
 
 
-StickerSearch = Callable[..., list[Sticker] | Awaitable[list[Sticker]]]
-StickerSend = Callable[[str, str], Sticker | None]
+class StickerView(Protocol):
+    @property
+    def sticker_id(self) -> str: ...
+
+    @property
+    def description(self) -> str: ...
+
+    @property
+    def semantic_tags(self) -> tuple[str, ...]: ...
+
+    @property
+    def url(self) -> str: ...
+
+
+StickerSearch = Callable[
+    [str, str, int], Sequence[StickerView] | Awaitable[Sequence[StickerView]]
+]
+StickerSend = Callable[[str, str], StickerView | None]
 
 
 def register_sticker_tools(
@@ -78,7 +93,7 @@ def register_sticker_tools(
         parsed = SendStickerArguments.model_validate(arguments)
         requested_intent = parsed.intent.strip()
         matched_intent = requested_intent
-        stickers = []
+        stickers: Sequence[StickerView] = ()
         for term in _sticker_search_terms(requested_intent):
             found = search(context.user_id, term, 3)
             stickers = await found if inspect.isawaitable(found) else found
